@@ -423,10 +423,9 @@ uhdr_error_info_t apply_effects(uhdr_decoder_private* dec) {
         return status;
       }
 
-      float wd_ratio = ((float)disp->w) / gm->w;
-      float ht_ratio = ((float)disp->h) / gm->h;
-      int gm_left = (int)(left / wd_ratio);
-      int gm_right = (int)(right / wd_ratio);
+      // Scale endpoints exactly so a full-image crop preserves the gain map bounds.
+      int gm_left = static_cast<int>(static_cast<int64_t>(left) * gm->w / disp->w);
+      int gm_right = static_cast<int>(static_cast<int64_t>(right) * gm->w / disp->w);
       if (gm_right <= gm_left) {
         uhdr_error_info_t status;
         status.error_code = UHDR_CODEC_INVALID_PARAM;
@@ -438,8 +437,8 @@ uhdr_error_info_t apply_effects(uhdr_decoder_private* dec) {
         return status;
       }
 
-      int gm_top = (int)(top / ht_ratio);
-      int gm_bottom = (int)(bottom / ht_ratio);
+      int gm_top = static_cast<int>(static_cast<int64_t>(top) * gm->h / disp->h);
+      int gm_bottom = static_cast<int>(static_cast<int64_t>(bottom) * gm->h / disp->h);
       if (gm_bottom <= gm_top) {
         uhdr_error_info_t status;
         status.error_code = UHDR_CODEC_INVALID_PARAM;

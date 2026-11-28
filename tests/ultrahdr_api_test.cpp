@@ -446,6 +446,53 @@ static void expectGainMapsEqual(const uhdr_raw_image_t* expected,
   }
 }
 
+TEST(UltraHdrEffectsTest, FullImageCropPreservesGainMap) {
+  constexpr unsigned width = 110;
+  constexpr unsigned height = 114;
+  std::vector<uint32_t> pixels(static_cast<size_t>(width) * height, 0x3fffffffu);
+  uhdr_raw_image_t hdr{};
+  hdr.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
+  hdr.cg = UHDR_CG_BT_2100;
+  hdr.ct = UHDR_CT_HLG;
+  hdr.range = UHDR_CR_FULL_RANGE;
+  hdr.w = width;
+  hdr.h = height;
+  hdr.planes[UHDR_PLANE_PACKED] = pixels.data();
+  hdr.stride[UHDR_PLANE_PACKED] = width;
+
+  std::unique_ptr<uhdr_codec_private_t, decltype(&uhdr_release_encoder)> enc(
+      uhdr_create_encoder(), uhdr_release_encoder);
+  ASSERT_NE(enc, nullptr);
+  ASSERT_EQ(UHDR_CODEC_OK, uhdr_enc_set_raw_image(enc.get(), &hdr, UHDR_HDR_IMG).error_code);
+  ASSERT_EQ(UHDR_CODEC_OK, uhdr_enc_set_gainmap_scale_factor(enc.get(), 4).error_code);
+  ASSERT_EQ(UHDR_CODEC_OK, uhdr_encode(enc.get()).error_code);
+  uhdr_compressed_image_t* stream = uhdr_get_encoded_stream(enc.get());
+  ASSERT_NE(stream, nullptr);
+
+  std::unique_ptr<uhdr_codec_private_t, decltype(&uhdr_release_decoder)> reference(
+      uhdr_create_decoder(), uhdr_release_decoder);
+  ASSERT_NE(reference, nullptr);
+  ASSERT_EQ(UHDR_CODEC_OK, uhdr_dec_set_image(reference.get(), stream).error_code);
+  ASSERT_EQ(UHDR_CODEC_OK, uhdr_decode(reference.get()).error_code);
+  const uhdr_raw_image_t* expected = uhdr_get_decoded_gainmap_image(reference.get());
+  ASSERT_NE(expected, nullptr);
+  ASSERT_EQ(expected->w, 27u);
+  ASSERT_EQ(expected->h, 28u);
+
+  std::unique_ptr<uhdr_codec_private_t, decltype(&uhdr_release_decoder)> cropped(
+      uhdr_create_decoder(), uhdr_release_decoder);
+  ASSERT_NE(cropped, nullptr);
+  ASSERT_EQ(UHDR_CODEC_OK, uhdr_dec_set_image(cropped.get(), stream).error_code);
+  ASSERT_EQ(UHDR_CODEC_OK,
+            uhdr_add_effect_crop(cropped.get(), 0, width, 0, height).error_code);
+  ASSERT_EQ(UHDR_CODEC_OK, uhdr_decode(cropped.get()).error_code);
+  const uhdr_raw_image_t* image = uhdr_get_decoded_image(cropped.get());
+  ASSERT_NE(image, nullptr);
+  EXPECT_EQ(image->w, width);
+  EXPECT_EQ(image->h, height);
+  expectGainMapsEqual(expected, uhdr_get_decoded_gainmap_image(cropped.get()));
+}
+
 class UltraHdrApiTest : public ::testing::Test {
  protected:
   void SetUp() override {
