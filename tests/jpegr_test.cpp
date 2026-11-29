@@ -1705,7 +1705,7 @@ TEST(JpegRTest, AppleApplyGainMapMatchesCenteredScalarOracle) {
   };
   const float near_unity = std::nextafter(1.0f, 2.0f);
   const float large_headroom = std::ldexp(1.0f, 127);
-  const float largest_request = std::numeric_limits<float>::max();
+  const float largest_request = (std::numeric_limits<float>::max)();
   const std::array<ApplyCase, 12> cases = {{
       {"asymmetric map, table, intermediate", ramp, 31, 33, 8.5f, 4.0f},
       {"asymmetric map, over-headroom clamp", ramp, 7, 9, 2.0f, 8.0f},
@@ -1814,8 +1814,8 @@ TEST(JpegRTest, AppleApplyGainMapMatchesCenteredScalarOracle) {
             static_cast<double>(pattern.height - 1));
         const unsigned int x0 = static_cast<unsigned int>(std::floor(source_x));
         const unsigned int y0 = static_cast<unsigned int>(std::floor(source_y));
-        const unsigned int x1 = std::min(x0 + 1, pattern.width - 1);
-        const unsigned int y1 = std::min(y0 + 1, pattern.height - 1);
+        const unsigned int x1 = (std::min)(x0 + 1, pattern.width - 1);
+        const unsigned int y1 = (std::min)(y0 + 1, pattern.height - 1);
         const double fx = source_x - x0;
         const double fy = source_y - y0;
         const auto mapAt = [&pattern](unsigned int mx, unsigned int my) {
@@ -2046,7 +2046,7 @@ TEST(JpegRTest, readAppleHeadroomNearIsoFloatBoundary) {
     if (boundary.first == -62) {
       EXPECT_FLOAT_EQ(metadata.hdr_capacity_max, std::ldexp(1.0f, 127));
     } else {
-      EXPECT_FLOAT_EQ(metadata.hdr_capacity_max, std::numeric_limits<float>::max());
+      EXPECT_FLOAT_EQ(metadata.hdr_capacity_max, (std::numeric_limits<float>::max)());
     }
   }
 }

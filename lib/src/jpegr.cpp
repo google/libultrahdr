@@ -90,12 +90,12 @@ float sampleAppleMap(const uhdr_raw_image_t* map, unsigned int x, unsigned int y
   const auto* pixels = static_cast<const uint8_t*>(map->planes[UHDR_PLANE_Y]);
   double source_x = (static_cast<double>(x) + 0.5) * map->w / output_width - 0.5;
   double source_y = (static_cast<double>(y) + 0.5) * map->h / output_height - 0.5;
-  source_x = std::max(0.0, std::min(source_x, static_cast<double>(map->w - 1)));
-  source_y = std::max(0.0, std::min(source_y, static_cast<double>(map->h - 1)));
+  source_x = (std::max)(0.0, (std::min)(source_x, static_cast<double>(map->w - 1)));
+  source_y = (std::max)(0.0, (std::min)(source_y, static_cast<double>(map->h - 1)));
   const unsigned int x0 = static_cast<unsigned int>(source_x);
   const unsigned int y0 = static_cast<unsigned int>(source_y);
-  const unsigned int x1 = std::min(x0 + 1, map->w - 1);
-  const unsigned int y1 = std::min(y0 + 1, map->h - 1);
+  const unsigned int x1 = (std::min)(x0 + 1, map->w - 1);
+  const unsigned int y1 = (std::min)(y0 + 1, map->h - 1);
   const double fx = source_x - x0;
   const double fy = source_y - y0;
   const double top = pixels[y0 * map->stride[UHDR_PLANE_Y] + x0] * (1.0 - fx) +
