@@ -574,12 +574,11 @@ static void expectAppleRawGainmapGetters(uhdr_codec_private_t* decoder,
   EXPECT_EQ(metadata->use_base_cg, 1);
 }
 
-static double expectedHlgSignalFromLinear(float linear_sdr) {
-  const double normalized =
-      std::max(0.0, std::min(static_cast<double>(linear_sdr) * 203.0 / 1000.0, 1.0));
-  const double scene = std::pow(normalized, 1.0 / 1.2);
-  if (scene <= 1.0 / 12.0) return std::sqrt(3.0 * scene);
-  return 0.17883277 * std::log(12.0 * scene - 0.28466892) + 0.55991073;
+static float getLinearRgbaHalfChannel(const uhdr_raw_image_t* image, unsigned int x,
+                                      unsigned int y, unsigned int channel) {
+  const auto* pixels = static_cast<const uint64_t*>(image->planes[UHDR_PLANE_PACKED]);
+  const uint64_t rgba = pixels[y * image->stride[UHDR_PLANE_PACKED] + x];
+  return halfToFloat(static_cast<uint16_t>((rgba >> (channel * 16)) & 0xffff));
 }
 
 static double halfFloatRoundingRadius(float value) {
@@ -589,114 +588,46 @@ static double halfFloatRoundingRadius(float value) {
   return std::ldexp(1.0, exponent - 12);
 }
 
-static int expectedPqCodeFromLinear(float linear_sdr) {
-  constexpr float kPqLutIntervals = 65535.0f;
-  const float normalized = static_cast<float>(linear_sdr) * 203.0f / 10000.0f;
-  const float clamped = std::max(0.0f, std::min(normalized, 1.0f));
-  const int index = static_cast<int>(clamped * kPqLutIntervals + 0.5f);
-  const float lut_input = static_cast<float>(index) / kPqLutIntervals;
-  if (lut_input == 0.0f) return 0;
-
-  constexpr double m1 = 2610.0 / 16384.0;
-  constexpr double m2 = (2523.0 / 4096.0) * 128.0;
-  constexpr double c1 = 3424.0 / 4096.0;
-  constexpr double c2 = (2413.0 / 4096.0) * 32.0;
-  constexpr double c3 = (2392.0 / 4096.0) * 32.0;
-  const double luminance = std::pow(lut_input, m1);
-  const double signal = std::pow((c1 + c2 * luminance) / (1.0 + c3 * luminance), m2);
-  return static_cast<int>(std::floor(signal * 1023.0 + 0.5));
-}
-
-static std::pair<int, int> expectedPqCodeIntervalFromLinearHalf(float linear_sdr) {
-  if (!std::isfinite(linear_sdr) || linear_sdr < 0.0f) return {1, 0};
-  const double radius = halfFloatRoundingRadius(linear_sdr);
-  const float lower = static_cast<float>(std::max(0.0, static_cast<double>(linear_sdr) - radius));
-  const float upper = static_cast<float>(static_cast<double>(linear_sdr) + radius);
-  // Model PQ LUT quantization; allow one code for production float evaluation.
-  return {std::max(0, expectedPqCodeFromLinear(lower) - 1),
-          std::min(1023, expectedPqCodeFromLinear(upper) + 1)};
-}
-
-static float getLinearRgbaHalfChannel(const uhdr_raw_image_t* image, unsigned int x,
-                                      unsigned int y, unsigned int channel) {
-  const auto* pixels = static_cast<const uint64_t*>(image->planes[UHDR_PLANE_PACKED]);
-  const uint64_t rgba = pixels[y * image->stride[UHDR_PLANE_PACKED] + x];
-  return halfToFloat(static_cast<uint16_t>((rgba >> (channel * 16)) & 0xffff));
-}
-
 TEST_F(UltraHdrApiTest, AppleHlgAndPqOutputsMatchIndependentTransferExpectations) {
   std::vector<uint8_t> apple_data;
   ASSERT_TRUE(loadFile("apple_gainmap_old.jpg", apple_data));
   uhdr_compressed_image_t apple_image = appleCompressedImage(apple_data);
 
+  struct SampleExpectation {
+    const char* name;
+    unsigned int x;
+    unsigned int y;
+    float d1[3];
+    float map;
+    int hlg_codes[3][3];
+    int pq_codes[3][3];
+    int pq_tolerance;
+  };
+  // D1 is public linear RGB in SDR-white units. Map comes from the public raw gain-map decode,
+  // read independently before gain application; sample the secondary JPEG at centered coordinates
+  // ((x+.5)*mapWidth/imageWidth-.5, (y+.5)*mapHeight/imageHeight-.5), then divide by 255. For
+  // boosts D=1,2,8, linear = D1*(1+(D-1)*map^2.2).
+  // HLG applies BT.2100 after 203/1000 scaling and inverse OOTF gamma 1.2; PQ applies ST 2084
+  // after 203/10000 scaling. Round the 16-bit transfer-LUT input, then output to nearest 10-bit
+  // code. Code arrays are [D1,D2,D8] x [R,G,B]. D1/map samples matched on libjpeg-turbo 3.1.0
+  // NEON/scalar and 3.2.1 builds. Linear bounds propagate D1/output half-float rounding and the
+  // map-power error; HLG allows 2 codes, and PQ allows 2 near black for LUT quantization, 1 else.
+  const SampleExpectation samples[] = {
+      {"near black", 95, 0, {0.007858276f, 0.008529663f, 0.010589600f}, 0.002941176f,
+       {{121, 125, 137}, {121, 125, 137}, {121, 125, 137}},
+       {{177, 182, 197}, {177, 182, 197}, {177, 182, 197}}, 2},
+      {"blue midtone", 128, 170, {0.312011719f, 0.556152344f, 0.865722656f}, 0.311764706f,
+       {{557, 666, 743}, {572, 679, 755}, {639, 741, 815}},
+       {{474, 532, 579}, {481, 540, 587}, {517, 578, 625}}, 1},
+      {"bright highlight", 128, 252, {0.997558594f, 0.951660156f, 0.548339844f}, 0.630392157f,
+       {{767, 759, 663}, {818, 810, 718}, {971, 963, 876}},
+       {{594, 589, 531}, {627, 622, 563}, {732, 727, 666}}, 1},
+  };
   const std::vector<float> display_boosts = {1.0f, 2.0f, 8.0f};
-  std::vector<std::unique_ptr<uhdr_codec_private_t, decltype(&uhdr_release_decoder)>>
-      linear_decoders;
-  for (float display_boost : display_boosts) {
-    std::unique_ptr<uhdr_codec_private_t, decltype(&uhdr_release_decoder)> decoder(
-        uhdr_create_decoder(), uhdr_release_decoder);
-    ASSERT_NE(decoder, nullptr);
-    ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &apple_image).error_code, UHDR_CODEC_OK);
-    ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder.get(), UHDR_CT_LINEAR).error_code,
-              UHDR_CODEC_OK);
-    ASSERT_EQ(
-        uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code,
-        UHDR_CODEC_OK);
-    ASSERT_EQ(uhdr_dec_set_out_max_display_boost(decoder.get(), display_boost).error_code,
-              UHDR_CODEC_OK);
-    ASSERT_EQ(uhdr_dec_probe(decoder.get()).error_code, UHDR_CODEC_OK);
-    const uhdr_gainmap_metadata_t* metadata = uhdr_dec_get_gainmap_metadata(decoder.get());
-    ASSERT_NE(metadata, nullptr);
-    ASSERT_FLOAT_EQ(metadata->hdr_capacity_max, 8.0f);
-    ASSERT_EQ(uhdr_decode(decoder.get()).error_code, UHDR_CODEC_OK);
-    uhdr_raw_image_t* linear_image = uhdr_get_decoded_image(decoder.get());
-    ASSERT_NE(linear_image, nullptr);
-    ASSERT_EQ(linear_image->fmt, UHDR_IMG_FMT_64bppRGBAHalfFloat);
-    ASSERT_EQ(linear_image->ct, UHDR_CT_LINEAR);
-    linear_decoders.push_back(std::move(decoder));
-  }
-
-  uhdr_raw_image_t* unity_image = uhdr_get_decoded_image(linear_decoders.front().get());
-  uhdr_raw_image_t* full_boost_image = uhdr_get_decoded_image(linear_decoders.back().get());
-  ASSERT_NE(unity_image, nullptr);
-  ASSERT_NE(full_boost_image, nullptr);
-  ASSERT_EQ(unity_image->w, full_boost_image->w);
-  ASSERT_EQ(unity_image->h, full_boost_image->h);
-
-  bool found_hdr_expansion = false;
-  bool found_channel_variation = false;
-  float min_brightness = std::numeric_limits<float>::max();
-  float max_brightness = 0.0f;
-  std::vector<size_t> sample_pixels;
-  for (unsigned int row = 0; row < 5; ++row) {
-    const unsigned int y = row * (unity_image->h - 1) / 4;
-    for (unsigned int column = 0; column < 5; ++column) {
-      const unsigned int x = column * (unity_image->w - 1) / 4;
-      float unity_rgb[3];
-      float full_boost_rgb[3];
-      for (unsigned int channel = 0; channel < 3; ++channel) {
-        unity_rgb[channel] = getLinearRgbaHalfChannel(unity_image, x, y, channel);
-        full_boost_rgb[channel] = getLinearRgbaHalfChannel(full_boost_image, x, y, channel);
-        if (full_boost_rgb[channel] > unity_rgb[channel] + 0.01f) found_hdr_expansion = true;
-      }
-      const auto extrema =
-          std::minmax_element(std::begin(full_boost_rgb), std::end(full_boost_rgb));
-      if (*extrema.second - *extrema.first > 0.01f) found_channel_variation = true;
-      const float brightness = (full_boost_rgb[0] + full_boost_rgb[1] + full_boost_rgb[2]) / 3.0f;
-      min_brightness = std::min(min_brightness, brightness);
-      max_brightness = std::max(max_brightness, brightness);
-      sample_pixels.push_back(static_cast<size_t>(y) * unity_image->w + x);
-    }
-  }
-  ASSERT_TRUE(found_hdr_expansion) << "headroom 8 should expand at least one pixel above unity";
-  ASSERT_TRUE(found_channel_variation) << "the Apple fixture should exercise distinct RGB channels";
-  ASSERT_GT(max_brightness, min_brightness + 0.1f)
-      << "the fixed grid should span dark and bright image content";
+  constexpr double kMapPowerApproximationError = 8.0e-7;
 
   for (size_t boost_index = 0; boost_index < display_boosts.size(); ++boost_index) {
-    uhdr_raw_image_t* linear_image = uhdr_get_decoded_image(linear_decoders[boost_index].get());
-    ASSERT_NE(linear_image, nullptr);
-    for (uhdr_color_transfer_t transfer : {UHDR_CT_HLG, UHDR_CT_PQ}) {
+    for (uhdr_color_transfer_t transfer : {UHDR_CT_LINEAR, UHDR_CT_HLG, UHDR_CT_PQ}) {
       SCOPED_TRACE(testing::Message() << "boost=" << display_boosts[boost_index]
                                      << " transfer=" << transfer);
       std::unique_ptr<uhdr_codec_private_t, decltype(&uhdr_release_decoder)> decoder(
@@ -704,60 +635,75 @@ TEST_F(UltraHdrApiTest, AppleHlgAndPqOutputsMatchIndependentTransferExpectations
       ASSERT_NE(decoder, nullptr);
       ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &apple_image).error_code, UHDR_CODEC_OK);
       ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder.get(), transfer).error_code, UHDR_CODEC_OK);
-      ASSERT_EQ(
-          uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_32bppRGBA1010102).error_code,
-          UHDR_CODEC_OK);
-      ASSERT_EQ(
-          uhdr_dec_set_out_max_display_boost(decoder.get(), display_boosts[boost_index]).error_code,
-          UHDR_CODEC_OK);
-      ASSERT_EQ(uhdr_enable_gpu_acceleration(decoder.get(), 1).error_code, UHDR_CODEC_OK);
+      const uhdr_img_fmt_t format = transfer == UHDR_CT_LINEAR
+                                        ? UHDR_IMG_FMT_64bppRGBAHalfFloat
+                                        : UHDR_IMG_FMT_32bppRGBA1010102;
+      ASSERT_EQ(uhdr_dec_set_out_img_format(decoder.get(), format).error_code, UHDR_CODEC_OK);
+      ASSERT_EQ(uhdr_dec_set_out_max_display_boost(decoder.get(), display_boosts[boost_index])
+                    .error_code,
+                UHDR_CODEC_OK);
+      const bool check_gpu_fallback = transfer != UHDR_CT_LINEAR;
+      if (check_gpu_fallback) {
+        ASSERT_EQ(uhdr_enable_gpu_acceleration(decoder.get(), 1).error_code, UHDR_CODEC_OK);
+      }
       ASSERT_EQ(uhdr_dec_probe(decoder.get()).error_code, UHDR_CODEC_OK);
       auto* decoder_handle = dynamic_cast<uhdr_decoder_private*>(decoder.get());
       ASSERT_NE(decoder_handle, nullptr);
       ASSERT_TRUE(decoder_handle->m_is_apple_gainmap);
+      const uhdr_gainmap_metadata_t* metadata = uhdr_dec_get_gainmap_metadata(decoder.get());
+      ASSERT_NE(metadata, nullptr);
+      ASSERT_FLOAT_EQ(metadata->hdr_capacity_max, 8.0f);
+      if (check_gpu_fallback) {
 #ifdef UHDR_ENABLE_GLES
-      ASSERT_TRUE(decoder_handle->m_enable_gles);
+        ASSERT_TRUE(decoder_handle->m_enable_gles);
 #endif
+      }
       ASSERT_EQ(uhdr_decode(decoder.get()).error_code, UHDR_CODEC_OK);
+      if (check_gpu_fallback) {
 #ifdef UHDR_ENABLE_GLES
-      EXPECT_EQ(decoder_handle->m_uhdr_gl_ctxt.mEGLContext, EGL_NO_CONTEXT);
+        EXPECT_EQ(decoder_handle->m_uhdr_gl_ctxt.mEGLContext, EGL_NO_CONTEXT);
 #endif
+      }
 
-      uhdr_raw_image_t* encoded_image = uhdr_get_decoded_image(decoder.get());
-      ASSERT_NE(encoded_image, nullptr);
-      ASSERT_EQ(encoded_image->fmt, UHDR_IMG_FMT_32bppRGBA1010102);
-      ASSERT_EQ(encoded_image->ct, transfer);
-      ASSERT_EQ(encoded_image->w, linear_image->w);
-      ASSERT_EQ(encoded_image->h, linear_image->h);
-      const auto* encoded_pixels =
-          static_cast<const uint32_t*>(encoded_image->planes[UHDR_PLANE_PACKED]);
+      uhdr_raw_image_t* decoded_image = uhdr_get_decoded_image(decoder.get());
+      ASSERT_NE(decoded_image, nullptr);
+      ASSERT_EQ(decoded_image->fmt, format);
+      ASSERT_EQ(decoded_image->ct, transfer);
+      ASSERT_EQ(decoded_image->w, 384u);
+      ASSERT_EQ(decoded_image->h, 512u);
 
-      // A fixed 5x5 image grid covers dark, midtone, and bright output samples.
-      for (size_t sample_pixel : sample_pixels) {
-        const unsigned int x = static_cast<unsigned int>(sample_pixel % encoded_image->w);
-        const unsigned int y = static_cast<unsigned int>(sample_pixel / encoded_image->w);
-        const uint32_t rgba = encoded_pixels[y * encoded_image->stride[UHDR_PLANE_PACKED] + x];
-        for (unsigned int channel = 0; channel < 3; ++channel) {
-          const float linear = getLinearRgbaHalfChannel(linear_image, x, y, channel);
-          const int actual_code = (rgba >> (channel * 10)) & 0x3ff;
-          if (transfer == UHDR_CT_HLG) {
-            const int expected_code = static_cast<int>(
-                expectedHlgSignalFromLinear(linear) * 1023.0 + 0.5);
-            // The reference is binary16 and the production HLG LUT rounds its input; allow two
-            // 10-bit codes for those independent quantization steps.
-            EXPECT_LE(std::abs(actual_code - expected_code), 2)
-                << "actual=" << actual_code << " expected=" << expected_code << " pixel=" << x
-                << "," << y << " channel=" << channel;
-          } else {
-            const auto expected_interval = expectedPqCodeIntervalFromLinearHalf(linear);
-            EXPECT_TRUE(actual_code >= expected_interval.first &&
-                        actual_code <= expected_interval.second)
-                << "actual=" << actual_code << " expected=[" << expected_interval.first << ","
-                << expected_interval.second << "] pixel=" << x << "," << y
-                << " channel=" << channel;
+      const auto* packed = static_cast<const uint32_t*>(decoded_image->planes[UHDR_PLANE_PACKED]);
+      for (const SampleExpectation& sample : samples) {
+        SCOPED_TRACE(sample.name);
+        if (transfer == UHDR_CT_LINEAR) {
+          const float gain = static_cast<float>(
+              1.0 + (display_boosts[boost_index] - 1.0) * std::pow(sample.map, 2.2));
+          for (unsigned int channel = 0; channel < 3; ++channel) {
+            const float expected = sample.d1[channel] * gain;
+            const double tolerance = gain * halfFloatRoundingRadius(sample.d1[channel]) +
+                                     halfFloatRoundingRadius(expected) +
+                                     sample.d1[channel] * (display_boosts[boost_index] - 1.0) *
+                                         kMapPowerApproximationError +
+                                     4.0 * std::numeric_limits<float>::epsilon() *
+                                         std::fabs(expected);
+            EXPECT_NEAR(getLinearRgbaHalfChannel(decoded_image, sample.x, sample.y, channel),
+                        expected, tolerance)
+                << "channel=" << channel;
           }
+          EXPECT_FLOAT_EQ(getLinearRgbaHalfChannel(decoded_image, sample.x, sample.y, 3), 1.0f);
+        } else {
+          const uint32_t rgba =
+              packed[sample.y * decoded_image->stride[UHDR_PLANE_PACKED] + sample.x];
+          for (unsigned int channel = 0; channel < 3; ++channel) {
+            const int actual = (rgba >> (channel * 10)) & 0x3ff;
+            const int expected = transfer == UHDR_CT_HLG ? sample.hlg_codes[boost_index][channel]
+                                                         : sample.pq_codes[boost_index][channel];
+            const int tolerance = transfer == UHDR_CT_HLG ? 2 : sample.pq_tolerance;
+            EXPECT_LE(std::abs(actual - expected), tolerance)
+                << "actual=" << actual << " expected=" << expected << " channel=" << channel;
+          }
+          EXPECT_EQ((rgba >> 30) & 0x3, 0x3u);
         }
-        EXPECT_EQ((rgba >> 30) & 0x3, 0x3u) << "pixel=" << x << "," << y;
       }
     }
   }

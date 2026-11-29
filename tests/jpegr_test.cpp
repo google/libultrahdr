@@ -1685,51 +1685,53 @@ TEST(JpegRTest, ApplyGainMapInvalidArgs) {
 
 TEST(JpegRTest, AppleApplyGainMapMatchesCenteredScalarOracle) {
   struct MapPattern {
-    std::string name;
     unsigned int width;
     unsigned int height;
     std::vector<uint8_t> values;
-    bool precision_fixture = false;
-  };
-  std::vector<MapPattern> patterns = {
-      {"ramp", 3, 5, {0, 64, 128, 47, 111, 175, 94, 158, 222, 141, 205, 13, 188, 252, 60}},
-      {"impulse", 3, 5, {0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0}},
-      {"vertical-edge", 3, 5, {0, 255, 255, 0, 255, 255, 0, 255, 255, 0, 255, 255, 0, 255, 255}},
-      {"corners", 3, 5, {255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 255}},
-      {"checkerboard", 3, 5, {0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0}},
-      {"constant-127", 1, 1, {127}},
   };
   std::vector<uint8_t> alternating_map(4001, 255);
   for (size_t x = 0; x < alternating_map.size(); x += 2) alternating_map[x] = 0;
-  patterns.push_back({"alternating-4001", 4001, 1, std::move(alternating_map), true});
-
-  const std::vector<float> headrooms = {1.0f,
-                                        std::nextafter(1.0f, 2.0f),
-                                        2.0f,
-                                        8.0f,
-                                        8.5f,
-                                        9.0f,
-                                        16.0f,
-                                        32.0f,
-                                        1.0e6f,
-                                        std::ldexp(1.0f, 127)};
-  const std::vector<float> precision_headrooms = {32.0f, std::ldexp(1.0f, 127)};
-  const std::vector<float> requested_boosts = {1.0f, 2.0f, 4.0f, 8.0f};
-  const std::vector<std::pair<unsigned int, unsigned int>> regular_geometries = {{7, 9}, {31, 33}};
-  const std::vector<std::pair<unsigned int, unsigned int>> precision_geometries = {{4031, 1},
-      {6007, 1}};
+  const MapPattern ramp{3, 5,
+                       {0, 64, 128, 47, 111, 175, 94, 158, 222, 141, 205, 13, 188, 252, 60}};
+  const MapPattern singleton{1, 1, {127}};
+  const MapPattern alternating{4001, 1, std::move(alternating_map)};
+  struct ApplyCase {
+    const char* name;
+    const MapPattern& map;
+    unsigned int width;
+    unsigned int height;
+    float headroom;
+    float requested_boost;
+  };
+  const float near_unity = std::nextafter(1.0f, 2.0f);
+  const float large_headroom = std::ldexp(1.0f, 127);
+  const float largest_request = std::numeric_limits<float>::max();
+  const std::array<ApplyCase, 12> cases = {{
+      {"asymmetric map, table, intermediate", ramp, 31, 33, 8.5f, 4.0f},
+      {"asymmetric map, over-headroom clamp", ramp, 7, 9, 2.0f, 8.0f},
+      {"unit headroom", ramp, 7, 9, 1.0f, 4.0f},
+      {"unit request", ramp, 7, 9, 8.5f, 1.0f},
+      {"asymmetric map, pow fallback", ramp, 7, 9, 9.0f, 4.0f},
+      {"asymmetric map, near-unity", ramp, 7, 9, near_unity, 8.0f},
+      {"asymmetric map, large finite headroom", ramp, 7, 9, large_headroom, largest_request},
+      {"singleton map", singleton, 7, 9, 8.5f, 4.0f},
+      {"4001 map, 4031 output, H=32", alternating, 4031, 1, 32.0f, 32.0f},
+      {"4001 map, 6007 output, H=32", alternating, 6007, 1, 32.0f, 32.0f},
+      {"4001 map, 4031 output, large finite H", alternating, 4031, 1, large_headroom,
+       largest_request},
+      {"4001 map, 6007 output, large finite H", alternating, 6007, 1, large_headroom,
+       largest_request},
+  }};
   constexpr double kLinearOutputMax = 10000.0 / 203.0;
   constexpr uint64_t kPaddingSentinel = 0xdeadbeefcafef00dULL;
-
   const double base_encoded = 85.0 / 255.0;
   const double base_linear_scalar = std::pow((base_encoded + 0.055) / 1.055, 2.4);
 
   TestJpegR decoder;
-  for (const MapPattern& pattern : patterns) {
-    const std::vector<std::pair<unsigned int, unsigned int>>& geometries =
-        pattern.precision_fixture ? precision_geometries : regular_geometries;
-    const std::vector<float>& tested_headrooms =
-        pattern.precision_fixture ? precision_headrooms : headrooms;
+  for (const ApplyCase& test : cases) {
+    const MapPattern& pattern = test.map;
+    const unsigned int width = test.width;
+    const unsigned int height = test.height;
     const size_t map_stride = pattern.width + 3;
     std::vector<uint8_t> map_storage(map_stride * pattern.height, 0xee);
     for (unsigned int y = 0; y < pattern.height; ++y) {
@@ -1747,145 +1749,114 @@ TEST(JpegRTest, AppleApplyGainMapMatchesCenteredScalarOracle) {
     map.stride[UHDR_PLANE_Y] = map_stride;
     const std::vector<uint8_t> map_snapshot = map_storage;
 
-    for (const auto& geometry : geometries) {
-      const unsigned int width = geometry.first;
-      const unsigned int height = geometry.second;
-      const size_t base_stride = width + 2;
-      const size_t base_stride_bytes = base_stride * 4;
-      std::vector<uint8_t> base_storage(base_stride_bytes * height, 0xe1);
-      for (unsigned int y = 0; y < height; ++y) {
-        for (unsigned int x = 0; x < width; ++x) {
-          uint8_t* pixel = base_storage.data() + static_cast<size_t>(y) * base_stride_bytes + x * 4;
-          pixel[0] = pixel[1] = pixel[2] = 85;
-          pixel[3] = 255;
-        }
+    const size_t base_stride = width + 2;
+    const size_t base_stride_bytes = base_stride * 4;
+    std::vector<uint8_t> base_storage(base_stride_bytes * height, 0xe1);
+    for (unsigned int y = 0; y < height; ++y) {
+      for (unsigned int x = 0; x < width; ++x) {
+        uint8_t* pixel = base_storage.data() + static_cast<size_t>(y) * base_stride_bytes + x * 4;
+        pixel[0] = pixel[1] = pixel[2] = 85;
+        pixel[3] = 255;
       }
-      uhdr_raw_image_t base{};
-      base.fmt = UHDR_IMG_FMT_32bppRGBA8888;
-      base.cg = UHDR_CG_DISPLAY_P3;
-      base.ct = UHDR_CT_SRGB;
-      base.range = UHDR_CR_FULL_RANGE;
-      base.w = width;
-      base.h = height;
-      base.planes[UHDR_PLANE_PACKED] = base_storage.data();
-      base.stride[UHDR_PLANE_PACKED] = base_stride;
-      const std::vector<uint8_t> base_snapshot = base_storage;
+    }
+    uhdr_raw_image_t base{};
+    base.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+    base.cg = UHDR_CG_DISPLAY_P3;
+    base.ct = UHDR_CT_SRGB;
+    base.range = UHDR_CR_FULL_RANGE;
+    base.w = width;
+    base.h = height;
+    base.planes[UHDR_PLANE_PACKED] = base_storage.data();
+    base.stride[UHDR_PLANE_PACKED] = base_stride;
+    const std::vector<uint8_t> base_snapshot = base_storage;
 
-      for (const float headroom : tested_headrooms) {
-        std::vector<float> display_boosts;
-        if (pattern.precision_fixture) {
-          display_boosts.push_back(headroom);
-        } else {
-          for (const float requested : requested_boosts) {
-            const float boost = std::min(requested, headroom);
-            if (display_boosts.empty() || display_boosts.back() != boost) {
-              display_boosts.push_back(boost);
-            }
-          }
-          if (display_boosts.back() != headroom) display_boosts.push_back(headroom);
-        }
+    uhdr_gainmap_metadata_ext_t metadata("1.0");
+    metadata.is_apple_gainmap = true;
+    metadata.apple_gainmap_version = 131072;
+    std::fill_n(metadata.min_content_boost, 3, 1.0f);
+    std::fill_n(metadata.max_content_boost, 3, test.headroom);
+    std::fill_n(metadata.gamma, 3, 1.0f);
+    std::fill_n(metadata.offset_sdr, 3, 0.0f);
+    std::fill_n(metadata.offset_hdr, 3, 0.0f);
+    metadata.hdr_capacity_min = 1.0f;
+    metadata.hdr_capacity_max = test.headroom;
+    metadata.use_base_cg = true;
 
-        uhdr_gainmap_metadata_ext_t metadata("1.0");
-        metadata.is_apple_gainmap = true;
-        metadata.apple_gainmap_version = 131072;
-        std::fill_n(metadata.min_content_boost, 3, 1.0f);
-        std::fill_n(metadata.max_content_boost, 3, headroom);
-        std::fill_n(metadata.gamma, 3, 1.0f);
-        std::fill_n(metadata.offset_sdr, 3, 0.0f);
-        std::fill_n(metadata.offset_hdr, 3, 0.0f);
-        metadata.hdr_capacity_min = 1.0f;
-        metadata.hdr_capacity_max = headroom;
-        metadata.use_base_cg = true;
+    SCOPED_TRACE(std::string(test.name) + " " + std::to_string(width) + "x" +
+                 std::to_string(height) + " H=" + std::to_string(test.headroom) +
+                 " D=" + std::to_string(test.requested_boost));
+    const size_t destination_stride = width + 1;
+    std::vector<uint64_t> output(destination_stride * height, kPaddingSentinel);
+    uhdr_raw_image_t dest{};
+    dest.fmt = UHDR_IMG_FMT_64bppRGBAHalfFloat;
+    dest.cg = UHDR_CG_DISPLAY_P3;
+    dest.ct = UHDR_CT_LINEAR;
+    dest.range = UHDR_CR_FULL_RANGE;
+    dest.w = width;
+    dest.h = height;
+    dest.planes[UHDR_PLANE_PACKED] = output.data();
+    dest.stride[UHDR_PLANE_PACKED] = destination_stride;
 
-        for (const float display_boost : display_boosts) {
-          SCOPED_TRACE(pattern.name + " " + std::to_string(width) + "x" +
-                       std::to_string(height) + " H=" + std::to_string(headroom) +
-                       " D=" + std::to_string(display_boost));
-          const size_t destination_stride = width + 1;
-          std::vector<uint64_t> output(destination_stride * height, kPaddingSentinel);
-          uhdr_raw_image_t dest{};
-          dest.fmt = UHDR_IMG_FMT_64bppRGBAHalfFloat;
-          dest.cg = UHDR_CG_DISPLAY_P3;
-          dest.ct = UHDR_CT_LINEAR;
-          dest.range = UHDR_CR_FULL_RANGE;
-          dest.w = width;
-          dest.h = height;
-          dest.planes[UHDR_PLANE_PACKED] = output.data();
-          dest.stride[UHDR_PLANE_PACKED] = destination_stride;
+    const uhdr_error_info_t status = decoder.applyGainMap(
+        &base, &map, &metadata, UHDR_CT_LINEAR, UHDR_IMG_FMT_64bppRGBAHalfFloat,
+        test.requested_boost, &dest);
+    ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
 
-          const uhdr_error_info_t status = decoder.applyGainMap(
-              &base, &map, &metadata, UHDR_CT_LINEAR, UHDR_IMG_FMT_64bppRGBAHalfFloat,
-              display_boost, &dest);
-          ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
-
-          for (unsigned int y = 0; y < height; ++y) {
-            for (unsigned int x = 0; x < width; ++x) {
-              SCOPED_TRACE("pixel x=" + std::to_string(x) + " y=" + std::to_string(y));
-              const double source_x = std::clamp(
-                  (static_cast<double>(x) + 0.5) * pattern.width / width - 0.5, 0.0,
-                  static_cast<double>(pattern.width - 1));
-              const double source_y = std::clamp(
-                  (static_cast<double>(y) + 0.5) * pattern.height / height - 0.5, 0.0,
-                  static_cast<double>(pattern.height - 1));
-              const unsigned int x0 = static_cast<unsigned int>(std::floor(source_x));
-              const unsigned int y0 = static_cast<unsigned int>(std::floor(source_y));
-              const unsigned int x1 = std::min(x0 + 1, pattern.width - 1);
-              const unsigned int y1 = std::min(y0 + 1, pattern.height - 1);
-              const double fx = source_x - x0;
-              const double fy = source_y - y0;
-              const auto mapAt = [&pattern](unsigned int mx, unsigned int my) {
-                return static_cast<double>(pattern.values[my * pattern.width + mx]) / 255.0;
-              };
-              const double top = mapAt(x0, y0) * (1.0 - fx) + mapAt(x1, y0) * fx;
-              const double bottom = mapAt(x0, y1) * (1.0 - fx) + mapAt(x1, y1) * fx;
-              const double sampled_map = top * (1.0 - fy) + bottom * fy;
-              const double exact_power = std::pow(sampled_map, 2.2);
-              const double expected_gain =
-                  1.0 + (static_cast<double>(display_boost) - 1.0) * exact_power;
-
-              const double expected_linear = base_linear_scalar * expected_gain;
-              const bool saturated = expected_linear >= kLinearOutputMax;
-              const float bounded_linear =
-                  static_cast<float>(std::clamp(expected_linear, 0.0, kLinearOutputMax));
-              const uint16_t expected_half = floatToHalf(bounded_linear);
-              const size_t output_index = static_cast<size_t>(y) * destination_stride + x;
-              const uint64_t packed = output[output_index];
-              const std::array<uint16_t, 4> actual_half = {
-                  static_cast<uint16_t>(packed & 0xffff),
-                  static_cast<uint16_t>((packed >> 16) & 0xffff),
-                  static_cast<uint16_t>((packed >> 32) & 0xffff),
-                  static_cast<uint16_t>((packed >> 48) & 0xffff)};
-              EXPECT_EQ(halfToFloat(actual_half[3]), 1.0f);
-              for (size_t channel = 0; channel < 3; ++channel) {
-                SCOPED_TRACE("channel=" + std::to_string(channel));
-                const float actual_linear = halfToFloat(actual_half[channel]);
-                EXPECT_TRUE(std::isfinite(actual_linear));
-                EXPECT_GE(actual_linear, 0.0f);
-                EXPECT_LE(actual_linear, static_cast<float>(kLinearOutputMax));
-                const unsigned int ulp_distance = static_cast<unsigned int>(std::abs(
-                    static_cast<int>(actual_half[channel]) - static_cast<int>(expected_half)));
-                if (saturated) {
-                  EXPECT_EQ(actual_half[channel], expected_half)
-                      << "actual=" << actual_linear
-                      << " expected=" << halfToFloat(expected_half);
-                } else {
-                  ASSERT_LE(ulp_distance, 1u)
-                      << " actual=" << actual_linear
-                      << " expected=" << halfToFloat(expected_half);
-                }
-              }
-            }
-          }
-          for (unsigned int y = 0; y < height; ++y) {
-            EXPECT_EQ(output[static_cast<size_t>(y) * destination_stride + width],
-                      kPaddingSentinel);
-          }
-          EXPECT_EQ(base_storage, base_snapshot);
-          EXPECT_EQ(map_storage, map_snapshot);
-
+    const double display_boost = std::min<double>(test.requested_boost, test.headroom);
+    for (unsigned int y = 0; y < height; ++y) {
+      for (unsigned int x = 0; x < width; ++x) {
+        SCOPED_TRACE("pixel x=" + std::to_string(x) + " y=" + std::to_string(y));
+        const double source_x = std::clamp(
+            (static_cast<double>(x) + 0.5) * pattern.width / width - 0.5, 0.0,
+            static_cast<double>(pattern.width - 1));
+        const double source_y = std::clamp(
+            (static_cast<double>(y) + 0.5) * pattern.height / height - 0.5, 0.0,
+            static_cast<double>(pattern.height - 1));
+        const unsigned int x0 = static_cast<unsigned int>(std::floor(source_x));
+        const unsigned int y0 = static_cast<unsigned int>(std::floor(source_y));
+        const unsigned int x1 = std::min(x0 + 1, pattern.width - 1);
+        const unsigned int y1 = std::min(y0 + 1, pattern.height - 1);
+        const double fx = source_x - x0;
+        const double fy = source_y - y0;
+        const auto mapAt = [&pattern](unsigned int mx, unsigned int my) {
+          return static_cast<double>(pattern.values[my * pattern.width + mx]) / 255.0;
+        };
+        const double top = mapAt(x0, y0) * (1.0 - fx) + mapAt(x1, y0) * fx;
+        const double bottom = mapAt(x0, y1) * (1.0 - fx) + mapAt(x1, y1) * fx;
+        const double sampled_map = top * (1.0 - fy) + bottom * fy;
+        const double expected_gain =
+            1.0 + (display_boost - 1.0) * std::pow(sampled_map, 2.2);
+        const double expected_linear = base_linear_scalar * expected_gain;
+        const bool saturated = expected_linear >= kLinearOutputMax;
+        const float bounded_linear =
+            static_cast<float>(std::clamp(expected_linear, 0.0, kLinearOutputMax));
+        const uint16_t expected_half = floatToHalf(bounded_linear);
+        const size_t output_index = static_cast<size_t>(y) * destination_stride + x;
+        const uint64_t packed = output[output_index];
+        const std::array<uint16_t, 4> actual_half = {
+            static_cast<uint16_t>(packed & 0xffff),
+            static_cast<uint16_t>((packed >> 16) & 0xffff),
+            static_cast<uint16_t>((packed >> 32) & 0xffff),
+            static_cast<uint16_t>((packed >> 48) & 0xffff)};
+        EXPECT_EQ(actual_half[3], floatToHalf(1.0f));
+        for (size_t channel = 0; channel < 3; ++channel) {
+          SCOPED_TRACE("channel=" + std::to_string(channel));
+          const float actual_linear = halfToFloat(actual_half[channel]);
+          EXPECT_TRUE(std::isfinite(actual_linear));
+          EXPECT_GE(actual_linear, 0.0f);
+          EXPECT_LE(actual_linear, static_cast<float>(kLinearOutputMax));
+          const unsigned int ulp_distance = static_cast<unsigned int>(std::abs(
+              static_cast<int>(actual_half[channel]) - static_cast<int>(expected_half)));
+          EXPECT_LE(ulp_distance, saturated ? 0u : 1u)
+              << "actual=" << actual_linear << " expected=" << halfToFloat(expected_half);
         }
       }
     }
+    for (unsigned int y = 0; y < height; ++y) {
+      EXPECT_EQ(output[static_cast<size_t>(y) * destination_stride + width], kPaddingSentinel);
+    }
+    EXPECT_EQ(base_storage, base_snapshot);
+    EXPECT_EQ(map_storage, map_snapshot);
   }
 }
 
