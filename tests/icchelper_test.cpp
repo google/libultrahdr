@@ -120,6 +120,10 @@ TEST_F(IccHelperTest, iccUnalignedColorantOffset) {
                               reinterpret_cast<uint8_t*>(icc->getData()) + icc->getLength());
   buffer.push_back(0);
   uint8_t* icc_bytes = buffer.data() + kICCIdentifierSize;
+  uint32_t updated_rxyz_size_be =
+      Endian_SwapBE32(static_cast<uint32_t>(buffer.size() - kICCIdentifierSize));
+  memcpy(icc_bytes + offsetof(ICCHeader, size), &updated_rxyz_size_be,
+         sizeof(updated_rxyz_size_be));
   uint32_t tag_count_be;
   memcpy(&tag_count_be, icc_bytes + offsetof(ICCHeader, tag_count), sizeof(tag_count_be));
   size_t tag_count = Endian_SwapBE32(tag_count_be);
@@ -180,6 +184,10 @@ TEST_F(IccHelperTest, iccUnalignedColorantOffset) {
   }
   ASSERT_TRUE(found_cicp);
   hlg_buf.insert(hlg_buf.end(), cicp_data.begin(), cicp_data.end());
+  uint32_t updated_hlg_size_be =
+      Endian_SwapBE32(static_cast<uint32_t>(hlg_buf.size() - kICCIdentifierSize));
+  memcpy(hlg_buf.data() + kICCIdentifierSize + offsetof(ICCHeader, size), &updated_hlg_size_be,
+         sizeof(updated_hlg_size_be));
   EXPECT_EQ(IccHelper::readIccColorGamut(hlg_buf.data(), hlg_buf.size()), UHDR_CG_DISPLAY_P3);
 }
 
