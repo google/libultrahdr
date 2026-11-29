@@ -34,6 +34,7 @@ struct jpeg_info_struct {
   unsigned int width;
   unsigned int height;
   unsigned int numComponents;
+  unsigned int bitDepth;
 };
 
 /*

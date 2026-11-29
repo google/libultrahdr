@@ -101,6 +101,9 @@ class JpegDecoderHelper {
   /*!\brief returns number of components in image */
   unsigned int getNumComponentsInImage() { return mNumComponents; }
 
+  /*!\brief returns JPEG sample precision */
+  unsigned int getDataPrecision() { return mDataPrecision; }
+
   /*!\brief returns pointer to xmp block present in input image */
   void* getXMPPtr() { return mXMPBuffer.data(); }
 
@@ -152,6 +155,7 @@ class JpegDecoderHelper {
   // image attributes
   uhdr_img_fmt_t mOutFormat;
   unsigned int mNumComponents;
+  unsigned int mDataPrecision = 0;
   unsigned int mPlaneWidth[kMaxNumComponents];
   unsigned int mPlaneHeight[kMaxNumComponents];
   unsigned int mPlaneHStride[kMaxNumComponents];

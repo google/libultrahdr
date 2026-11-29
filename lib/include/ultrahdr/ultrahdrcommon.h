@@ -253,6 +253,8 @@ typedef struct uhdr_gainmap_metadata_ext : uhdr_gainmap_metadata {
   }
 
   std::string version;         /**< Ultra HDR format version */
+  bool is_apple_gainmap = false;
+  uint32_t apple_gainmap_version = 0;
 } uhdr_gainmap_metadata_ext_t; /**< alias for struct uhdr_gainmap_metadata */
 
 #ifdef UHDR_ENABLE_GLES
@@ -377,6 +379,8 @@ bool isBufferDataContiguous(uhdr_raw_image_t* img);
 #endif
 
 uhdr_error_info_t uhdr_validate_gainmap_metadata_descriptor(uhdr_gainmap_metadata_t* metadata);
+bool shouldUseGlesForJpegDecoder(bool requested, uhdr_color_transfer_t output_transfer,
+                                 bool has_effects, bool is_apple_gainmap);
 
 }  // namespace ultrahdr
 
@@ -440,6 +444,7 @@ struct uhdr_decoder_private : uhdr_codec_private {
   std::vector<uint8_t> m_gainmap_img;
   uhdr_mem_block_t m_gainmap_img_block;
   uhdr_gainmap_metadata_t m_metadata;
+  bool m_is_apple_gainmap = false;
   uhdr_error_info_t m_probe_call_status;
   uhdr_error_info_t m_decode_call_status;
 };

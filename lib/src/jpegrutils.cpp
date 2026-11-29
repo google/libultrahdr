@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 
 #include "ultrahdr/ultrahdrcommon.h"
 #include "ultrahdr/jpegr.h"
@@ -108,6 +109,20 @@ uhdr_error_info_t Write(uhdr_compressed_image_t* destination, const void* source
 // Extremely simple XML Handler - just searches for interesting elements
 class XMPXmlHandler : public XmlHandler {
  public:
+  struct AppleField {
+    string value;
+    bool present = false;
+    bool duplicate = false;
+    bool invalid = false;
+  };
+
+  struct AppleFields {
+    AppleField version;
+    AppleField headroom;
+    AppleField nativeFormat;
+    AppleField storedFormat;
+  };
+
   XMPXmlHandler() : XmlHandler() {
     state = NotStrarted;
     versionFound = false;
@@ -127,16 +142,18 @@ class XMPXmlHandler : public XmlHandler {
   virtual DataMatchResult StartElement(const XmlTokenContext& context) {
     string val;
     if (context.BuildTokenValue(&val)) {
+      FinalizeAppleStartTag();
+      if (!appleElements.empty() && appleElements.back().appleElementField != nullptr) {
+        appleElements.back().appleElementField->invalid = true;
+      }
+      AppleElement element;
+      element.name = val;
+      appleElements.push_back(std::move(element));
+
       if (!val.compare(containerName)) {
         state = Started;
       } else if (state == Started) {
-        if (val.find(kAppleMapVersion) != string::npos) {
-          lastElementName = kAppleMapVersion;
-        } else if (val.find(kAppleMapHeadroom) != string::npos) {
-          lastElementName = kAppleMapHeadroom;
-        } else {
-          lastElementName = "Unknown";
-        }
+        lastElementName = "Unknown";
       } else {
         if (state != Done) {
           state = NotStrarted;
@@ -147,6 +164,7 @@ class XMPXmlHandler : public XmlHandler {
   }
 
   virtual DataMatchResult FinishElement(const XmlTokenContext& context) {
+    FinalizeAppleStartTag();
     if (state == Started) {
       if (lastElementName.empty()) {
         state = Done;
@@ -155,30 +173,28 @@ class XMPXmlHandler : public XmlHandler {
         lastElementName = "";
       }
     }
+    if (!appleElements.empty()) appleElements.pop_back();
     return context.GetResult();
   }
 
   virtual DataMatchResult ElementContent(const XmlTokenContext& context) {
     string val;
-    if (state == Started && !lastElementName.empty()) {
-      if (context.BuildTokenValue(&val)) {
-        if (!lastElementName.compare(kAppleMapVersion)) {
-          versionStr = val;
-          versionFound = true;
-          isApple = true;
-        } else if (!lastElementName.compare(kAppleMapHeadroom)) {
-          maxContentBoostStr = val;
-          maxContentBoostFound = true;
-        }
-      }
+    FinalizeAppleStartTag();
+    context.BuildTokenValue(&val);
+    if (!appleElements.empty() && appleElements.back().appleElementField != nullptr) {
+      appleElements.back().appleElementField->value += val;
     }
     return context.GetResult();
   }
 
   virtual DataMatchResult AttributeName(const XmlTokenContext& context) {
     string val;
+    const bool nameComplete = context.BuildTokenValue(&val);
+    if (nameComplete && !appleElements.empty()) {
+      appleElements.back().currentAttributeName = val;
+    }
     if (state == Started) {
-      if (context.BuildTokenValue(&val)) {
+      if (nameComplete) {
         if (!val.compare(versionAttrName)) {
           lastAttributeName = versionAttrName;
         } else if (!val.compare(maxContentBoostAttrName)) {
@@ -207,8 +223,18 @@ class XMPXmlHandler : public XmlHandler {
 
   virtual DataMatchResult AttributeValue(const XmlTokenContext& context) {
     string val;
+    const bool valueComplete = context.BuildTokenValue(&val, true);
+    if (!appleElements.empty()) {
+      AppleElement& element = appleElements.back();
+      element.currentAttributeValue += val;
+      if (valueComplete) {
+        element.attributes.push_back({element.currentAttributeName, element.currentAttributeValue});
+        element.currentAttributeName.clear();
+        element.currentAttributeValue.clear();
+      }
+    }
     if (state == Started) {
-      if (context.BuildTokenValue(&val, true)) {
+      if (valueComplete) {
         if (!lastAttributeName.compare(versionAttrName)) {
           versionStr = val;
           versionFound = true;
@@ -258,7 +284,7 @@ class XMPXmlHandler : public XmlHandler {
       stringstream ss(maxContentBoostStr);
       float val;
       if (ss >> val) {
-        *max_content_boost = exp2(val);
+        *max_content_boost = isApple ? val : exp2(val);
         return true;
       } else {
         return false;
@@ -383,7 +409,93 @@ class XMPXmlHandler : public XmlHandler {
 
   bool getIsApple() const { return isApple; }
 
+  const AppleFields& getAppleFields() const { return appleFields; }
+
  private:
+  struct AppleAttribute {
+    string name;
+    string value;
+  };
+
+  struct AppleElement {
+    string name;
+    string currentAttributeName;
+    string currentAttributeValue;
+    map<string, string> namespaceDeclarations;
+    vector<AppleAttribute> attributes;
+    AppleField* appleElementField = nullptr;
+    bool insideDescription = false;
+    bool startTagFinalized = false;
+  };
+
+  struct ExpandedName {
+    string localName;
+    string namespaceUri;
+  };
+
+  ExpandedName ResolveQName(const string& name, bool isAttribute) const {
+    const size_t colon = name.find(':');
+    const string localName = colon == string::npos ? name : name.substr(colon + 1);
+    if (isAttribute && colon == string::npos) return {localName, ""};
+    const string prefix = colon == string::npos ? "" : name.substr(0, colon);
+    for (auto element = appleElements.rbegin(); element != appleElements.rend(); ++element) {
+      auto declaration = element->namespaceDeclarations.find(prefix);
+      if (declaration != element->namespaceDeclarations.end()) {
+        return {localName, declaration->second};
+      }
+    }
+    return {localName, ""};
+  }
+
+  AppleField* FindAppleField(const ExpandedName& name) {
+    if (name.namespaceUri == kAppleMapUri) {
+      if (name.localName == kAppleMapVersion) return &appleFields.version;
+      if (name.localName == kAppleMapHeadroom) return &appleFields.headroom;
+    } else if (name.namespaceUri == kAppleCameraUri) {
+      if (name.localName == kAppleNativeFormat) return &appleFields.nativeFormat;
+      if (name.localName == kAppleStoredFormat) return &appleFields.storedFormat;
+    }
+    return nullptr;
+  }
+
+  void RecordAppleField(AppleField* field, const string& value) {
+    if (field->present) field->duplicate = true;
+    field->present = true;
+    field->value = value;
+    if (field == &appleFields.version) isApple = true;
+  }
+
+  void FinalizeAppleStartTag() {
+    if (appleElements.empty()) return;
+    AppleElement& element = appleElements.back();
+    if (element.startTagFinalized) return;
+
+    for (const AppleAttribute& attribute : element.attributes) {
+      if (attribute.name == "xmlns") {
+        element.namespaceDeclarations[""] = attribute.value;
+      } else if (attribute.name.compare(0, 6, "xmlns:") == 0) {
+        element.namespaceDeclarations[attribute.name.substr(6)] = attribute.value;
+      }
+    }
+
+    const ExpandedName elementName = ResolveQName(element.name, false);
+    const bool isDescription = elementName.localName == "Description" &&
+                               elementName.namespaceUri == kRdfSyntaxUri;
+    element.insideDescription = isDescription ||
+                                (appleElements.size() > 1 &&
+                                 appleElements[appleElements.size() - 2].insideDescription);
+    element.startTagFinalized = true;
+    if (!element.insideDescription) return;
+
+    element.appleElementField = FindAppleField(elementName);
+    if (element.appleElementField != nullptr) RecordAppleField(element.appleElementField, "");
+    for (const AppleAttribute& attribute : element.attributes) {
+      if (attribute.name == "xmlns" || attribute.name.compare(0, 6, "xmlns:") == 0) continue;
+      AppleField* field = FindAppleField(ResolveQName(attribute.name, true));
+      if (field != nullptr) RecordAppleField(field, attribute.value);
+    }
+  }
+
   static const string containerName;
 
   static const string versionAttrName;
@@ -413,6 +525,8 @@ class XMPXmlHandler : public XmlHandler {
   static const string baseRenditionIsHdrAttrName;
   string baseRenditionIsHdrStr;
   bool baseRenditionIsHdrFound;
+  AppleFields appleFields;
+  vector<AppleElement> appleElements;
 
   string lastAttributeName;
   string lastElementName;
@@ -421,6 +535,11 @@ class XMPXmlHandler : public XmlHandler {
 
   static const string kAppleMapVersion;
   static const string kAppleMapHeadroom;
+  static const string kAppleNativeFormat;
+  static const string kAppleStoredFormat;
+  static const string kRdfSyntaxUri;
+  static const string kAppleMapUri;
+  static const string kAppleCameraUri;
 };
 
 // GContainer XMP constants - URI and namespace prefix
@@ -474,6 +593,11 @@ const string XMPXmlHandler::hdrCapacityMaxAttrName = kMapHDRCapacityMax;
 const string XMPXmlHandler::baseRenditionIsHdrAttrName = kMapBaseRenditionIsHDR;
 const string XMPXmlHandler::kAppleMapVersion = "HDRGainMapVersion";
 const string XMPXmlHandler::kAppleMapHeadroom = "HDRGainMapHeadroom";
+const string XMPXmlHandler::kAppleNativeFormat = "NativeFormat";
+const string XMPXmlHandler::kAppleStoredFormat = "StoredFormat";
+const string XMPXmlHandler::kRdfSyntaxUri = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const string XMPXmlHandler::kAppleMapUri = "http://ns.apple.com/HDRGainMap/1.0/";
+const string XMPXmlHandler::kAppleCameraUri = "http://ns.apple.com/pixeldatainfo/1.0/";
 
 static bool readU16(const uint8_t* data, size_t size, uint16_t* value, size_t* offset,
                     bool isBigEndian) {
@@ -558,7 +682,8 @@ static bool getExifAppleHeadroom(const uint8_t* exif, size_t size, float* altHea
   const size_t appleMakerNotesHeaderSize = sizeof(appleMakerNotesHeader);
   bool inAppleMakerNotes = false;
 
-  bool hasMaker33Or48 = false;
+  bool hasMaker33 = false;
+  bool hasMaker48 = false;
   double maker33 = 0.0;
   double maker48 = 0.0;
 
@@ -604,7 +729,9 @@ static bool getExifAppleHeadroom(const uint8_t* exif, size_t size, float* altHea
           isBigEndian = true;  // Apple Maker Notes are always big endian.
           break;
         }
-      } else if (inAppleMakerNotes && (tagId == 33 || tagId == 48) && dataFormat == 10) {
+      } else if (inAppleMakerNotes && (tagId == 33 || tagId == 48)) {
+        bool& found = tagId == 33 ? hasMaker33 : hasMaker48;
+        if (found || dataFormat != 10 || numComponents != 1) return false;
         // Offsets in the Apple Maker Notes are relative to the Maker Notes
         // header, which precedes their first IFD.
         if (ifdOffset < appleMakerNotesHeaderSize) return false;
@@ -613,18 +740,20 @@ static bool getExifAppleHeadroom(const uint8_t* exif, size_t size, float* altHea
           return false;
         }
         int32_t numerator;
-        uint32_t denominator;
+        int32_t denominator;
         if (!readS32(exif, size, &numerator, &tmpOffset, isBigEndian)) return false;
-        if (!readU32(exif, size, &denominator, &tmpOffset, isBigEndian)) return false;
-        if (denominator != 0) {
-          const double v = (double)numerator / denominator;
-          if (tagId == 33) {
-            maker33 = v;
-          } else {
-            maker48 = v;
-          }
-          hasMaker33Or48 = true;
+        if (!readS32(exif, size, &denominator, &tmpOffset, isBigEndian) || denominator == 0) {
+          return false;
         }
+        // Both operands are int32 and the nonzero denominator bounds this ratio well within
+        // double's finite range.
+        const double v = (double)numerator / (double)denominator;
+        if (tagId == 33) {
+          maker33 = v;
+        } else {
+          maker48 = v;
+        }
+        found = true;
       }
     }
 
@@ -633,9 +762,7 @@ static bool getExifAppleHeadroom(const uint8_t* exif, size_t size, float* altHea
     }
   }
 
-  if (!hasMaker33Or48) {
-    return false;
-  }
+  if (!hasMaker33 || !hasMaker48) return false;
 
   double stops;
   if (maker33 < 1.0) {
@@ -652,12 +779,41 @@ static bool getExifAppleHeadroom(const uint8_t* exif, size_t size, float* altHea
     }
   }
 
-  *altHeadroom = pow(2.0, stops);
+  const double headroom = pow(2.0, (std::max)(stops, 0.0));
+  if (!std::isfinite(headroom) || headroom > FLT_MAX) return false;
+  *altHeadroom = static_cast<float>(headroom);
+  if (!std::isfinite(*altHeadroom) || *altHeadroom < 1.0f) return false;
+  return true;
+}
+
+static bool parseAppleFloat(const string& text, float* value) {
+  stringstream stream(text);
+  double parsed;
+  if (!(stream >> parsed)) return false;
+  stream >> std::ws;
+  if (!stream.eof() || !std::isfinite(parsed) || parsed > FLT_MAX || parsed < -FLT_MAX) {
+    return false;
+  }
+  *value = static_cast<float>(parsed);
+  return std::isfinite(*value);
+}
+
+static bool parseAppleUint32(const string& text, uint32_t* value) {
+  stringstream stream(text);
+  stream >> std::ws;
+  if (stream.peek() == '-') return false;
+  uint64_t parsed;
+  if (!(stream >> parsed)) return false;
+  stream >> std::ws;
+  if (!stream.eof() || parsed > UINT32_MAX) return false;
+  *value = static_cast<uint32_t>(parsed);
   return true;
 }
 
 uhdr_error_info_t getMetadataFromXMP(uint8_t* xmp_data, size_t xmp_size, uint8_t* exif_data,
                                      int exif_size, uhdr_gainmap_metadata_ext_t* metadata) {
+  metadata->is_apple_gainmap = false;
+  metadata->apple_gainmap_version = 0;
   string nameSpace = "http://ns.adobe.com/xap/1.0/\0";
 
   if (xmp_size < nameSpace.size() + 2) {
@@ -734,6 +890,32 @@ uhdr_error_info_t getMetadataFromXMP(uint8_t* xmp_data, size_t xmp_size, uint8_t
   }
 
   if (handler.getIsApple()) {
+    const XMPXmlHandler::AppleFields& apple_fields = handler.getAppleFields();
+    uint32_t version = 0;
+    uint32_t native_format_value = 0;
+    uint32_t stored_format_value = 0;
+    if (!apple_fields.version.present || apple_fields.version.duplicate ||
+        apple_fields.version.invalid || apple_fields.nativeFormat.duplicate ||
+        apple_fields.nativeFormat.invalid || apple_fields.storedFormat.duplicate ||
+        apple_fields.storedFormat.invalid ||
+        !parseAppleUint32(apple_fields.version.value, &version) ||
+        (version != 65536 && version != 131072) ||
+        (apple_fields.nativeFormat.present &&
+         (!parseAppleUint32(apple_fields.nativeFormat.value, &native_format_value) ||
+          native_format_value != 1278226488u)) ||
+        (apple_fields.storedFormat.present &&
+         (!parseAppleUint32(apple_fields.storedFormat.value, &stored_format_value) ||
+          stored_format_value != 1278226488u))) {
+      uhdr_error_info_t status;
+      status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "unsupported or malformed Apple gain-map version or pixel format");
+      return status;
+    }
+
+    metadata->is_apple_gainmap = true;
+    metadata->apple_gainmap_version = version;
     metadata->version = kJpegrVersion;
     for (int c = 0; c < 3; ++c) {
       metadata->gamma[c] = 1.0f;
@@ -742,29 +924,31 @@ uhdr_error_info_t getMetadataFromXMP(uint8_t* xmp_data, size_t xmp_size, uint8_t
       metadata->offset_hdr[c] = 0.0f;
     }
     metadata->hdr_capacity_min = 1.0f;
+    // Apple applies the gain map in the base image's color space, and its gain-map
+    // image carries no ICC profile.
+    metadata->use_base_cg = true;
 
-    float max_content_boost;
-    bool present = false;
-    if (handler.getMaxContentBoost(&max_content_boost, &present) && present) {
-      for (int c = 0; c < 3; ++c) {
-        metadata->max_content_boost[c] = max_content_boost;
-      }
-      metadata->hdr_capacity_max = max_content_boost;
-    } else if (exif_data != nullptr && exif_size > 0 &&
-               getExifAppleHeadroom(exif_data, exif_size, &max_content_boost)) {
-      for (int c = 0; c < 3; ++c) {
-        metadata->max_content_boost[c] = max_content_boost;
-      }
-      metadata->hdr_capacity_max = max_content_boost;
-    } else {
+    float max_content_boost = 0.0f;
+    // Prefer usable linear XMP headroom; Maker Notes remain the fallback when XMP is
+    // absent or unusable.
+    bool have_headroom = apple_fields.headroom.present && !apple_fields.headroom.duplicate &&
+                         !apple_fields.headroom.invalid &&
+                         parseAppleFloat(apple_fields.headroom.value, &max_content_boost) &&
+                         max_content_boost >= 1.0f;
+    if (!have_headroom && exif_data != nullptr && exif_size > 0) {
+      have_headroom = getExifAppleHeadroom(exif_data, exif_size, &max_content_boost);
+    }
+    if (!have_headroom) {
       uhdr_error_info_t status;
       status.error_code = UHDR_CODEC_ERROR;
       status.has_detail = 1;
       snprintf(status.detail, sizeof status.detail,
-               "xml parse error, could not find attribute HDRGainMapHeadroom "
-               "and Exif Headroom missing");
+               "Apple gain-map headroom is unavailable or invalid in Maker Notes and XMP");
       return status;
     }
+    // Both successful sources above already require finite headroom >= 1.
+    for (int c = 0; c < 3; ++c) metadata->max_content_boost[c] = max_content_boost;
+    metadata->hdr_capacity_max = max_content_boost;
 
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_OK;

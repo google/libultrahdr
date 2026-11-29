@@ -15,17 +15,26 @@
 #endif
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "ultrahdr_api.h"
 
 #include "ultrahdr/ultrahdrcommon.h"
 #include "ultrahdr/jpegr.h"
 #include "ultrahdr/jpegrutils.h"
+#include "ultrahdr/gainmapmath.h"
+#include "ultrahdr/gainmapmetadata.h"
 
 //#define DUMP_OUTPUT
 
@@ -1674,6 +1683,212 @@ TEST(JpegRTest, ApplyGainMapInvalidArgs) {
   EXPECT_EQ(uHdrLib.applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest).error_code, UHDR_CODEC_INVALID_PARAM);
 }
 
+TEST(JpegRTest, AppleApplyGainMapMatchesCenteredScalarOracle) {
+  struct MapPattern {
+    std::string name;
+    unsigned int width;
+    unsigned int height;
+    std::vector<uint8_t> values;
+    bool precision_fixture = false;
+  };
+  std::vector<MapPattern> patterns = {
+      {"ramp", 3, 5, {0, 64, 128, 47, 111, 175, 94, 158, 222, 141, 205, 13, 188, 252, 60}},
+      {"impulse", 3, 5, {0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0}},
+      {"vertical-edge", 3, 5, {0, 255, 255, 0, 255, 255, 0, 255, 255, 0, 255, 255, 0, 255, 255}},
+      {"corners", 3, 5, {255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 255}},
+      {"checkerboard", 3, 5, {0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0}},
+      {"constant-127", 1, 1, {127}},
+  };
+  std::vector<uint8_t> alternating_map(4001, 255);
+  for (size_t x = 0; x < alternating_map.size(); x += 2) alternating_map[x] = 0;
+  patterns.push_back({"alternating-4001", 4001, 1, std::move(alternating_map), true});
+
+  const std::vector<float> headrooms = {1.0f,
+                                        std::nextafter(1.0f, 2.0f),
+                                        2.0f,
+                                        8.0f,
+                                        8.5f,
+                                        9.0f,
+                                        16.0f,
+                                        32.0f,
+                                        1.0e6f,
+                                        std::ldexp(1.0f, 127)};
+  const std::vector<float> precision_headrooms = {32.0f, std::ldexp(1.0f, 127)};
+  const std::vector<float> requested_boosts = {1.0f, 2.0f, 4.0f, 8.0f};
+  const std::vector<std::pair<unsigned int, unsigned int>> regular_geometries = {{7, 9}, {31, 33}};
+  const std::vector<std::pair<unsigned int, unsigned int>> precision_geometries = {{4031, 1},
+      {6007, 1}};
+  constexpr double kLinearOutputMax = 10000.0 / 203.0;
+  constexpr uint64_t kPaddingSentinel = 0xdeadbeefcafef00dULL;
+
+  const double base_encoded = 85.0 / 255.0;
+  const double base_linear_scalar = std::pow((base_encoded + 0.055) / 1.055, 2.4);
+
+  TestJpegR decoder;
+  for (const MapPattern& pattern : patterns) {
+    const std::vector<std::pair<unsigned int, unsigned int>>& geometries =
+        pattern.precision_fixture ? precision_geometries : regular_geometries;
+    const std::vector<float>& tested_headrooms =
+        pattern.precision_fixture ? precision_headrooms : headrooms;
+    const size_t map_stride = pattern.width + 3;
+    std::vector<uint8_t> map_storage(map_stride * pattern.height, 0xee);
+    for (unsigned int y = 0; y < pattern.height; ++y) {
+      std::copy_n(pattern.values.data() + static_cast<size_t>(y) * pattern.width, pattern.width,
+                  map_storage.data() + static_cast<size_t>(y) * map_stride);
+    }
+    uhdr_raw_image_t map{};
+    map.fmt = UHDR_IMG_FMT_8bppYCbCr400;
+    map.cg = UHDR_CG_UNSPECIFIED;
+    map.ct = UHDR_CT_SRGB;
+    map.range = UHDR_CR_FULL_RANGE;
+    map.w = pattern.width;
+    map.h = pattern.height;
+    map.planes[UHDR_PLANE_Y] = map_storage.data();
+    map.stride[UHDR_PLANE_Y] = map_stride;
+    const std::vector<uint8_t> map_snapshot = map_storage;
+
+    for (const auto& geometry : geometries) {
+      const unsigned int width = geometry.first;
+      const unsigned int height = geometry.second;
+      const size_t base_stride = width + 2;
+      const size_t base_stride_bytes = base_stride * 4;
+      std::vector<uint8_t> base_storage(base_stride_bytes * height, 0xe1);
+      for (unsigned int y = 0; y < height; ++y) {
+        for (unsigned int x = 0; x < width; ++x) {
+          uint8_t* pixel = base_storage.data() + static_cast<size_t>(y) * base_stride_bytes + x * 4;
+          pixel[0] = pixel[1] = pixel[2] = 85;
+          pixel[3] = 255;
+        }
+      }
+      uhdr_raw_image_t base{};
+      base.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+      base.cg = UHDR_CG_DISPLAY_P3;
+      base.ct = UHDR_CT_SRGB;
+      base.range = UHDR_CR_FULL_RANGE;
+      base.w = width;
+      base.h = height;
+      base.planes[UHDR_PLANE_PACKED] = base_storage.data();
+      base.stride[UHDR_PLANE_PACKED] = base_stride;
+      const std::vector<uint8_t> base_snapshot = base_storage;
+
+      for (const float headroom : tested_headrooms) {
+        std::vector<float> display_boosts;
+        if (pattern.precision_fixture) {
+          display_boosts.push_back(headroom);
+        } else {
+          for (const float requested : requested_boosts) {
+            const float boost = std::min(requested, headroom);
+            if (display_boosts.empty() || display_boosts.back() != boost) {
+              display_boosts.push_back(boost);
+            }
+          }
+          if (display_boosts.back() != headroom) display_boosts.push_back(headroom);
+        }
+
+        uhdr_gainmap_metadata_ext_t metadata("1.0");
+        metadata.is_apple_gainmap = true;
+        metadata.apple_gainmap_version = 131072;
+        std::fill_n(metadata.min_content_boost, 3, 1.0f);
+        std::fill_n(metadata.max_content_boost, 3, headroom);
+        std::fill_n(metadata.gamma, 3, 1.0f);
+        std::fill_n(metadata.offset_sdr, 3, 0.0f);
+        std::fill_n(metadata.offset_hdr, 3, 0.0f);
+        metadata.hdr_capacity_min = 1.0f;
+        metadata.hdr_capacity_max = headroom;
+        metadata.use_base_cg = true;
+
+        for (const float display_boost : display_boosts) {
+          SCOPED_TRACE(pattern.name + " " + std::to_string(width) + "x" +
+                       std::to_string(height) + " H=" + std::to_string(headroom) +
+                       " D=" + std::to_string(display_boost));
+          const size_t destination_stride = width + 1;
+          std::vector<uint64_t> output(destination_stride * height, kPaddingSentinel);
+          uhdr_raw_image_t dest{};
+          dest.fmt = UHDR_IMG_FMT_64bppRGBAHalfFloat;
+          dest.cg = UHDR_CG_DISPLAY_P3;
+          dest.ct = UHDR_CT_LINEAR;
+          dest.range = UHDR_CR_FULL_RANGE;
+          dest.w = width;
+          dest.h = height;
+          dest.planes[UHDR_PLANE_PACKED] = output.data();
+          dest.stride[UHDR_PLANE_PACKED] = destination_stride;
+
+          const uhdr_error_info_t status = decoder.applyGainMap(
+              &base, &map, &metadata, UHDR_CT_LINEAR, UHDR_IMG_FMT_64bppRGBAHalfFloat,
+              display_boost, &dest);
+          ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+
+          for (unsigned int y = 0; y < height; ++y) {
+            for (unsigned int x = 0; x < width; ++x) {
+              SCOPED_TRACE("pixel x=" + std::to_string(x) + " y=" + std::to_string(y));
+              const double source_x = std::clamp(
+                  (static_cast<double>(x) + 0.5) * pattern.width / width - 0.5, 0.0,
+                  static_cast<double>(pattern.width - 1));
+              const double source_y = std::clamp(
+                  (static_cast<double>(y) + 0.5) * pattern.height / height - 0.5, 0.0,
+                  static_cast<double>(pattern.height - 1));
+              const unsigned int x0 = static_cast<unsigned int>(std::floor(source_x));
+              const unsigned int y0 = static_cast<unsigned int>(std::floor(source_y));
+              const unsigned int x1 = std::min(x0 + 1, pattern.width - 1);
+              const unsigned int y1 = std::min(y0 + 1, pattern.height - 1);
+              const double fx = source_x - x0;
+              const double fy = source_y - y0;
+              const auto mapAt = [&pattern](unsigned int mx, unsigned int my) {
+                return static_cast<double>(pattern.values[my * pattern.width + mx]) / 255.0;
+              };
+              const double top = mapAt(x0, y0) * (1.0 - fx) + mapAt(x1, y0) * fx;
+              const double bottom = mapAt(x0, y1) * (1.0 - fx) + mapAt(x1, y1) * fx;
+              const double sampled_map = top * (1.0 - fy) + bottom * fy;
+              const double exact_power = std::pow(sampled_map, 2.2);
+              const double expected_gain =
+                  1.0 + (static_cast<double>(display_boost) - 1.0) * exact_power;
+
+              const double expected_linear = base_linear_scalar * expected_gain;
+              const bool saturated = expected_linear >= kLinearOutputMax;
+              const float bounded_linear =
+                  static_cast<float>(std::clamp(expected_linear, 0.0, kLinearOutputMax));
+              const uint16_t expected_half = floatToHalf(bounded_linear);
+              const size_t output_index = static_cast<size_t>(y) * destination_stride + x;
+              const uint64_t packed = output[output_index];
+              const std::array<uint16_t, 4> actual_half = {
+                  static_cast<uint16_t>(packed & 0xffff),
+                  static_cast<uint16_t>((packed >> 16) & 0xffff),
+                  static_cast<uint16_t>((packed >> 32) & 0xffff),
+                  static_cast<uint16_t>((packed >> 48) & 0xffff)};
+              EXPECT_EQ(halfToFloat(actual_half[3]), 1.0f);
+              for (size_t channel = 0; channel < 3; ++channel) {
+                SCOPED_TRACE("channel=" + std::to_string(channel));
+                const float actual_linear = halfToFloat(actual_half[channel]);
+                EXPECT_TRUE(std::isfinite(actual_linear));
+                EXPECT_GE(actual_linear, 0.0f);
+                EXPECT_LE(actual_linear, static_cast<float>(kLinearOutputMax));
+                const unsigned int ulp_distance = static_cast<unsigned int>(std::abs(
+                    static_cast<int>(actual_half[channel]) - static_cast<int>(expected_half)));
+                if (saturated) {
+                  EXPECT_EQ(actual_half[channel], expected_half)
+                      << "actual=" << actual_linear
+                      << " expected=" << halfToFloat(expected_half);
+                } else {
+                  ASSERT_LE(ulp_distance, 1u)
+                      << " actual=" << actual_linear
+                      << " expected=" << halfToFloat(expected_half);
+                }
+              }
+            }
+          }
+          for (unsigned int y = 0; y < height; ++y) {
+            EXPECT_EQ(output[static_cast<size_t>(y) * destination_stride + width],
+                      kPaddingSentinel);
+          }
+          EXPECT_EQ(base_storage, base_snapshot);
+          EXPECT_EQ(map_storage, map_snapshot);
+
+        }
+      }
+    }
+  }
+}
+
 TEST(JpegRTest, writeXmpThenRead) {
   uhdr_gainmap_metadata_ext_t metadata_expected("1.0");
   std::fill_n(metadata_expected.max_content_boost, 3, 1.25f);
@@ -1727,6 +1942,49 @@ static std::vector<uint8_t> appleXmpWithoutHeadroom() {
                  reinterpret_cast<const uint8_t*>(nameSpace.c_str()) + nameSpaceLength);
   xmpData.insert(xmpData.end(), xmp.begin(), xmp.end());
   return xmpData;
+}
+
+static std::string appleXmlElement(const std::string& name, const std::string& value) {
+  return "<" + name + ">" + value + "</" + name + ">";
+}
+
+static std::vector<uint8_t> appleXmpWithDescription(const std::string& attributes,
+                                                   const std::string& elements);
+
+static std::vector<uint8_t> appleXmp(const std::string& version, const std::string& headroom,
+                                     const std::string& nativeFormat = "",
+                                     const std::string& storedFormat = "") {
+  std::string elements = appleXmlElement("HDRGainMap:HDRGainMapVersion", version);
+  if (!headroom.empty()) elements += appleXmlElement("HDRGainMap:HDRGainMapHeadroom", headroom);
+  if (!nativeFormat.empty()) elements += appleXmlElement("apdi:NativeFormat", nativeFormat);
+  if (!storedFormat.empty()) elements += appleXmlElement("apdi:StoredFormat", storedFormat);
+  return appleXmpWithDescription(
+      "xmlns:HDRGainMap=\"http://ns.apple.com/HDRGainMap/1.0/\" "
+      "xmlns:apdi=\"http://ns.apple.com/pixeldatainfo/1.0/\"",
+      elements);
+}
+
+static std::vector<uint8_t> appleXmpWithDescription(const std::string& attributes,
+                                                   const std::string& elements) {
+  const std::string nameSpace = "http://ns.adobe.com/xap/1.0/\0";
+  const size_t nameSpaceLength = nameSpace.size() + 1;
+  const std::string xmp =
+      "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+      "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description " +
+      attributes + ">" + elements +
+      "</rdf:Description></rdf:RDF></x:xmpmeta>";
+  std::vector<uint8_t> data;
+  data.insert(data.end(), reinterpret_cast<const uint8_t*>(nameSpace.c_str()),
+              reinterpret_cast<const uint8_t*>(nameSpace.c_str()) + nameSpaceLength);
+  data.insert(data.end(), xmp.begin(), xmp.end());
+  return data;
+}
+
+static uhdr_error_info_t readAppleMetadata(std::vector<uint8_t>& xmp,
+                                           uhdr_gainmap_metadata_ext_t* metadata,
+                                           std::vector<uint8_t>* exif = nullptr) {
+  return getMetadataFromXMP(xmp.data(), xmp.size(), exif ? exif->data() : nullptr,
+                            exif ? exif->size() : 0, metadata);
 }
 
 static void putU16(std::vector<uint8_t>& v, size_t pos, uint16_t x, bool bigEndian) {
@@ -1801,6 +2059,76 @@ TEST(JpegRTest, readAppleHeadroomFromExif) {
   EXPECT_FLOAT_EQ(metadata.max_content_boost[0], (float)pow(2.0, 1.7));
 }
 
+TEST(JpegRTest, readAppleHeadroomNearIsoFloatBoundary) {
+  const size_t maker = 6 + 44;
+  std::vector<uint8_t> xmp_data = appleXmpWithoutHeadroom();
+  for (const auto& boundary : {std::pair<int32_t, uint32_t>{-62, 35},
+                               std::pair<int32_t, uint32_t>{-1785714284, 1000000000}}) {
+    std::vector<uint8_t> exif = appleExif(AppleExifOffsets());
+    putU32(exif, maker + 46, 1, true);  // maker33 = 1, selecting the -70 slope.
+    putU32(exif, maker + 50, 1, true);
+    putU32(exif, maker + 54, static_cast<uint32_t>(boundary.first), true);
+    putU32(exif, maker + 58, boundary.second, true);
+
+    uhdr_gainmap_metadata_ext_t metadata;
+    ASSERT_EQ(readAppleMetadata(xmp_data, &metadata, &exif).error_code, UHDR_CODEC_OK);
+    if (boundary.first == -62) {
+      EXPECT_FLOAT_EQ(metadata.hdr_capacity_max, std::ldexp(1.0f, 127));
+    } else {
+      EXPECT_FLOAT_EQ(metadata.hdr_capacity_max, std::numeric_limits<float>::max());
+    }
+  }
+}
+
+TEST(JpegRTest, appleExifRequiresCompleteUniqueSignedRationalPair) {
+  std::vector<uint8_t> xmp = appleXmpWithoutHeadroom();
+  const size_t maker = 6 + 44;
+  uhdr_gainmap_metadata_ext_t metadata;
+
+  struct InvalidMutation {
+    const char* name;
+    size_t offset;
+    uint32_t value;
+    bool is32Bit;
+  };
+  for (const InvalidMutation& mutation : {
+           InvalidMutation{"missing tag 33", maker + 16, 49, false},
+           InvalidMutation{"missing tag 48", maker + 28, 49, false},
+           InvalidMutation{"wrong rational type", maker + 30, 5, false},
+           InvalidMutation{"wrong rational count", maker + 32, 2, true},
+           InvalidMutation{"zero denominator", maker + 58, 0, true},
+       }) {
+    SCOPED_TRACE(mutation.name);
+    std::vector<uint8_t> exif = appleExif(AppleExifOffsets());
+    if (mutation.is32Bit) {
+      putU32(exif, mutation.offset, mutation.value, true);
+    } else {
+      putU16(exif, mutation.offset, mutation.value, true);
+    }
+    EXPECT_EQ(readAppleMetadata(xmp, &metadata, &exif).error_code, UHDR_CODEC_ERROR);
+  }
+
+  // A negative denominator remains valid signed-rational data and is divided normally.
+  std::vector<uint8_t> negativeDenominator = appleExif(AppleExifOffsets());
+  putU32(negativeDenominator, maker + 54, 5, true);
+  putU32(negativeDenominator, maker + 58, static_cast<uint32_t>(-1000), true);
+  ASSERT_EQ(readAppleMetadata(xmp, &metadata, &negativeDenominator).error_code, UHDR_CODEC_OK);
+  EXPECT_FLOAT_EQ(metadata.hdr_capacity_max, static_cast<float>(pow(2.0, 1.9)));
+
+  // Duplicate tag 33 must be rejected even when both original values are well formed.
+  std::vector<uint8_t> duplicate = appleExif(AppleExifOffsets());
+  duplicate.insert(duplicate.begin() + maker + 40, 12, 0);
+  putU16(duplicate, maker + 14, 3, true);
+  putU32(duplicate, maker + 24, 58, true);
+  putU32(duplicate, maker + 36, 66, true);
+  putU16(duplicate, maker + 40, 33, true);
+  putU16(duplicate, maker + 42, 10, true);
+  putU32(duplicate, maker + 44, 1, true);
+  putU32(duplicate, maker + 48, 58, true);
+  putU32(duplicate, maker + 52, 0, true);
+  EXPECT_EQ(readAppleMetadata(xmp, &metadata, &duplicate).error_code, UHDR_CODEC_ERROR);
+}
+
 // Every offset read from the EXIF data must be rejected when it points past the end of the
 // data, including values that would wrap around when added to the position of the TIFF
 // header or of the Maker Notes.
@@ -1825,6 +2153,178 @@ TEST(JpegRTest, rejectAppleExifOffsetsPastEnd) {
           << "field " << field << " offset " << bad;
     }
   }
+}
+
+TEST(JpegRTest, appleXmpValidatesVersionFormatAndHeadroom) {
+  uhdr_gainmap_metadata_ext_t metadata;
+  std::vector<uint8_t> good = appleXmp("131072", "4.532783", "1278226488", "1278226488");
+  ASSERT_EQ(readAppleMetadata(good, &metadata).error_code, UHDR_CODEC_OK);
+  EXPECT_TRUE(metadata.is_apple_gainmap);
+  EXPECT_EQ(metadata.apple_gainmap_version, 131072u);
+  EXPECT_FLOAT_EQ(metadata.hdr_capacity_max, 4.532783f);
+
+  std::vector<uint8_t> leading_plus = appleXmp("+131072", "4", "+1278226488");
+  EXPECT_EQ(readAppleMetadata(leading_plus, &metadata).error_code, UHDR_CODEC_OK);
+
+  for (auto bad : {appleXmp("196608", "4"), appleXmp("131072junk", "4"),
+                   appleXmp("131072", "4", "1"),
+                   appleXmp("-18446744073709420544", "4"),
+                   appleXmp("131072", "4", "-18446744072431325128")}) {
+    EXPECT_EQ(readAppleMetadata(bad, &metadata).error_code, UHDR_CODEC_UNSUPPORTED_FEATURE);
+  }
+  for (auto bad : {appleXmp("131072", "0.99"), appleXmp("131072", "NaN"),
+                   appleXmp("131072", "4junk")}) {
+    EXPECT_EQ(readAppleMetadata(bad, &metadata).error_code, UHDR_CODEC_ERROR);
+  }
+}
+
+TEST(JpegRTest, appleXmpMatchesExpandedNamesAndScopedNamespaces) {
+  const std::string apple_map_uri = "http://ns.apple.com/HDRGainMap/1.0/";
+  const std::string apple_camera_uri = "http://ns.apple.com/pixeldatainfo/1.0/";
+  std::vector<uint8_t> xmp = appleXmpWithDescription(
+      "xmlns:gm=\"" + apple_map_uri + "\" xmlns:camera=\"" + apple_camera_uri +
+          "\" xmlns:other=\"http://apple.com/appledigitalcamera/1.0/\"",
+      "<gm:OriginalHDRGainMapVersion>196608</gm:OriginalHDRGainMapVersion>"
+      "<gm:HDRGainMapVersion>131072</gm:HDRGainMapVersion>"
+      "<other:HDRGainMapHeadroom>8</other:HDRGainMapHeadroom>"
+      "<gm:HDRGainMapHeadroom>3.5</gm:HDRGainMapHeadroom>"
+      "<other:OriginalNativeFormat>1</other:OriginalNativeFormat>"
+      "<other:NativeFormat>1</other:NativeFormat>"
+      "<scope xmlns:camera=\"urn:example:other\">"
+      "<camera:NativeFormat>1</camera:NativeFormat>"
+      "</scope>"
+      "<camera:NativeFormat>1278226488</camera:NativeFormat>");
+
+  uhdr_gainmap_metadata_ext_t metadata;
+  ASSERT_EQ(readAppleMetadata(xmp, &metadata).error_code, UHDR_CODEC_OK);
+  EXPECT_TRUE(metadata.is_apple_gainmap);
+  EXPECT_EQ(metadata.apple_gainmap_version, 131072u);
+  EXPECT_FLOAT_EQ(metadata.hdr_capacity_max, 3.5f);
+}
+
+TEST(JpegRTest, appleXmpSupportsAttributesAndRejectsUnsupportedOrDuplicateFields) {
+  const std::string apple_map_uri = "http://ns.apple.com/HDRGainMap/1.0/";
+  const std::string apple_camera_uri = "http://ns.apple.com/pixeldatainfo/1.0/";
+  const std::string declarations =
+      " xmlns:gm=\"" + apple_map_uri + "\" xmlns:camera=\"" + apple_camera_uri +
+      "\" xmlns:other=\"http://apple.com/appledigitalcamera/1.0/\"";
+
+  // Namespace declarations follow their uses; attribute order within an XML start tag is free.
+  std::vector<uint8_t> attribute_only = appleXmpWithDescription(
+      "gm:HDRGainMapVersion=\"131072\" gm:HDRGainMapHeadroom=\"3.5\" "
+      "camera:NativeFormat=\"1278226488\" camera:StoredFormat=\"1278226488\" "
+      "other:NativeFormat=\"1\"" +
+          declarations,
+      "");
+  uhdr_gainmap_metadata_ext_t metadata;
+  ASSERT_EQ(readAppleMetadata(attribute_only, &metadata).error_code, UHDR_CODEC_OK);
+  EXPECT_TRUE(metadata.is_apple_gainmap);
+  EXPECT_EQ(metadata.apple_gainmap_version, 131072u);
+  EXPECT_FLOAT_EQ(metadata.hdr_capacity_max, 3.5f);
+
+  std::vector<uint8_t> unsupported_attribute = appleXmpWithDescription(
+      "gm:HDRGainMapVersion=\"131072\" gm:HDRGainMapHeadroom=\"3.5\" "
+      "camera:NativeFormat=\"1\"" +
+          declarations,
+      "");
+  EXPECT_EQ(readAppleMetadata(unsupported_attribute, &metadata).error_code,
+            UHDR_CODEC_UNSUPPORTED_FEATURE);
+
+  std::vector<uint8_t> mixed_duplicate = appleXmpWithDescription(
+      "gm:HDRGainMapVersion=\"131072\" gm:HDRGainMapHeadroom=\"3.5\"" + declarations,
+      "<gm:HDRGainMapVersion>131072</gm:HDRGainMapVersion>");
+  EXPECT_EQ(readAppleMetadata(mixed_duplicate, &metadata).error_code,
+            UHDR_CODEC_UNSUPPORTED_FEATURE);
+
+  std::vector<uint8_t> nested_scalar = appleXmpWithDescription(
+      "gm:HDRGainMapVersion=\"131072\" gm:HDRGainMapHeadroom=\"3.5\"" + declarations,
+      "<camera:NativeFormat>1278<child/>226488</camera:NativeFormat>");
+  EXPECT_EQ(readAppleMetadata(nested_scalar, &metadata).error_code,
+            UHDR_CODEC_UNSUPPORTED_FEATURE);
+}
+
+TEST(JpegRTest, appleVersionIsIndependentFromAdobeVersion) {
+  uhdr_gainmap_metadata_ext_t metadata;
+  for (const bool append_later_description : {false, true}) {
+    SCOPED_TRACE(append_later_description ? "later Adobe description" : "earlier Adobe attribute");
+    std::vector<uint8_t> xmp = appleXmp("131072", "3.5");
+    std::string xml(reinterpret_cast<const char*>(xmp.data()), xmp.size());
+    if (append_later_description) {
+      const size_t close_at = xml.find("</rdf:Description>");
+      ASSERT_NE(close_at, std::string::npos);
+      xml.insert(close_at,
+                 "<rdf:Description xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" "
+                 "hdrgm:Version=\"1.0\"/>");
+    } else {
+      const size_t description_start = xml.find("<rdf:Description");
+      ASSERT_NE(description_start, std::string::npos);
+      const size_t attributes_end = xml.find('>', description_start);
+      ASSERT_NE(attributes_end, std::string::npos);
+      xml.insert(attributes_end,
+                 " xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" "
+                 "hdrgm:Version=\"1.0\"");
+    }
+    xmp.assign(xml.begin(), xml.end());
+
+    ASSERT_EQ(readAppleMetadata(xmp, &metadata).error_code, UHDR_CODEC_OK);
+    EXPECT_EQ(metadata.apple_gainmap_version, 131072u);
+  }
+}
+
+TEST(JpegRTest, parseGainMapMetadataClearsAppleStateOnIsoReuse) {
+  JpegR parser;
+  uhdr_gainmap_metadata_ext_t metadata;
+  std::vector<uint8_t> apple_xmp = appleXmp("131072", "3.5");
+  ASSERT_EQ(parser.parseGainMapMetadata(nullptr, 0, apple_xmp.data(), apple_xmp.size(), nullptr, 0,
+                                        &metadata)
+                .error_code,
+            UHDR_CODEC_OK);
+  ASSERT_TRUE(metadata.is_apple_gainmap);
+  ASSERT_EQ(metadata.apple_gainmap_version, 131072u);
+
+  uhdr_gainmap_metadata_frac fraction;
+  fraction.alternateHdrHeadroomN = 2;
+  std::vector<uint8_t> encoded_metadata;
+  ASSERT_EQ(uhdr_gainmap_metadata_frac::encodeGainmapMetadata(&fraction, encoded_metadata)
+                .error_code,
+            UHDR_CODEC_OK);
+  const std::string iso_namespace = "urn:iso:std:iso:ts:21496:-1\0";
+  std::vector<uint8_t> iso_data(iso_namespace.begin(), iso_namespace.end());
+  iso_data.push_back(0);
+  iso_data.insert(iso_data.end(), encoded_metadata.begin(), encoded_metadata.end());
+  ASSERT_EQ(parser.parseGainMapMetadata(iso_data.data(), iso_data.size(), nullptr, 0, nullptr, 0,
+                                        &metadata)
+                .error_code,
+            UHDR_CODEC_OK);
+  EXPECT_FALSE(metadata.is_apple_gainmap);
+  EXPECT_EQ(metadata.apple_gainmap_version, 0u);
+}
+
+TEST(JpegRTest, appleHeadroomXmpPriorityAndMakerNoteFallback) {
+  uhdr_gainmap_metadata_ext_t metadata;
+  std::vector<uint8_t> validXmp = appleXmp("65536", "3.5");
+  AppleExifOffsets invalidOffsets;
+  invalidOffsets.tag33 = 0xffffffffu;
+  std::vector<uint8_t> invalidExif = appleExif(invalidOffsets);
+  ASSERT_EQ(readAppleMetadata(validXmp, &metadata, &invalidExif).error_code, UHDR_CODEC_OK);
+  EXPECT_FLOAT_EQ(metadata.hdr_capacity_max, 3.5f);
+
+  // Prefer valid XMP over a conflicting complete Maker Notes pair.
+  std::vector<uint8_t> validExif = appleExif(AppleExifOffsets());
+  ASSERT_EQ(readAppleMetadata(validXmp, &metadata, &validExif).error_code, UHDR_CODEC_OK);
+  EXPECT_FLOAT_EQ(metadata.hdr_capacity_max, 3.5f);
+
+  // Preserve the existing fallback when present XMP headroom is unusable.
+  std::vector<uint8_t> conflictingXmp = appleXmp("65536", "not-a-number");
+  ASSERT_EQ(readAppleMetadata(conflictingXmp, &metadata, &validExif).error_code, UHDR_CODEC_OK);
+  EXPECT_FLOAT_EQ(metadata.hdr_capacity_max, static_cast<float>(pow(2.0, 1.7)));
+
+  std::vector<uint8_t> duplicateHeadroom = appleXmpWithDescription(
+      "xmlns:HDRGainMap=\"http://ns.apple.com/HDRGainMap/1.0/\"",
+      appleXmlElement("HDRGainMap:HDRGainMapVersion", "65536") +
+          appleXmlElement("HDRGainMap:HDRGainMapHeadroom", "3.5") +
+          appleXmlElement("HDRGainMap:HDRGainMapHeadroom", "4"));
+  EXPECT_EQ(readAppleMetadata(duplicateHeadroom, &metadata).error_code, UHDR_CODEC_ERROR);
 }
 
 TEST(JpegRTest, decodeApple) {
@@ -1859,7 +2359,8 @@ TEST(JpegRTest, decodeApple) {
     const uhdr_gainmap_metadata_t* gainmapMetadata = uhdr_dec_get_gainmap_metadata(dec);
     ASSERT_NE(gainmapMetadata, nullptr);
 
-    const double headroom = fileName == kOldAppleFileName ? 8.0 : 23.1474762;
+    // Prefer linear XMP headroom when present; otherwise use the complete Maker Notes pair.
+    const double headroom = fileName == kOldAppleFileName ? 8.0 : 4.532783;
     for (int c = 0; c < 3; ++c) {
       EXPECT_EQ(gainmapMetadata->gamma[c], 1.0f);
       EXPECT_EQ(gainmapMetadata->offset_sdr[c], 0.0f);
@@ -1869,6 +2370,7 @@ TEST(JpegRTest, decodeApple) {
     }
     EXPECT_EQ(gainmapMetadata->hdr_capacity_min, 1.0f);
     EXPECT_FLOAT_EQ(gainmapMetadata->hdr_capacity_max, headroom);
+    EXPECT_TRUE(gainmapMetadata->use_base_cg);
 
     uhdr_release_decoder(dec);
   }
