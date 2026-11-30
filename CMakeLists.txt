@@ -691,7 +691,7 @@ if(NOT MSVC)
   target_compile_options(${UHDR_CORE_LIB_NAME} PRIVATE -Wall -Wextra -Wshadow)
   include(CheckCXXSourceCompiles)
   set(_uhdr_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")
-  set(CMAKE_REQUIRED_FLAGS "-Wunsafe-buffer-usage -Werror")
+  string(APPEND CMAKE_REQUIRED_FLAGS " -Wunsafe-buffer-usage -Werror")
   check_cxx_source_compiles([=[
     #pragma clang unsafe_buffer_usage begin
     int uhdr_check_unsafe_buf(int* p) { return p[1]; }
