@@ -72,9 +72,6 @@ jobs:
         with:
           fetch-depth: 50
 
-      - name: Setup Ninja
-        uses: seanmiddleditch/gha-setup-ninja@7e868db0f3406270dd46e1dac26c65f621456723 # master
-
       - name: Setup CMake
         uses: jwlawson/actions-setup-cmake@802fa1a2c4e212495c05bf94dba2704a92a472be # v2.0.2
 
@@ -84,11 +81,14 @@ jobs:
           EXTRA_PKGS: ${{ matrix.config.extra_pkgs }}
         run: |
           sudo apt update
-          sudo apt install -y libjpeg-dev pkg-config yasm ${EXTRA_PKGS}
+          sudo apt install -y ninja-build libjpeg-dev pkg-config yasm ${EXTRA_PKGS}
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            brew install ninja
+          fi
           brew install yasm pkg-config || true
 
       - name: Configure CMake

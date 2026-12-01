@@ -3,6 +3,9 @@ name: Build and Test CI - macOS
 
 on: [ push, pull_request ]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: ${{ matrix.config.name }}
@@ -64,16 +67,16 @@ jobs:
 
     steps:
     - name: Checkout the repository
-      uses: actions/checkout@v4
-
-    - name: Setup ninja
-      uses: seanmiddleditch/gha-setup-ninja@master
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
     - name: Setup cmake
-      uses: jwlawson/actions-setup-cmake@v2
+      uses: jwlawson/actions-setup-cmake@802fa1a2c4e212495c05bf94dba2704a92a472be # v2.0.2
 
     - name: Install dependencies on macOS
       run: |
+        if ! command -v ninja >/dev/null 2>&1; then
+          brew install ninja
+        fi
         if ! command -v pkg-config &> /dev/null; then
           brew install pkg-config
         fi
@@ -83,14 +86,21 @@ jobs:
 
     - name: Configure CMake
       shell: bash
+      env:
+        MATRIX_CC: ${{ matrix.config.cc }}
+        MATRIX_CXX: ${{ matrix.config.cxx }}
+        BUILD_TYPE: ${{ matrix.config.build_type }}
+        CMAKE_OPTS: ${{ matrix.config.cmake-opts }}
       run: |
-        export CC=${{ matrix.config.cc }}
-        export CXX=${{ matrix.config.cxx }}
+        export CC="$MATRIX_CC"
+        export CXX="$MATRIX_CXX"
         mkdir build
-        cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=${{ matrix.config.build_type }} ${{ matrix.config.cmake-opts }}
+        cmake -G Ninja -B build -DCMAKE_BUILD_TYPE="$BUILD_TYPE" $CMAKE_OPTS
 
     - name: Build
-      run: cmake --build build --config ${{ matrix.config.build_type }}
+      env:
+        BUILD_TYPE: ${{ matrix.config.build_type }}
+      run: cmake --build build --config "$BUILD_TYPE"
 
     - name: Verify artifact architecture
       env:
@@ -115,7 +125,9 @@ jobs:
     - name: Test
       if: matrix.config.run_tests
       working-directory: build
-      run: ctest --build-config ${{ matrix.config.build_type }}
+      env:
+        BUILD_TYPE: ${{ matrix.config.build_type }}
+      run: ctest --build-config "$BUILD_TYPE"
 
     - name: Test CLI
       if: matrix.config.run_cli_smoke
