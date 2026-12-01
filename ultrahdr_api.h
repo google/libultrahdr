@@ -325,6 +325,34 @@ UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_raw_image(uhdr_codec_private_t* enc,
                                                      uhdr_raw_image_t* img,
                                                      uhdr_img_label_t intent);
 
+/*!\brief Add an unowned (zero-copy) raw image descriptor to encoder context.
+ *
+ * Performs the same descriptor validation as uhdr_enc_set_raw_image(), but borrows the caller's
+ * plane buffers directly without copying pixel data. Repeated calls (or calls to
+ * uhdr_enc_set_raw_image()) for the same \p intent replace the prior entry.
+ *
+ * Alignment & layout contract: Plane pointers may have arbitrary byte alignment (for example,
+ * 16-bit channel-aligned #UHDR_IMG_FMT_64bppRGBAHalfFloat or byte-aligned packed/planar buffers do
+ * not require wider alignment). Row padding beyond visible width is ignored, and for
+ * #UHDR_IMG_FMT_24bppYCbCrP010 `stride[UHDR_PLANE_UV]` is counted in 16-bit samples (both even and
+ * odd strides >= `w` are supported, including with encoder effects).
+ *
+ * Lifetime contract: The caller retains ownership of all referenced plane buffers and MUST keep
+ * them valid and unmodified until uhdr_encode() returns (or until uhdr_reset_encoder() /
+ * uhdr_release_encoder() is called). The library neither mutates nor frees the borrowed buffers.
+ *
+ * \param[in]  enc     encoder instance.
+ * \param[in]  img     raw image descriptor referencing caller-owned plane buffers.
+ * \param[in]  intent  #UHDR_HDR_IMG for hdr intent or #UHDR_SDR_IMG for sdr intent.
+ *
+ * \return uhdr_error_info_t #UHDR_CODEC_OK if operation succeeds,
+ *                           #UHDR_CODEC_INVALID_PARAM if enc, intent, or img is invalid,
+ *                           #UHDR_CODEC_INVALID_OPERATION if the encoder is no longer configurable.
+ */
+UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_raw_image_external(uhdr_codec_private_t* enc,
+                                                              const uhdr_raw_image_t* img,
+                                                              uhdr_img_label_t intent);
+
 /*!\brief Add compressed image descriptor to encoder context. The function goes through all the
  * fields of the image descriptor and checks for their sanity. If no anomalies are seen then the
  * image is added to internal list. Repeated calls to this function will replace the old entry with
@@ -355,6 +383,27 @@ UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_compressed_image(uhdr_codec_private_t
                                                             uhdr_compressed_image_t* img,
                                                             uhdr_img_label_t intent);
 
+/*!\brief Add an unowned (zero-copy) compressed JPEG image descriptor to encoder context.
+ *
+ * Borrows the caller's compressed JPEG buffer directly without scanning the full entropy-coded
+ * bitstream or copying bytes. Repeated calls (or calls to uhdr_enc_set_compressed_image()) for the
+ * same \p intent replace the prior entry.
+ *
+ * Lifetime & format contract: \p img->data must point to a single JPEG bitstream (SOI..EOI) of
+ * exact byte length \p img->data_sz (with \p img->capacity >= \p img->data_sz and no trailing
+ * padding), and the caller MUST keep the buffer valid and unmodified until uhdr_encode() returns.
+ *
+ * \param[in]  enc     encoder instance.
+ * \param[in]  img     compressed JPEG image descriptor referencing a caller-owned buffer.
+ * \param[in]  intent  #UHDR_HDR_IMG, #UHDR_SDR_IMG, or #UHDR_BASE_IMG.
+ *
+ * \return uhdr_error_info_t #UHDR_CODEC_OK if operation succeeds,
+ *                           #UHDR_CODEC_INVALID_PARAM if enc, intent, or img is invalid,
+ *                           #UHDR_CODEC_INVALID_OPERATION if the encoder is no longer configurable.
+ */
+UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_compressed_image_external(
+    uhdr_codec_private_t* enc, const uhdr_compressed_image_t* img, uhdr_img_label_t intent);
+
 /*!\brief Add gain map image descriptor and gainmap metadata info that was used to generate the
  * aforth gainmap image to encoder context. The function internally goes through all the fields of
  * the image descriptor and checks for their sanity. If no anomalies are seen then the image is
@@ -377,6 +426,53 @@ UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_compressed_image(uhdr_codec_private_t
 UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_gainmap_image(uhdr_codec_private_t* enc,
                                                          uhdr_compressed_image_t* img,
                                                          uhdr_gainmap_metadata_t* metadata);
+
+/*!\brief Add an unowned (zero-copy) compressed JPEG gain map image descriptor and metadata to
+ * encoder context.
+ *
+ * Semantics match uhdr_enc_set_gainmap_image(), except \p img->data is borrowed directly without
+ * copying. \p metadata is validated and copied before returning.
+ *
+ * Lifetime & format contract: \p img->data must point to a single JPEG bitstream (SOI..EOI) of
+ * exact byte length \p img->data_sz (with \p img->capacity >= \p img->data_sz), and the caller
+ * MUST keep the buffer valid and unmodified until uhdr_encode() returns.
+ *
+ * \param[in]  enc       encoder instance.
+ * \param[in]  img       gain map JPEG image descriptor referencing a caller-owned buffer.
+ * \param[in]  metadata  gainmap metadata descriptor.
+ *
+ * \return uhdr_error_info_t #UHDR_CODEC_OK if operation succeeds,
+ *                           #UHDR_CODEC_INVALID_PARAM if enc, img, or metadata is invalid,
+ *                           #UHDR_CODEC_INVALID_OPERATION if the encoder is no longer configurable.
+ */
+UHDR_EXTERN uhdr_error_info_t
+uhdr_enc_set_gainmap_image_external(uhdr_codec_private_t* enc, const uhdr_compressed_image_t* img,
+                                    const uhdr_gainmap_metadata_t* metadata);
+
+/*!\brief Configure a caller-owned destination buffer for encoded output.
+ *
+ * When set to a non-null \p data pointer with \p capacity > 0, uhdr_encode() writes the encoded
+ * output directly into \p data (avoiding internal full-frame output buffer allocation and final
+ * copy for #UHDR_CODEC_JPG). On success, uhdr_get_encoded_stream() returns a descriptor whose
+ * `data` equals \p data and `data_sz` equals the encoded byte count. If the encoded stream exceeds
+ * \p capacity, uhdr_encode() fails with #UHDR_CODEC_MEM_ERROR.
+ *
+ * Passing \p data == NULL and \p capacity == 0 restores default library-managed output buffer
+ * allocation. The destination buffer MUST NOT overlap any configured input image buffer; otherwise
+ * uhdr_encode() fails with #UHDR_CODEC_INVALID_OPERATION. Calling uhdr_reset_encoder() clears any
+ * configured external output buffer.
+ *
+ * \param[in]  enc       encoder instance.
+ * \param[in]  data      caller-owned output buffer, or NULL (with capacity == 0) to clear.
+ * \param[in]  capacity  size of \p data in bytes.
+ *
+ * \return uhdr_error_info_t #UHDR_CODEC_OK if operation succeeds,
+ *                           #UHDR_CODEC_INVALID_PARAM if enc is invalid or (data == NULL) !=
+ *                           (capacity == 0),
+ *                           #UHDR_CODEC_INVALID_OPERATION if the encoder is no longer configurable.
+ */
+UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_output_buffer(uhdr_codec_private_t* enc, void* data,
+                                                         size_t capacity);
 
 /*!\brief Set quality factor for compressing base image and/or gainmap image. Default configured
  * quality factor of base image and gainmap image are 95 and 95 respectively.
