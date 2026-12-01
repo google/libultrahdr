@@ -19,6 +19,8 @@
 #include <vector>
 
 #include "ultrahdr_api.h"
+#include "ultrahdr/agtm.h"
+#include "ultrahdr/icc.h"
 #include "ultrahdr/ultrahdrcommon.h"
 #include "ultrahdr/jpegr.h"
 #include "ultrahdr/gainmapmath.h"
@@ -2160,6 +2162,80 @@ TEST_F(UltraHdrApiTest, ContentBoostFloorWithNonUnitGammaClampsBelowMinGain) {
       uhdr_release_encoder(enc);
     }
   }
+}
+
+TEST_F(UltraHdrApiTest, CreateIccWithHagcSizeQueryDirectWriteAndErrors) {
+  smpte2094_50::DynamicMetadata meta{};
+  meta.hdr_reference_white = 203.0f;
+  meta.has_adaptive_tone_map_flag = true;
+  meta.baseline_hdr_headroom_log2 = 0.0f;
+  smpte2094_50::ToneMappingRule rule{};
+  rule.alternate_hdr_headroom_log2 = 2.0f;
+  rule.mix.max = 1.0f;
+  rule.use_pchip_slope = true;
+  rule.curve = {{0.0f, 0.0f, 0.0f}, {0.5f, 1.0f, 0.0f}, {1.0f, 2.0f, 0.0f}};
+  meta.rules = {rule};
+  ASSERT_EQ(smpte2094_50::populateImplicitParameters(meta).error_code, UHDR_CODEC_OK);
+  std::vector<uint8_t> hal_hagc;
+  ASSERT_EQ(smpte2094_50::encodeSt2094_50(meta, hal_hagc).error_code, UHDR_CODEC_OK);
+  uhdr_mem_block_t hagc_blk{hal_hagc.data(), hal_hagc.size(), hal_hagc.size()};
+
+  for (uhdr_color_transfer_t ct : {UHDR_CT_SRGB, UHDR_CT_LINEAR, UHDR_CT_HLG, UHDR_CT_PQ}) {
+    for (uhdr_color_gamut_t cg : {UHDR_CG_BT_709, UHDR_CG_DISPLAY_P3, UHDR_CG_BT_2100}) {
+      // 1. Two-step size query.
+      uhdr_mem_block_t query{nullptr, 0, 0};
+      ASSERT_EQ(uhdr_create_icc_with_hagc(ct, cg, &hagc_blk, &query).error_code, UHDR_CODEC_OK);
+      ASSERT_GT(query.data_sz, 128u);
+
+      // 2. Undersized buffer returns UHDR_CODEC_MEM_ERROR with exact required size.
+      std::vector<uint8_t> too_small(query.data_sz - 1);
+      uhdr_mem_block_t small_blk{too_small.data(), 0, too_small.size()};
+      EXPECT_EQ(uhdr_create_icc_with_hagc(ct, cg, &hagc_blk, &small_blk).error_code,
+                UHDR_CODEC_MEM_ERROR);
+      EXPECT_EQ(small_blk.data_sz, query.data_sz);
+
+      // 3. Exact-sized write produces raw 'acsp' ICC v4.4 matching internal helper byte-for-byte.
+      std::vector<uint8_t> raw_icc(query.data_sz);
+      uhdr_mem_block_t write_blk{raw_icc.data(), 0, raw_icc.size()};
+      ASSERT_EQ(uhdr_create_icc_with_hagc(ct, cg, &hagc_blk, &write_blk).error_code, UHDR_CODEC_OK);
+      ASSERT_EQ(write_blk.data_sz, query.data_sz);
+      EXPECT_EQ(std::memcmp(raw_icc.data() + 36, "acsp", 4), 0);
+      EXPECT_EQ(raw_icc[8], 4u);
+      EXPECT_EQ(raw_icc[9], 0x40u);
+
+      std::vector<uint8_t> expected_icc;
+      ASSERT_EQ(
+          encodeRawIccProfileWithEncodedHagc(ct, cg, hal_hagc.data(), hal_hagc.size(), expected_icc)
+              .error_code,
+          UHDR_CODEC_OK);
+      EXPECT_EQ(raw_icc, expected_icc);
+
+      std::vector<uint8_t> extracted;
+      EXPECT_TRUE(IccHelper::readIccHagc(raw_icc.data(), raw_icc.size(), extracted));
+      EXPECT_EQ(extracted, hal_hagc);
+    }
+  }
+
+  // Error cases.
+  uhdr_mem_block_t q{nullptr, 0, 0};
+  EXPECT_EQ(uhdr_create_icc_with_hagc(UHDR_CT_SRGB, UHDR_CG_BT_709, &hagc_blk, nullptr).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  uhdr_mem_block_t bad_null{nullptr, 0, 128};
+  EXPECT_EQ(
+      uhdr_create_icc_with_hagc(UHDR_CT_SRGB, UHDR_CG_BT_709, &hagc_blk, &bad_null).error_code,
+      UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(
+      uhdr_create_icc_with_hagc(UHDR_CT_UNSPECIFIED, UHDR_CG_BT_709, &hagc_blk, &q).error_code,
+      UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(uhdr_create_icc_with_hagc(UHDR_CT_SRGB, UHDR_CG_UNSPECIFIED, &hagc_blk, &q).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(uhdr_create_icc_with_hagc(UHDR_CT_SRGB, UHDR_CG_BT_709, nullptr, &q).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  std::vector<uint8_t> t35 = {0xB5u, 0x00u, 0x90u, 0x00u, 0x01u, 0x01u};
+  t35.insert(t35.end(), hal_hagc.begin(), hal_hagc.end());
+  uhdr_mem_block_t t35_blk{t35.data(), t35.size(), t35.size()};
+  EXPECT_EQ(uhdr_create_icc_with_hagc(UHDR_CT_SRGB, UHDR_CG_BT_709, &t35_blk, &q).error_code,
+            UHDR_CODEC_INVALID_PARAM);
 }
 
 }  // namespace ultrahdr
