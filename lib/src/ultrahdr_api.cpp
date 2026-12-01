@@ -21,6 +21,7 @@
 #include "ultrahdr/ultrahdrcommon.h"
 #include "ultrahdr/gainmapmath.h"
 #include "ultrahdr/editorhelper.h"
+#include "ultrahdr/icc.h"
 #include "ultrahdr/jpegr.h"
 
 #ifdef UHDR_ENABLE_HEIF
@@ -43,6 +44,47 @@
 using namespace photos_editing_formats::image_io;
 
 namespace ultrahdr {
+
+struct JpegRApiAccess {
+  static uhdr_error_info_t encodeApi0(JpegR& jpegr, uhdr_raw_image_t* hdr_intent,
+                                      uhdr_compressed_image_t* dest, int quality,
+                                      uhdr_mem_block_t* exif, uhdr_hagc_mode_t hagc_mode,
+                                      const uhdr_mem_block_t* hagc) {
+    return jpegr.encodeJPEGRImpl(hdr_intent, dest, quality, exif, hagc_mode, hagc);
+  }
+
+  static uhdr_error_info_t encodeApi1(JpegR& jpegr, uhdr_raw_image_t* hdr_intent,
+                                      uhdr_raw_image_t* sdr_intent, uhdr_compressed_image_t* dest,
+                                      int quality, uhdr_mem_block_t* exif,
+                                      uhdr_hagc_mode_t hagc_mode, const uhdr_mem_block_t* hagc) {
+    return jpegr.encodeJPEGRImpl(hdr_intent, sdr_intent, dest, quality, exif, hagc_mode, hagc);
+  }
+
+  static uhdr_error_info_t encodeApi2(JpegR& jpegr, uhdr_raw_image_t* hdr_intent,
+                                      uhdr_raw_image_t* sdr_intent,
+                                      uhdr_compressed_image_t* sdr_intent_compressed,
+                                      uhdr_compressed_image_t* dest, uhdr_hagc_mode_t hagc_mode,
+                                      const uhdr_mem_block_t* hagc) {
+    return jpegr.encodeJPEGRImpl(hdr_intent, sdr_intent, sdr_intent_compressed, dest, hagc_mode,
+                                 hagc);
+  }
+
+  static uhdr_error_info_t encodeApi3(JpegR& jpegr, uhdr_raw_image_t* hdr_intent,
+                                      uhdr_compressed_image_t* sdr_intent_compressed,
+                                      uhdr_compressed_image_t* dest, uhdr_hagc_mode_t hagc_mode,
+                                      const uhdr_mem_block_t* hagc) {
+    return jpegr.encodeJPEGRImpl(hdr_intent, sdr_intent_compressed, dest, hagc_mode, hagc);
+  }
+
+  static uhdr_error_info_t encodeApi4(JpegR& jpegr, uhdr_compressed_image_t* base_img_compressed,
+                                      uhdr_compressed_image_t* gainmap_img_compressed,
+                                      uhdr_gainmap_metadata_ext_t* metadata,
+                                      uhdr_compressed_image_t* dest, uhdr_hagc_mode_t hagc_mode,
+                                      const uhdr_mem_block_t* hagc) {
+    return jpegr.encodeJPEGRImpl(base_img_compressed, gainmap_img_compressed, metadata, dest,
+                                 hagc_mode, hagc);
+  }
+};
 
 uhdr_owned_buffer::uhdr_owned_buffer() noexcept : m_data(nullptr), m_size(0) {}
 
@@ -358,26 +400,29 @@ bool is_resize_effect(const ultrahdr::uhdr_effect_desc_t* effect) {
 }
 
 uhdr_error_info_t apply_effects(uhdr_decoder_private* dec) {
+  const bool has_gm = (dec->m_gainmap_img_buffer != nullptr);
   void *gl_ctxt = nullptr, *disp_texture_ptr = nullptr, *gm_texture_ptr = nullptr;
 #ifdef UHDR_ENABLE_GLES
   if (dec->m_enable_gles) {
     gl_ctxt = &dec->m_uhdr_gl_ctxt;
-    bool texture_created =
-        dec->m_uhdr_gl_ctxt.mDecodedImgTexture != 0 && dec->m_uhdr_gl_ctxt.mGainmapImgTexture != 0;
+    bool texture_created = dec->m_uhdr_gl_ctxt.mDecodedImgTexture != 0 &&
+                           (!has_gm || dec->m_uhdr_gl_ctxt.mGainmapImgTexture != 0);
     bool resize_effect_present = std::find_if(dec->m_effects.begin(), dec->m_effects.end(),
                                               is_resize_effect) != dec->m_effects.end();
     if (!texture_created && resize_effect_present &&
         isBufferDataContiguous(dec->m_decoded_img_buffer.get()) &&
-        isBufferDataContiguous(dec->m_gainmap_img_buffer.get())) {
+        (!has_gm || isBufferDataContiguous(dec->m_gainmap_img_buffer.get()))) {
       dec->m_uhdr_gl_ctxt.mDecodedImgTexture = dec->m_uhdr_gl_ctxt.create_texture(
           dec->m_decoded_img_buffer->fmt, dec->m_decoded_img_buffer->w,
           dec->m_decoded_img_buffer->h, dec->m_decoded_img_buffer->planes[0]);
-      dec->m_uhdr_gl_ctxt.mGainmapImgTexture = dec->m_uhdr_gl_ctxt.create_texture(
-          dec->m_gainmap_img_buffer->fmt, dec->m_gainmap_img_buffer->w,
-          dec->m_gainmap_img_buffer->h, dec->m_gainmap_img_buffer->planes[0]);
+      if (has_gm) {
+        dec->m_uhdr_gl_ctxt.mGainmapImgTexture = dec->m_uhdr_gl_ctxt.create_texture(
+            dec->m_gainmap_img_buffer->fmt, dec->m_gainmap_img_buffer->w,
+            dec->m_gainmap_img_buffer->h, dec->m_gainmap_img_buffer->planes[0]);
+      }
     }
     disp_texture_ptr = &dec->m_uhdr_gl_ctxt.mDecodedImgTexture;
-    gm_texture_ptr = &dec->m_uhdr_gl_ctxt.mGainmapImgTexture;
+    gm_texture_ptr = has_gm ? &dec->m_uhdr_gl_ctxt.mGainmapImgTexture : nullptr;
   }
 #endif
   for (auto& it : dec->m_effects) {
@@ -387,13 +432,17 @@ uhdr_error_info_t apply_effects(uhdr_decoder_private* dec) {
     if (nullptr != dynamic_cast<uhdr_rotate_effect_t*>(it)) {
       disp_img = apply_rotate(dynamic_cast<uhdr_rotate_effect_t*>(it),
                               dec->m_decoded_img_buffer.get(), gl_ctxt, disp_texture_ptr);
-      gm_img = apply_rotate(dynamic_cast<uhdr_rotate_effect_t*>(it),
-                            dec->m_gainmap_img_buffer.get(), gl_ctxt, gm_texture_ptr);
+      if (has_gm) {
+        gm_img = apply_rotate(dynamic_cast<uhdr_rotate_effect_t*>(it),
+                              dec->m_gainmap_img_buffer.get(), gl_ctxt, gm_texture_ptr);
+      }
     } else if (nullptr != dynamic_cast<uhdr_mirror_effect_t*>(it)) {
       disp_img = apply_mirror(dynamic_cast<uhdr_mirror_effect_t*>(it),
                               dec->m_decoded_img_buffer.get(), gl_ctxt, disp_texture_ptr);
-      gm_img = apply_mirror(dynamic_cast<uhdr_mirror_effect_t*>(it),
-                            dec->m_gainmap_img_buffer.get(), gl_ctxt, gm_texture_ptr);
+      if (has_gm) {
+        gm_img = apply_mirror(dynamic_cast<uhdr_mirror_effect_t*>(it),
+                              dec->m_gainmap_img_buffer.get(), gl_ctxt, gm_texture_ptr);
+      }
     } else if (nullptr != dynamic_cast<uhdr_crop_effect_t*>(it)) {
       auto crop_effect = dynamic_cast<uhdr_crop_effect_t*>(it);
       uhdr_raw_image_t* disp = dec->m_decoded_img_buffer.get();
@@ -424,68 +473,83 @@ uhdr_error_info_t apply_effects(uhdr_decoder_private* dec) {
         return status;
       }
 
-      float wd_ratio = ((float)disp->w) / gm->w;
-      float ht_ratio = ((float)disp->h) / gm->h;
-      int gm_left = (int)(left / wd_ratio);
-      int gm_right = (int)(right / wd_ratio);
-      if (gm_right <= gm_left) {
-        uhdr_error_info_t status;
-        status.error_code = UHDR_CODEC_INVALID_PARAM;
-        status.has_detail = 1;
-        snprintf(status.detail, sizeof status.detail,
-                 "unexpected crop dimensions. crop right is <= crop left for gainmap image, after "
-                 "crop gainmap image width is %d",
-                 gm_right - gm_left);
-        return status;
-      }
+      if (has_gm) {
+        float wd_ratio = ((float)disp->w) / gm->w;
+        float ht_ratio = ((float)disp->h) / gm->h;
+        int gm_left = (int)(left / wd_ratio);
+        int gm_right = (int)(right / wd_ratio);
+        if (gm_right <= gm_left) {
+          uhdr_error_info_t status;
+          status.error_code = UHDR_CODEC_INVALID_PARAM;
+          status.has_detail = 1;
+          snprintf(status.detail, sizeof status.detail,
+                   "unexpected crop dimensions. crop right is <= crop left for gainmap image, "
+                   "after crop gainmap image width is %d",
+                   gm_right - gm_left);
+          return status;
+        }
 
-      int gm_top = (int)(top / ht_ratio);
-      int gm_bottom = (int)(bottom / ht_ratio);
-      if (gm_bottom <= gm_top) {
-        uhdr_error_info_t status;
-        status.error_code = UHDR_CODEC_INVALID_PARAM;
-        status.has_detail = 1;
-        snprintf(status.detail, sizeof status.detail,
-                 "unexpected crop dimensions. crop bottom is <= crop top for gainmap image, after "
-                 "crop gainmap image height is %d",
-                 gm_bottom - gm_top);
-        return status;
+        int gm_top = (int)(top / ht_ratio);
+        int gm_bottom = (int)(bottom / ht_ratio);
+        if (gm_bottom <= gm_top) {
+          uhdr_error_info_t status;
+          status.error_code = UHDR_CODEC_INVALID_PARAM;
+          status.has_detail = 1;
+          snprintf(status.detail, sizeof status.detail,
+                   "unexpected crop dimensions. crop bottom is <= crop top for gainmap image, "
+                   "after crop gainmap image height is %d",
+                   gm_bottom - gm_top);
+          return status;
+        }
+        gm_img = apply_crop(dynamic_cast<ultrahdr::uhdr_crop_effect_t*>(it), gm, gm_left, gm_top,
+                            (gm_right - gm_left), (gm_bottom - gm_top), gl_ctxt, gm_texture_ptr);
       }
 
       disp_img = apply_crop(dynamic_cast<ultrahdr::uhdr_crop_effect_t*>(it), disp, left, top,
                             right - left, bottom - top, gl_ctxt, disp_texture_ptr);
-      gm_img = apply_crop(dynamic_cast<ultrahdr::uhdr_crop_effect_t*>(it), gm, gm_left, gm_top,
-                          (gm_right - gm_left), (gm_bottom - gm_top), gl_ctxt, gm_texture_ptr);
     } else if (nullptr != dynamic_cast<uhdr_resize_effect_t*>(it)) {
       auto resize_effect = dynamic_cast<uhdr_resize_effect_t*>(it);
       int dst_w = resize_effect->m_width;
       int dst_h = resize_effect->m_height;
-      float wd_ratio =
-          ((float)dec->m_decoded_img_buffer.get()->w) / dec->m_gainmap_img_buffer.get()->w;
-      float ht_ratio =
-          ((float)dec->m_decoded_img_buffer.get()->h) / dec->m_gainmap_img_buffer.get()->h;
-      int dst_gm_w = (int)(dst_w / wd_ratio);
-      int dst_gm_h = (int)(dst_h / ht_ratio);
-      if (dst_w <= 0 || dst_h <= 0 || dst_gm_w <= 0 || dst_gm_h <= 0 ||
-          dst_w > ultrahdr::kMaxWidth || dst_h > ultrahdr::kMaxHeight ||
-          dst_gm_w > ultrahdr::kMaxWidth || dst_gm_h > ultrahdr::kMaxHeight) {
+      if (dst_w <= 0 || dst_h <= 0 || dst_w > ultrahdr::kMaxWidth || dst_h > ultrahdr::kMaxHeight) {
         uhdr_error_info_t status;
         status.error_code = UHDR_CODEC_INVALID_PARAM;
+        status.has_detail = 1;
         snprintf(status.detail, sizeof status.detail,
                  "destination dimension must be in range (0, %d] x (0, %d]. dest image width is "
-                 "%d, dest image height is %d, dest gainmap width is %d, dest gainmap height is %d",
-                 ultrahdr::kMaxWidth, ultrahdr::kMaxHeight, dst_w, dst_h, dst_gm_w, dst_gm_h);
+                 "%d, dest image height is %d",
+                 ultrahdr::kMaxWidth, ultrahdr::kMaxHeight, dst_w, dst_h);
         return status;
+      }
+      if (has_gm) {
+        float wd_ratio =
+            ((float)dec->m_decoded_img_buffer.get()->w) / dec->m_gainmap_img_buffer.get()->w;
+        float ht_ratio =
+            ((float)dec->m_decoded_img_buffer.get()->h) / dec->m_gainmap_img_buffer.get()->h;
+        int dst_gm_w = (int)(dst_w / wd_ratio);
+        int dst_gm_h = (int)(dst_h / ht_ratio);
+        if (dst_gm_w <= 0 || dst_gm_h <= 0 || dst_gm_w > ultrahdr::kMaxWidth ||
+            dst_gm_h > ultrahdr::kMaxHeight) {
+          uhdr_error_info_t status;
+          status.error_code = UHDR_CODEC_INVALID_PARAM;
+          status.has_detail = 1;
+          snprintf(status.detail, sizeof status.detail,
+                   "destination dimension must be in range (0, %d] x (0, %d]. dest image width is "
+                   "%d, dest image height is %d, dest gainmap width is %d, dest gainmap height is "
+                   "%d",
+                   ultrahdr::kMaxWidth, ultrahdr::kMaxHeight, dst_w, dst_h, dst_gm_w, dst_gm_h);
+          return status;
+        }
+        gm_img =
+            apply_resize(dynamic_cast<uhdr_resize_effect_t*>(it), dec->m_gainmap_img_buffer.get(),
+                         dst_gm_w, dst_gm_h, gl_ctxt, gm_texture_ptr);
       }
       disp_img =
           apply_resize(dynamic_cast<uhdr_resize_effect_t*>(it), dec->m_decoded_img_buffer.get(),
                        dst_w, dst_h, gl_ctxt, disp_texture_ptr);
-      gm_img =
-          apply_resize(dynamic_cast<uhdr_resize_effect_t*>(it), dec->m_gainmap_img_buffer.get(),
-                       dst_gm_w, dst_gm_h, gl_ctxt, gm_texture_ptr);
     }
 
-    if (disp_img == nullptr || gm_img == nullptr) {
+    if (disp_img == nullptr || (has_gm && gm_img == nullptr)) {
       uhdr_error_info_t status;
       status.error_code = UHDR_CODEC_UNKNOWN_ERROR;
       status.has_detail = 1;
@@ -494,7 +558,9 @@ uhdr_error_info_t apply_effects(uhdr_decoder_private* dec) {
       return status;
     }
     dec->m_decoded_img_buffer = std::move(disp_img);
-    dec->m_gainmap_img_buffer = std::move(gm_img);
+    if (has_gm) {
+      dec->m_gainmap_img_buffer = std::move(gm_img);
+    }
   }
   return g_no_error;
 }
@@ -594,6 +660,7 @@ bool inspect_jpeg_gainmap(const void* data, size_t size) {
 
   ultrahdr::JpegR jpegr;
   if (jpegr.getJPEGRInfoForProbe(&image, &info).error_code != UHDR_CODEC_OK) return false;
+  if (gainmap.width == 0 || gainmap.height == 0) return false;
 
   ultrahdr::uhdr_gainmap_metadata_ext_t metadata;
   return jpegr
@@ -1504,6 +1571,68 @@ uhdr_error_info_t uhdr_enc_set_output_format(uhdr_codec_private_t* enc, uhdr_cod
   return status;
 }
 
+uhdr_error_info_t uhdr_enc_set_hagc_mode(uhdr_codec_private_t* enc, uhdr_hagc_mode_t mode) {
+  uhdr_error_info_t status = g_no_error;
+  uhdr_encoder_private* handle = dynamic_cast<uhdr_encoder_private*>(enc);
+  if (handle == nullptr) {
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail, "received nullptr for uhdr codec instance");
+    return status;
+  }
+  static_assert(sizeof(mode) == sizeof(int), "uhdr_hagc_mode_t must have int size");
+  int raw_mode = 0;
+  memcpy(&raw_mode, &mode, sizeof(raw_mode));
+  if (raw_mode != static_cast<int>(UHDR_HAGC_DISABLED) &&
+      raw_mode != static_cast<int>(UHDR_HAGC_DERIVE_FROM_GAINMAP)) {
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "invalid hagc mode %d, expects one of {UHDR_HAGC_DISABLED, "
+             "UHDR_HAGC_DERIVE_FROM_GAINMAP}",
+             raw_mode);
+    return status;
+  }
+  if (handle->m_sailed) {
+    status.error_code = UHDR_CODEC_INVALID_OPERATION;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "An earlier call to uhdr_encode() has switched the context from configurable state to "
+             "end state. The context is no longer configurable. To reuse, call reset()");
+    return status;
+  }
+
+  handle->m_hagc_mode = static_cast<uhdr_hagc_mode_t>(raw_mode);
+  return status;
+}
+
+uhdr_error_info_t uhdr_enc_set_hagc_data(uhdr_codec_private_t* enc, const uhdr_mem_block_t* hagc) {
+  uhdr_encoder_private* handle = dynamic_cast<uhdr_encoder_private*>(enc);
+  if (handle == nullptr) {
+    uhdr_error_info_t status{};
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail, "received nullptr for uhdr codec instance");
+    return status;
+  }
+
+  uhdr_error_info_t status = ultrahdr::validateHagcMemBlock(hagc);
+  if (status.error_code != UHDR_CODEC_OK) return status;
+
+  if (handle->m_sailed) {
+    status.error_code = UHDR_CODEC_INVALID_OPERATION;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "An earlier call to uhdr_encode() has switched the context from configurable state to "
+             "end state. The context is no longer configurable. To reuse, call reset()");
+    return status;
+  }
+
+  const uint8_t* data = static_cast<const uint8_t*>(hagc->data);
+  handle->m_hagc_data.assign(data, data + hagc->data_sz);
+  return g_no_error;
+}
+
 uhdr_error_info_t uhdr_create_icc_with_hagc(uhdr_color_transfer_t ct, uhdr_color_gamut_t cg,
                                             const uhdr_mem_block_t* hagc,
                                             uhdr_mem_block_t* out_icc) {
@@ -1565,6 +1694,24 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
 
   uhdr_error_info_t& status = handle->m_encode_call_status;
 
+  if (!handle->m_hagc_data.empty() && handle->m_hagc_mode != UHDR_HAGC_DISABLED) {
+    status.error_code = UHDR_CODEC_INVALID_OPERATION;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "cannot combine pre-encoded HAGC data with HAGC mode %d; set UHDR_HAGC_DISABLED or "
+             "omit uhdr_enc_set_hagc_data()",
+             handle->m_hagc_mode);
+    return status;
+  }
+  if ((!handle->m_hagc_data.empty() || handle->m_hagc_mode != UHDR_HAGC_DISABLED) &&
+      handle->m_output_format != UHDR_CODEC_JPG) {
+    status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "HAGC metadata emission is currently supported only for UHDR_CODEC_JPG output");
+    return status;
+  }
+
   if (handle->m_compressed_images.find(UHDR_BASE_IMG) != handle->m_compressed_images.end() &&
       handle->m_compressed_images.find(UHDR_GAIN_MAP_IMG) != handle->m_compressed_images.end()) {
     if (handle->m_effects.size() != 0) {
@@ -1616,6 +1763,14 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
     exif.capacity = exif.data_sz = handle->m_exif.size();
   }
 
+  uhdr_mem_block_t hagc{};
+  const uhdr_mem_block_t* hagc_ptr = nullptr;
+  if (!handle->m_hagc_data.empty()) {
+    hagc.data = handle->m_hagc_data.data();
+    hagc.capacity = hagc.data_sz = handle->m_hagc_data.size();
+    hagc_ptr = &hagc;
+  }
+
   if (handle->m_output_format == UHDR_CODEC_JPG) {
     ultrahdr::JpegR jpegr(nullptr, handle->m_gainmap_scale_factor,
                           handle->m_quality.find(UHDR_GAIN_MAP_IMG)->second,
@@ -1628,50 +1783,62 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
       auto& gainmap_entry = handle->m_compressed_images.find(UHDR_GAIN_MAP_IMG)->second;
 
       size_t size =
-          (std::max)(((size_t)64 * 1024), 2 * (base_entry->data_sz + gainmap_entry->data_sz));
+          (std::max)(((size_t)64 * 1024), 2 * (base_entry->data_sz + gainmap_entry->data_sz)) +
+          handle->m_hagc_data.size();
       handle->m_compressed_output_buffer = std::make_unique<ultrahdr::uhdr_compressed_image_ext_t>(
           UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED, size);
 
       ultrahdr::uhdr_gainmap_metadata_ext_t metadata(handle->m_metadata, ultrahdr::kJpegrVersion);
 
       // api - 4
-      status = jpegr.encodeJPEGR(base_entry.get(), gainmap_entry.get(), &metadata,
-                                 handle->m_compressed_output_buffer.get());
+      status = ultrahdr::JpegRApiAccess::encodeApi4(
+          jpegr, base_entry.get(), gainmap_entry.get(), &metadata,
+          handle->m_compressed_output_buffer.get(), handle->m_hagc_mode, hagc_ptr);
     } else if (handle->m_raw_images.find(UHDR_HDR_IMG) != handle->m_raw_images.end()) {
       auto& hdr_raw_entry = handle->m_raw_images.find(UHDR_HDR_IMG)->second;
 
-      size_t size = (std::max)((64u * 1024), hdr_raw_entry->w * hdr_raw_entry->h * 3 * 2);
+      size_t extra_meta_size = handle->m_hagc_data.size() + handle->m_exif.size();
+      if (auto sdr_comp_it = handle->m_compressed_images.find(UHDR_SDR_IMG);
+          sdr_comp_it != handle->m_compressed_images.end()) {
+        extra_meta_size += sdr_comp_it->second->data_sz;
+      }
+      size_t size = (std::max)(static_cast<size_t>(64u * 1024),
+                               static_cast<size_t>(hdr_raw_entry->w) * hdr_raw_entry->h * 3 * 2) +
+                    extra_meta_size;
       handle->m_compressed_output_buffer = std::make_unique<ultrahdr::uhdr_compressed_image_ext_t>(
           UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED, size);
 
       if (handle->m_compressed_images.find(UHDR_SDR_IMG) == handle->m_compressed_images.end() &&
           handle->m_raw_images.find(UHDR_SDR_IMG) == handle->m_raw_images.end()) {
         // api - 0
-        status = jpegr.encodeJPEGR(hdr_raw_entry.get(), handle->m_compressed_output_buffer.get(),
-                                   handle->m_quality.find(UHDR_BASE_IMG)->second,
-                                   handle->m_exif.size() > 0 ? &exif : nullptr);
+        status = ultrahdr::JpegRApiAccess::encodeApi0(
+            jpegr, hdr_raw_entry.get(), handle->m_compressed_output_buffer.get(),
+            handle->m_quality.find(UHDR_BASE_IMG)->second,
+            handle->m_exif.size() > 0 ? &exif : nullptr, handle->m_hagc_mode, hagc_ptr);
       } else if (handle->m_compressed_images.find(UHDR_SDR_IMG) !=
                      handle->m_compressed_images.end() &&
                  handle->m_raw_images.find(UHDR_SDR_IMG) == handle->m_raw_images.end()) {
         auto& sdr_compressed_entry = handle->m_compressed_images.find(UHDR_SDR_IMG)->second;
         // api - 3
-        status = jpegr.encodeJPEGR(hdr_raw_entry.get(), sdr_compressed_entry.get(),
-                                   handle->m_compressed_output_buffer.get());
+        status = ultrahdr::JpegRApiAccess::encodeApi3(
+            jpegr, hdr_raw_entry.get(), sdr_compressed_entry.get(),
+            handle->m_compressed_output_buffer.get(), handle->m_hagc_mode, hagc_ptr);
       } else if (handle->m_raw_images.find(UHDR_SDR_IMG) != handle->m_raw_images.end()) {
         auto& sdr_raw_entry = handle->m_raw_images.find(UHDR_SDR_IMG)->second;
 
         if (handle->m_compressed_images.find(UHDR_SDR_IMG) == handle->m_compressed_images.end()) {
           // api - 1
-          status = jpegr.encodeJPEGR(hdr_raw_entry.get(), sdr_raw_entry.get(),
-                                     handle->m_compressed_output_buffer.get(),
-                                     handle->m_quality.find(UHDR_BASE_IMG)->second,
-                                     handle->m_exif.size() > 0 ? &exif : nullptr);
+          status = ultrahdr::JpegRApiAccess::encodeApi1(
+              jpegr, hdr_raw_entry.get(), sdr_raw_entry.get(),
+              handle->m_compressed_output_buffer.get(),
+              handle->m_quality.find(UHDR_BASE_IMG)->second,
+              handle->m_exif.size() > 0 ? &exif : nullptr, handle->m_hagc_mode, hagc_ptr);
         } else {
           auto& sdr_compressed_entry = handle->m_compressed_images.find(UHDR_SDR_IMG)->second;
           // api - 2
-          status = jpegr.encodeJPEGR(hdr_raw_entry.get(), sdr_raw_entry.get(),
-                                     sdr_compressed_entry.get(),
-                                     handle->m_compressed_output_buffer.get());
+          status = ultrahdr::JpegRApiAccess::encodeApi2(
+              jpegr, hdr_raw_entry.get(), sdr_raw_entry.get(), sdr_compressed_entry.get(),
+              handle->m_compressed_output_buffer.get(), handle->m_hagc_mode, hagc_ptr);
         }
       }
     } else {
@@ -1834,6 +2001,8 @@ void uhdr_reset_encoder(uhdr_codec_private_t* enc) {
     handle->m_min_content_boost = FLT_MIN;
     handle->m_max_content_boost = FLT_MAX;
     handle->m_target_disp_max_brightness = -1.0f;
+    handle->m_hagc_mode = UHDR_HAGC_DISABLED;
+    handle->m_hagc_data.clear();
 
     handle->m_compressed_output_buffer.reset();
     handle->m_encode_call_status = g_no_error;
@@ -2148,22 +2317,48 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
     status = jpegr.getJPEGRInfo(handle->m_uhdr_compressed_img.get(), &jpegr_info);
     if (status.error_code != UHDR_CODEC_OK) return status;
 
-    ultrahdr::uhdr_gainmap_metadata_ext_t metadata;
-    status = jpegr.parseGainMapMetadata(gainmap_image.isoData.data(), gainmap_image.isoData.size(),
-                                        gainmap_image.xmpData.data(), gainmap_image.xmpData.size(),
-                                        primary_image.exifData.data(),
-                                        primary_image.exifData.size(), &metadata);
-    if (status.error_code != UHDR_CODEC_OK) return status;
-    std::copy(metadata.max_content_boost, metadata.max_content_boost + 3,
-              handle->m_metadata.max_content_boost);
-    std::copy(metadata.min_content_boost, metadata.min_content_boost + 3,
-              handle->m_metadata.min_content_boost);
-    std::copy(metadata.gamma, metadata.gamma + 3, handle->m_metadata.gamma);
-    std::copy(metadata.offset_sdr, metadata.offset_sdr + 3, handle->m_metadata.offset_sdr);
-    std::copy(metadata.offset_hdr, metadata.offset_hdr + 3, handle->m_metadata.offset_hdr);
-    handle->m_metadata.hdr_capacity_min = metadata.hdr_capacity_min;
-    handle->m_metadata.hdr_capacity_max = metadata.hdr_capacity_max;
-    handle->m_metadata.use_base_cg = metadata.use_base_cg;
+    if (gainmap_image.width == 0 && gainmap_image.height == 0) {
+      ultrahdr::smpte2094_50::DynamicMetadata hagc{};
+      status = ultrahdr::parseAndValidateHagcFromIcc(primary_image.iccData.data(),
+                                                     primary_image.iccData.size(), hagc);
+      if (status.error_code != UHDR_CODEC_OK) return status;
+      bool has_unsupported_cicp_ct = false;
+      (void)ultrahdr::readIccColorTransfer(primary_image.iccData.data(),
+                                           primary_image.iccData.size(), &has_unsupported_cicp_ct);
+      if (has_unsupported_cicp_ct) {
+        status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+        status.has_detail = 1;
+        snprintf(status.detail, sizeof status.detail,
+                 "unsupported CICP color transfer function in base image ICC profile");
+        return status;
+      }
+      uhdr_color_gamut_t base_cg = ultrahdr::IccHelper::readIccColorGamut(
+          primary_image.iccData.data(), primary_image.iccData.size());
+      if (base_cg == UHDR_CG_UNSPECIFIED &&
+          (handle->m_uhdr_compressed_img->cg == UHDR_CG_BT_709 ||
+           handle->m_uhdr_compressed_img->cg == UHDR_CG_DISPLAY_P3 ||
+           handle->m_uhdr_compressed_img->cg == UHDR_CG_BT_2100)) {
+        base_cg = handle->m_uhdr_compressed_img->cg;
+      }
+      ultrahdr::populateGainMapMetadataFromHagc(hagc, base_cg, &handle->m_metadata);
+    } else {
+      ultrahdr::uhdr_gainmap_metadata_ext_t metadata;
+      status = jpegr.parseGainMapMetadata(
+          gainmap_image.isoData.data(), gainmap_image.isoData.size(), gainmap_image.xmpData.data(),
+          gainmap_image.xmpData.size(), primary_image.exifData.data(),
+          primary_image.exifData.size(), &metadata);
+      if (status.error_code != UHDR_CODEC_OK) return status;
+      std::copy(metadata.max_content_boost, metadata.max_content_boost + 3,
+                handle->m_metadata.max_content_boost);
+      std::copy(metadata.min_content_boost, metadata.min_content_boost + 3,
+                handle->m_metadata.min_content_boost);
+      std::copy(metadata.gamma, metadata.gamma + 3, handle->m_metadata.gamma);
+      std::copy(metadata.offset_sdr, metadata.offset_sdr + 3, handle->m_metadata.offset_sdr);
+      std::copy(metadata.offset_hdr, metadata.offset_hdr + 3, handle->m_metadata.offset_hdr);
+      handle->m_metadata.hdr_capacity_min = metadata.hdr_capacity_min;
+      handle->m_metadata.hdr_capacity_max = metadata.hdr_capacity_max;
+      handle->m_metadata.use_base_cg = metadata.use_base_cg;
+    }
 
     handle->m_img_wd = primary_image.width;
     handle->m_img_ht = primary_image.height;
@@ -2181,7 +2376,8 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
     handle->m_base_img_block.data_sz = handle->m_base_img_block.capacity =
         handle->m_base_img.size();
     handle->m_gainmap_img = std::move(gainmap_image.imgData);
-    handle->m_gainmap_img_block.data = handle->m_gainmap_img.data();
+    handle->m_gainmap_img_block.data =
+        handle->m_gainmap_img.empty() ? nullptr : handle->m_gainmap_img.data();
     handle->m_gainmap_img_block.data_sz = handle->m_gainmap_img_block.capacity =
         handle->m_gainmap_img.size();
   }
@@ -2345,10 +2541,14 @@ uhdr_error_info_t uhdr_decode(uhdr_codec_private_t* dec) {
       handle->m_output_fmt, UHDR_CG_UNSPECIFIED, handle->m_output_ct, UHDR_CR_UNSPECIFIED,
       handle->m_img_wd, handle->m_img_ht, 1);
 
-  handle->m_gainmap_img_buffer = std::make_unique<ultrahdr::uhdr_raw_image_ext_t>(
-      handle->m_gainmap_num_comp == 1 ? UHDR_IMG_FMT_8bppYCbCr400 : UHDR_IMG_FMT_32bppRGBA8888,
-      UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED, handle->m_gainmap_wd,
-      handle->m_gainmap_ht, 1);
+  if (handle->m_gainmap_wd > 0 && handle->m_gainmap_ht > 0) {
+    handle->m_gainmap_img_buffer = std::make_unique<ultrahdr::uhdr_raw_image_ext_t>(
+        handle->m_gainmap_num_comp == 1 ? UHDR_IMG_FMT_8bppYCbCr400 : UHDR_IMG_FMT_32bppRGBA8888,
+        UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED, handle->m_gainmap_wd,
+        handle->m_gainmap_ht, 1);
+  } else {
+    handle->m_gainmap_img_buffer.reset();
+  }
 
 #ifdef UHDR_ENABLE_HEIF
   enum heif_filetype_result filetype = heif_check_filetype(
@@ -2398,7 +2598,8 @@ uhdr_error_info_t uhdr_decode(uhdr_codec_private_t* dec) {
           handle->m_decoded_img_buffer->w, handle->m_decoded_img_buffer->h,
           handle->m_decoded_img_buffer->planes[0]);
     }
-    if (handle->m_uhdr_gl_ctxt.mGainmapImgTexture != 0 && dec->m_effects.size() != 0) {
+    if (handle->m_uhdr_gl_ctxt.mGainmapImgTexture != 0 && dec->m_effects.size() != 0 &&
+        handle->m_gainmap_img_buffer != nullptr) {
       handle->m_uhdr_gl_ctxt.read_texture(
           &handle->m_uhdr_gl_ctxt.mGainmapImgTexture, handle->m_gainmap_img_buffer->fmt,
           handle->m_gainmap_img_buffer->w, handle->m_gainmap_img_buffer->h,
