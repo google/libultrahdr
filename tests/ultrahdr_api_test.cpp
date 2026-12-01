@@ -2162,4 +2162,729 @@ TEST_F(UltraHdrApiTest, ContentBoostFloorWithNonUnitGammaClampsBelowMinGain) {
   }
 }
 
+TEST_F(UltraHdrApiTest, ZeroCopyExternalInputsAndOutputBitExactAllApis) {
+  std::vector<uint8_t> out_buf(kImageWidth * kImageHeight * 2);
+
+  auto runAndCopy = [](uhdr_codec_private_t* enc) {
+    EXPECT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    uhdr_compressed_image_t* out = uhdr_get_encoded_stream(enc);
+    EXPECT_NE(out, nullptr);
+    std::vector<uint8_t> bytes;
+    if (out != nullptr) {
+      bytes.assign(static_cast<const uint8_t*>(out->data),
+                   static_cast<const uint8_t*>(out->data) + out->data_sz);
+    }
+    uhdr_release_encoder(enc);
+    return bytes;
+  };
+
+  auto assertBitExact = [&](const char* label, const std::vector<uint8_t>& ref,
+                            uhdr_codec_private_t* zc_enc) {
+    SCOPED_TRACE(label);
+    ASSERT_EQ(uhdr_encode(zc_enc).error_code, UHDR_CODEC_OK);
+    uhdr_compressed_image_t* zc_out = uhdr_get_encoded_stream(zc_enc);
+    ASSERT_NE(zc_out, nullptr);
+    EXPECT_EQ(zc_out->data, out_buf.data());
+    ASSERT_EQ(zc_out->data_sz, ref.size());
+    EXPECT_EQ(std::memcmp(zc_out->data, ref.data(), ref.size()), 0);
+  };
+
+  auto configureCamera2Params = [](uhdr_codec_private_t* enc) {
+    ASSERT_EQ(uhdr_enc_set_gainmap_scale_factor(enc, 4).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_quality(enc, 85, UHDR_GAIN_MAP_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_using_multi_channel_gainmap(enc, 0).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_preset(enc, UHDR_USAGE_REALTIME).error_code, UHDR_CODEC_OK);
+  };
+
+  // API-0 (with Camera2 params + EXIF + clearing external output buffer)
+  {
+    uhdr_raw_image_t p010 = mHdrRaw;
+    p010.range = UHDR_CR_LIMITED_RANGE;
+    std::vector<uint8_t> fake_exif = {'E', 'x', 'i', 'f', 0, 0, 'M', 'M', 0, 42};
+    uhdr_mem_block_t exif_blk{fake_exif.data(), fake_exif.size(), fake_exif.size()};
+
+    uhdr_codec_private_t* ref_enc = uhdr_create_encoder();
+    configureCamera2Params(ref_enc);
+    ASSERT_EQ(uhdr_enc_set_raw_image(ref_enc, &p010, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_exif_data(ref_enc, &exif_blk).error_code, UHDR_CODEC_OK);
+    const std::vector<uint8_t> ref_bytes = runAndCopy(ref_enc);
+
+    uhdr_codec_private_t* zc_enc = uhdr_create_encoder();
+    configureCamera2Params(zc_enc);
+    ASSERT_EQ(uhdr_enc_set_raw_image_external(zc_enc, &p010, UHDR_HDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_exif_data(zc_enc, &exif_blk).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_output_buffer(zc_enc, out_buf.data(), out_buf.size()).error_code,
+              UHDR_CODEC_OK);
+    assertBitExact("API-0", ref_bytes, zc_enc);
+
+    // Clearing external output via (nullptr, 0) restores library-owned output allocation.
+    uhdr_reset_encoder(zc_enc);
+    ASSERT_EQ(uhdr_enc_set_output_buffer(zc_enc, out_buf.data(), out_buf.size()).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_output_buffer(zc_enc, nullptr, 0).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image_external(zc_enc, &p010, UHDR_HDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(zc_enc).error_code, UHDR_CODEC_OK);
+    uhdr_compressed_image_t* owned_out = uhdr_get_encoded_stream(zc_enc);
+    ASSERT_NE(owned_out, nullptr);
+    EXPECT_NE(owned_out->data, out_buf.data());
+    uhdr_release_encoder(zc_enc);
+  }
+
+  // API-1 (BT.709 YCbCr420 SDR planes must NOT be mutated by in-place convertYuv())
+  std::vector<uint8_t> api1_stream;
+  {
+    const size_t y_bytes = static_cast<size_t>(mSdrRaw.stride[UHDR_PLANE_Y]) * mSdrRaw.h;
+    const size_t u_bytes = static_cast<size_t>(mSdrRaw.stride[UHDR_PLANE_U]) * (mSdrRaw.h / 2);
+    const size_t v_bytes = static_cast<size_t>(mSdrRaw.stride[UHDR_PLANE_V]) * (mSdrRaw.h / 2);
+    const std::vector<uint8_t> orig_y(
+        static_cast<const uint8_t*>(mSdrRaw.planes[UHDR_PLANE_Y]),
+        static_cast<const uint8_t*>(mSdrRaw.planes[UHDR_PLANE_Y]) + y_bytes);
+    const std::vector<uint8_t> orig_u(
+        static_cast<const uint8_t*>(mSdrRaw.planes[UHDR_PLANE_U]),
+        static_cast<const uint8_t*>(mSdrRaw.planes[UHDR_PLANE_U]) + u_bytes);
+    const std::vector<uint8_t> orig_v(
+        static_cast<const uint8_t*>(mSdrRaw.planes[UHDR_PLANE_V]),
+        static_cast<const uint8_t*>(mSdrRaw.planes[UHDR_PLANE_V]) + v_bytes);
+
+    uhdr_codec_private_t* ref_enc = uhdr_create_encoder();
+    ASSERT_EQ(uhdr_enc_set_raw_image(ref_enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image(ref_enc, &mSdrRaw, UHDR_SDR_IMG).error_code, UHDR_CODEC_OK);
+    api1_stream = runAndCopy(ref_enc);
+
+    uhdr_codec_private_t* zc_enc = uhdr_create_encoder();
+    ASSERT_EQ(uhdr_enc_set_raw_image_external(zc_enc, &mHdrRaw, UHDR_HDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image_external(zc_enc, &mSdrRaw, UHDR_SDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_output_buffer(zc_enc, out_buf.data(), out_buf.size()).error_code,
+              UHDR_CODEC_OK);
+    assertBitExact("API-1", api1_stream, zc_enc);
+    uhdr_release_encoder(zc_enc);
+
+    EXPECT_EQ(std::memcmp(mSdrRaw.planes[UHDR_PLANE_Y], orig_y.data(), y_bytes), 0);
+    EXPECT_EQ(std::memcmp(mSdrRaw.planes[UHDR_PLANE_U], orig_u.data(), u_bytes), 0);
+    EXPECT_EQ(std::memcmp(mSdrRaw.planes[UHDR_PLANE_V], orig_v.data(), v_bytes), 0);
+  }
+
+  // API-2
+  {
+    uhdr_codec_private_t* ref_enc = uhdr_create_encoder();
+    ASSERT_EQ(uhdr_enc_set_raw_image(ref_enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image(ref_enc, &mSdrRaw, UHDR_SDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_compressed_image(ref_enc, &mSdrCompressed, UHDR_SDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    const std::vector<uint8_t> ref_bytes = runAndCopy(ref_enc);
+
+    uhdr_codec_private_t* zc_enc = uhdr_create_encoder();
+    ASSERT_EQ(uhdr_enc_set_raw_image_external(zc_enc, &mHdrRaw, UHDR_HDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image_external(zc_enc, &mSdrRaw, UHDR_SDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(
+        uhdr_enc_set_compressed_image_external(zc_enc, &mSdrCompressed, UHDR_SDR_IMG).error_code,
+        UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_output_buffer(zc_enc, out_buf.data(), out_buf.size()).error_code,
+              UHDR_CODEC_OK);
+    assertBitExact("API-2", ref_bytes, zc_enc);
+    uhdr_release_encoder(zc_enc);
+  }
+
+  // API-3 (Android Camera2 JpegRCompositeStream path)
+  {
+    uhdr_raw_image_t p010 = mHdrRaw;
+    p010.range = UHDR_CR_LIMITED_RANGE;
+
+    uhdr_codec_private_t* ref_enc = uhdr_create_encoder();
+    configureCamera2Params(ref_enc);
+    ASSERT_EQ(uhdr_enc_set_raw_image(ref_enc, &p010, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_compressed_image(ref_enc, &mSdrCompressed, UHDR_SDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    const std::vector<uint8_t> ref_bytes = runAndCopy(ref_enc);
+
+    uhdr_codec_private_t* zc_enc = uhdr_create_encoder();
+    configureCamera2Params(zc_enc);
+    ASSERT_EQ(uhdr_enc_set_raw_image_external(zc_enc, &p010, UHDR_HDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(
+        uhdr_enc_set_compressed_image_external(zc_enc, &mSdrCompressed, UHDR_SDR_IMG).error_code,
+        UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_output_buffer(zc_enc, out_buf.data(), out_buf.size()).error_code,
+              UHDR_CODEC_OK);
+    assertBitExact("API-3", ref_bytes, zc_enc);
+    uhdr_release_encoder(zc_enc);
+  }
+
+  // API-4 (pre-compressed base + gainmap)
+  {
+    uhdr_compressed_image_t src{api1_stream.data(),  api1_stream.size(),  api1_stream.size(),
+                                UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
+    uhdr_codec_private_t* dec = uhdr_create_decoder();
+    ASSERT_EQ(uhdr_dec_set_image(dec, &src).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_probe(dec).error_code, UHDR_CODEC_OK);
+    uhdr_mem_block_t* base_blk = uhdr_dec_get_base_image(dec);
+    uhdr_mem_block_t* gm_blk = uhdr_dec_get_gainmap_image(dec);
+    uhdr_gainmap_metadata_t* gm_meta = uhdr_dec_get_gainmap_metadata(dec);
+    ASSERT_NE(base_blk, nullptr);
+    ASSERT_NE(gm_blk, nullptr);
+    ASSERT_NE(gm_meta, nullptr);
+
+    uhdr_compressed_image_t base_img{base_blk->data, base_blk->data_sz,   base_blk->capacity,
+                                     UHDR_CG_BT_709, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
+    uhdr_compressed_image_t gm_img{gm_blk->data,        gm_blk->data_sz,     gm_blk->capacity,
+                                   UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
+
+    uhdr_codec_private_t* ref_enc = uhdr_create_encoder();
+    ASSERT_EQ(uhdr_enc_set_compressed_image(ref_enc, &base_img, UHDR_BASE_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_gainmap_image(ref_enc, &gm_img, gm_meta).error_code, UHDR_CODEC_OK);
+    const std::vector<uint8_t> ref_bytes = runAndCopy(ref_enc);
+
+    uhdr_codec_private_t* zc_enc = uhdr_create_encoder();
+    ASSERT_EQ(uhdr_enc_set_compressed_image_external(zc_enc, &base_img, UHDR_BASE_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_gainmap_image_external(zc_enc, &gm_img, gm_meta).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_output_buffer(zc_enc, out_buf.data(), out_buf.size()).error_code,
+              UHDR_CODEC_OK);
+    assertBitExact("API-4", ref_bytes, zc_enc);
+    uhdr_release_encoder(zc_enc);
+    uhdr_release_decoder(dec);
+  }
+
+  // Effects on external raw inputs must succeed without mutating caller's buffers.
+  {
+    const size_t y_bytes = static_cast<size_t>(mHdrRaw.stride[UHDR_PLANE_Y]) * mHdrRaw.h * 2;
+    const std::vector<uint8_t> orig_y(
+        static_cast<const uint8_t*>(mHdrRaw.planes[UHDR_PLANE_Y]),
+        static_cast<const uint8_t*>(mHdrRaw.planes[UHDR_PLANE_Y]) + y_bytes);
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_EQ(uhdr_enc_set_raw_image_external(enc, &mHdrRaw, UHDR_HDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_add_effect_mirror(enc, UHDR_MIRROR_HORIZONTAL).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_output_buffer(enc, out_buf.data(), out_buf.size()).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    uhdr_compressed_image_t* out = uhdr_get_encoded_stream(enc);
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(out->data, out_buf.data());
+    EXPECT_GT(out->data_sz, 0u);
+    EXPECT_EQ(std::memcmp(mHdrRaw.planes[UHDR_PLANE_Y], orig_y.data(), y_bytes), 0);
+    uhdr_release_encoder(enc);
+  }
+}
+
+TEST_F(UltraHdrApiTest, ZeroCopyExternalInputsAndOutputValidationAndErrors) {
+  uhdr_codec_private_t* enc = uhdr_create_encoder();
+  ASSERT_NE(enc, nullptr);
+
+  // Invalid raw external inputs.
+  EXPECT_EQ(uhdr_enc_set_raw_image_external(nullptr, &mHdrRaw, UHDR_HDR_IMG).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(uhdr_enc_set_raw_image_external(enc, nullptr, UHDR_HDR_IMG).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(uhdr_enc_set_raw_image_external(enc, &mHdrRaw, UHDR_BASE_IMG).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  uhdr_raw_image_t bad_range = mHdrRaw;
+  bad_range.range = UHDR_CR_UNSPECIFIED;
+  EXPECT_EQ(uhdr_enc_set_raw_image_external(enc, &bad_range, UHDR_HDR_IMG).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+
+  // Invalid compressed external inputs.
+  EXPECT_EQ(
+      uhdr_enc_set_compressed_image_external(nullptr, &mSdrCompressed, UHDR_SDR_IMG).error_code,
+      UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(uhdr_enc_set_compressed_image_external(enc, nullptr, UHDR_SDR_IMG).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(
+      uhdr_enc_set_compressed_image_external(enc, &mSdrCompressed, UHDR_GAIN_MAP_IMG).error_code,
+      UHDR_CODEC_INVALID_PARAM);
+  uint8_t not_jpeg[4] = {0x00, 0x01, 0x02, 0x03};
+  uhdr_compressed_image_t bad_jpg{not_jpeg,       sizeof(not_jpeg),    sizeof(not_jpeg),
+                                  UHDR_CG_BT_709, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
+  EXPECT_EQ(uhdr_enc_set_compressed_image_external(enc, &bad_jpg, UHDR_SDR_IMG).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  uhdr_compressed_image_t tiny_jpg{
+      not_jpeg, 1, sizeof(not_jpeg), UHDR_CG_BT_709, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
+  EXPECT_EQ(uhdr_enc_set_compressed_image_external(enc, &tiny_jpg, UHDR_SDR_IMG).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  uhdr_compressed_image_t bad_cap = mSdrCompressed;
+  bad_cap.capacity = bad_cap.data_sz - 1;
+  EXPECT_EQ(uhdr_enc_set_compressed_image_external(enc, &bad_cap, UHDR_SDR_IMG).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+
+  // Invalid gainmap external inputs.
+  uhdr_gainmap_metadata_t valid_gm_meta{};
+  for (int i = 0; i < 3; ++i) {
+    valid_gm_meta.min_content_boost[i] = 1.0f;
+    valid_gm_meta.max_content_boost[i] = 4.0f;
+    valid_gm_meta.gamma[i] = 1.0f;
+  }
+  valid_gm_meta.hdr_capacity_min = 1.0f;
+  valid_gm_meta.hdr_capacity_max = 4.0f;
+  valid_gm_meta.use_base_cg = 1;
+  EXPECT_EQ(uhdr_enc_set_gainmap_image_external(enc, &mSdrCompressed, nullptr).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(uhdr_enc_set_gainmap_image_external(enc, &bad_jpg, &valid_gm_meta).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+
+  // Invalid output buffer arguments.
+  std::vector<uint8_t> small_out(64);
+  EXPECT_EQ(uhdr_enc_set_output_buffer(nullptr, small_out.data(), small_out.size()).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(uhdr_enc_set_output_buffer(enc, nullptr, 64).error_code, UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(uhdr_enc_set_output_buffer(enc, small_out.data(), 0).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+
+  // Too-small caller output buffer must fail closed with UHDR_CODEC_MEM_ERROR.
+  ASSERT_EQ(uhdr_enc_set_raw_image_external(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_compressed_image_external(enc, &mSdrCompressed, UHDR_SDR_IMG).error_code,
+            UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_output_buffer(enc, small_out.data(), small_out.size()).error_code,
+            UHDR_CODEC_OK);
+  EXPECT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_MEM_ERROR);
+  EXPECT_EQ(uhdr_get_encoded_stream(enc), nullptr);
+
+  // Post-encode setters must return INVALID_OPERATION.
+  EXPECT_EQ(uhdr_enc_set_raw_image_external(enc, &mHdrRaw, UHDR_HDR_IMG).error_code,
+            UHDR_CODEC_INVALID_OPERATION);
+  EXPECT_EQ(uhdr_enc_set_compressed_image_external(enc, &mSdrCompressed, UHDR_SDR_IMG).error_code,
+            UHDR_CODEC_INVALID_OPERATION);
+  EXPECT_EQ(uhdr_enc_set_gainmap_image_external(enc, &mSdrCompressed, &valid_gm_meta).error_code,
+            UHDR_CODEC_INVALID_OPERATION);
+  EXPECT_EQ(uhdr_enc_set_output_buffer(enc, small_out.data(), small_out.size()).error_code,
+            UHDR_CODEC_INVALID_OPERATION);
+
+  // Output buffer overlapping external compressed SDR input must fail closed (anti-aliasing guard).
+  uhdr_reset_encoder(enc);
+  ASSERT_EQ(uhdr_enc_set_raw_image_external(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_compressed_image_external(enc, &mSdrCompressed, UHDR_SDR_IMG).error_code,
+            UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_output_buffer(enc, mSdrCompressed.data, mSdrCompressed.data_sz).error_code,
+            UHDR_CODEC_OK);
+  EXPECT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_INVALID_OPERATION);
+
+  // Output buffer overlapping external raw HDR Y or UV plane must fail closed.
+  uhdr_reset_encoder(enc);
+  ASSERT_EQ(uhdr_enc_set_raw_image_external(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_output_buffer(enc, mHdrRaw.planes[UHDR_PLANE_Y], 1024).error_code,
+            UHDR_CODEC_OK);
+  EXPECT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_INVALID_OPERATION);
+
+  uhdr_reset_encoder(enc);
+  ASSERT_EQ(uhdr_enc_set_raw_image_external(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_output_buffer(enc, mHdrRaw.planes[UHDR_PLANE_UV], 1024).error_code,
+            UHDR_CODEC_OK);
+  EXPECT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_INVALID_OPERATION);
+
+  uhdr_release_encoder(enc);
+}
+
+TEST_F(UltraHdrApiTest, ZeroCopyExternalEdgePaddingAlignmentOddP010StrideAndTightOverlap) {
+  auto encodeToBytes = [](uhdr_codec_private_t* enc) {
+    EXPECT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    uhdr_compressed_image_t* out = uhdr_get_encoded_stream(enc);
+    EXPECT_NE(out, nullptr);
+    std::vector<uint8_t> bytes;
+    if (out != nullptr) {
+      bytes.assign(static_cast<const uint8_t*>(out->data),
+                   static_cast<const uint8_t*>(out->data) + out->data_sz);
+    }
+    return bytes;
+  };
+
+  // 1. Display P3 YUV420 borrowed input with nonzero row padding must match copying path bit-for-bit.
+  {
+    constexpr uint32_t kW = 10;
+    constexpr uint32_t kH = 10;
+    constexpr uint32_t kYStride = 16;
+    constexpr uint32_t kUvStride = 8;
+
+    std::vector<uint16_t> hdr_y(kW * kH);
+    std::vector<uint16_t> hdr_uv(kW * (kH / 2));
+    for (uint32_t y = 0; y < kH; ++y) {
+      for (uint32_t x = 0; x < kW; ++x) {
+        hdr_y[y * kW + x] = static_cast<uint16_t>(((200 + x * 40 + y * 30) & 0x3FFu) << 6);
+      }
+    }
+    for (uint32_t y = 0; y < kH / 2; ++y) {
+      for (uint32_t x = 0; x < kW / 2; ++x) {
+        hdr_uv[y * kW + 2 * x] = static_cast<uint16_t>((480 + x * 10) << 6);
+        hdr_uv[y * kW + 2 * x + 1] = static_cast<uint16_t>((540 - y * 10) << 6);
+      }
+    }
+    uhdr_raw_image_t hdr{};
+    hdr.fmt = UHDR_IMG_FMT_24bppYCbCrP010;
+    hdr.cg = UHDR_CG_DISPLAY_P3;
+    hdr.ct = UHDR_CT_HLG;
+    hdr.range = UHDR_CR_FULL_RANGE;
+    hdr.w = kW;
+    hdr.h = kH;
+    hdr.planes[UHDR_PLANE_Y] = hdr_y.data();
+    hdr.planes[UHDR_PLANE_UV] = hdr_uv.data();
+    hdr.stride[UHDR_PLANE_Y] = kW;
+    hdr.stride[UHDR_PLANE_UV] = kW;
+
+    auto makeP3Yuv = [&](uint8_t pad_byte, uint32_t y_stride, uint32_t uv_stride,
+                         std::vector<uint8_t>& y_buf, std::vector<uint8_t>& u_buf,
+                         std::vector<uint8_t>& v_buf) {
+      y_buf.assign(y_stride * kH, pad_byte);
+      u_buf.assign(uv_stride * (kH / 2), pad_byte);
+      v_buf.assign(uv_stride * (kH / 2), pad_byte);
+      for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+          y_buf[y * y_stride + x] = static_cast<uint8_t>(40 + x * 15 + y * 5);
+        }
+      }
+      for (uint32_t y = 0; y < kH / 2; ++y) {
+        for (uint32_t x = 0; x < kW / 2; ++x) {
+          u_buf[y * uv_stride + x] = static_cast<uint8_t>(110 + x * 6);
+          v_buf[y * uv_stride + x] = static_cast<uint8_t>(145 - y * 6);
+        }
+      }
+      uhdr_raw_image_t sdr{};
+      sdr.fmt = UHDR_IMG_FMT_12bppYCbCr420;
+      sdr.cg = UHDR_CG_DISPLAY_P3;
+      sdr.ct = UHDR_CT_SRGB;
+      sdr.range = UHDR_CR_FULL_RANGE;
+      sdr.w = kW;
+      sdr.h = kH;
+      sdr.planes[UHDR_PLANE_Y] = y_buf.data();
+      sdr.planes[UHDR_PLANE_U] = u_buf.data();
+      sdr.planes[UHDR_PLANE_V] = v_buf.data();
+      sdr.stride[UHDR_PLANE_Y] = y_stride;
+      sdr.stride[UHDR_PLANE_U] = uv_stride;
+      sdr.stride[UHDR_PLANE_V] = uv_stride;
+      return sdr;
+    };
+
+    std::vector<uint8_t> y0, u0, v0, yff, uff, vff, yt, ut, vt;
+    uhdr_raw_image_t sdr_zero = makeP3Yuv(0x00, kYStride, kUvStride, y0, u0, v0);
+    uhdr_raw_image_t sdr_ff = makeP3Yuv(0xFF, kYStride, kUvStride, yff, uff, vff);
+    uhdr_raw_image_t sdr_tight = makeP3Yuv(0x00, kW, kW / 2, yt, ut, vt);
+
+    auto runCase = [&](bool external, uhdr_raw_image_t& sdr) {
+      uhdr_codec_private_t* enc = uhdr_create_encoder();
+      if (external) {
+        EXPECT_EQ(uhdr_enc_set_raw_image_external(enc, &hdr, UHDR_HDR_IMG).error_code,
+                  UHDR_CODEC_OK);
+        EXPECT_EQ(uhdr_enc_set_raw_image_external(enc, &sdr, UHDR_SDR_IMG).error_code,
+                  UHDR_CODEC_OK);
+      } else {
+        EXPECT_EQ(uhdr_enc_set_raw_image(enc, &hdr, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+        EXPECT_EQ(uhdr_enc_set_raw_image(enc, &sdr, UHDR_SDR_IMG).error_code, UHDR_CODEC_OK);
+      }
+      auto bytes = encodeToBytes(enc);
+      uhdr_release_encoder(enc);
+      return bytes;
+    };
+
+    const auto copy_ref = runCase(false, sdr_ff);
+    EXPECT_EQ(runCase(true, sdr_zero), copy_ref);
+    EXPECT_EQ(runCase(true, sdr_ff), copy_ref);
+    EXPECT_EQ(runCase(true, sdr_tight), copy_ref);
+  }
+
+  // 2. Unaligned borrowed buffers across F16, RGBA8888, RGBA1010102, and P010 (direct + effects).
+  {
+    constexpr uint32_t kW = 16;
+    constexpr uint32_t kH = 16;
+
+    // 64bppRGBAHalfFloat aligned only to 2 bytes (alignof(uint16_t)) and 1 byte.
+    for (size_t misalign : {size_t{2}, size_t{1}}) {
+      std::vector<uint8_t> f16_storage(misalign + kW * kH * 8 + 8, 0u);
+      uint8_t* f16_ptr = f16_storage.data() + misalign;
+      for (uint32_t i = 0; i < kW * kH; ++i) {
+        const uint16_t px[4] = {0x3C00u, 0x4000u, 0x3800u, 0x3C00u};
+        std::memcpy(f16_ptr + i * 8, px, 8);
+      }
+      uhdr_raw_image_t f16_img{};
+      f16_img.fmt = UHDR_IMG_FMT_64bppRGBAHalfFloat;
+      f16_img.cg = UHDR_CG_BT_709;
+      f16_img.ct = UHDR_CT_LINEAR;
+      f16_img.range = UHDR_CR_FULL_RANGE;
+      f16_img.w = kW;
+      f16_img.h = kH;
+      f16_img.planes[UHDR_PLANE_PACKED] = f16_ptr;
+      f16_img.stride[UHDR_PLANE_PACKED] = kW;
+
+      std::vector<uint8_t> rgba8_storage(1 + kW * kH * 4 + 4, 0u);
+      uint8_t* rgba8_ptr = rgba8_storage.data() + 1;
+      for (uint32_t i = 0; i < kW * kH; ++i) {
+        const uint32_t px = 0xFF4080C0u;
+        std::memcpy(rgba8_ptr + i * 4, &px, 4);
+      }
+      uhdr_raw_image_t rgba8_img{};
+      rgba8_img.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+      rgba8_img.cg = UHDR_CG_BT_709;
+      rgba8_img.ct = UHDR_CT_SRGB;
+      rgba8_img.range = UHDR_CR_FULL_RANGE;
+      rgba8_img.w = kW;
+      rgba8_img.h = kH;
+      rgba8_img.planes[UHDR_PLANE_PACKED] = rgba8_ptr;
+      rgba8_img.stride[UHDR_PLANE_PACKED] = kW;
+
+      for (bool with_effect : {false, true}) {
+        uhdr_codec_private_t* copy_enc = uhdr_create_encoder();
+        uhdr_codec_private_t* ext_enc = uhdr_create_encoder();
+        ASSERT_EQ(uhdr_enc_set_raw_image(copy_enc, &f16_img, UHDR_HDR_IMG).error_code,
+                  UHDR_CODEC_OK);
+        ASSERT_EQ(uhdr_enc_set_raw_image(copy_enc, &rgba8_img, UHDR_SDR_IMG).error_code,
+                  UHDR_CODEC_OK);
+        ASSERT_EQ(uhdr_enc_set_raw_image_external(ext_enc, &f16_img, UHDR_HDR_IMG).error_code,
+                  UHDR_CODEC_OK);
+        ASSERT_EQ(uhdr_enc_set_raw_image_external(ext_enc, &rgba8_img, UHDR_SDR_IMG).error_code,
+                  UHDR_CODEC_OK);
+        if (with_effect) {
+          ASSERT_EQ(uhdr_add_effect_mirror(copy_enc, UHDR_MIRROR_HORIZONTAL).error_code,
+                    UHDR_CODEC_OK);
+          ASSERT_EQ(uhdr_add_effect_mirror(ext_enc, UHDR_MIRROR_HORIZONTAL).error_code,
+                    UHDR_CODEC_OK);
+        }
+        EXPECT_EQ(encodeToBytes(ext_enc), encodeToBytes(copy_enc));
+        uhdr_release_encoder(copy_enc);
+        uhdr_release_encoder(ext_enc);
+      }
+    }
+
+    // 32bppRGBA1010102 aligned to 2 bytes (mod 4 == 2).
+    {
+      std::vector<uint8_t> r10_storage(2 + kW * kH * 4 + 4, 0u);
+      uint8_t* r10_ptr = r10_storage.data() + 2;
+      for (uint32_t i = 0; i < kW * kH; ++i) {
+        const uint32_t px = (3u << 30) | (200u << 20) | (500u << 10) | 800u;
+        std::memcpy(r10_ptr + i * 4, &px, 4);
+      }
+      uhdr_raw_image_t r10_img{};
+      r10_img.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
+      r10_img.cg = UHDR_CG_BT_2100;
+      r10_img.ct = UHDR_CT_HLG;
+      r10_img.range = UHDR_CR_FULL_RANGE;
+      r10_img.w = kW;
+      r10_img.h = kH;
+      r10_img.planes[UHDR_PLANE_PACKED] = r10_ptr;
+      r10_img.stride[UHDR_PLANE_PACKED] = kW;
+
+      uhdr_codec_private_t* copy_enc = uhdr_create_encoder();
+      uhdr_codec_private_t* ext_enc = uhdr_create_encoder();
+      ASSERT_EQ(uhdr_enc_set_raw_image(copy_enc, &r10_img, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+      ASSERT_EQ(uhdr_enc_set_raw_image_external(ext_enc, &r10_img, UHDR_HDR_IMG).error_code,
+                UHDR_CODEC_OK);
+      ASSERT_EQ(uhdr_add_effect_rotate(copy_enc, 90).error_code, UHDR_CODEC_OK);
+      ASSERT_EQ(uhdr_add_effect_rotate(ext_enc, 90).error_code, UHDR_CODEC_OK);
+      EXPECT_EQ(encodeToBytes(ext_enc), encodeToBytes(copy_enc));
+      uhdr_release_encoder(copy_enc);
+      uhdr_release_encoder(ext_enc);
+    }
+  }
+
+  // 3. Borrowed P010 with odd UV stride (and 2-byte UV alignment) matches copying path across all
+  //    encoder effects (mirror, rotate, crop, resize).
+  {
+    constexpr uint32_t kW = 16;
+    constexpr uint32_t kH = 16;
+    constexpr uint32_t kOddUvStride = kW + 1;  // 17 uint16_t samples
+
+    std::vector<uint8_t> y_storage(1 + kW * kH * 2 + 4, 0u);
+    std::vector<uint8_t> uv_storage(2 + kOddUvStride * (kH / 2) * 2 + 4, 0xAAu);
+    uint8_t* y_ptr = y_storage.data() + 1;   // 1-byte aligned Y
+    uint8_t* uv_ptr = uv_storage.data() + 2; // 2-byte aligned UV (mod 4 == 2)
+
+    for (uint32_t y = 0; y < kH; ++y) {
+      for (uint32_t x = 0; x < kW; ++x) {
+        const uint16_t sample = static_cast<uint16_t>(((128 + x * 32 + y * 24) & 0x3FFu) << 6);
+        std::memcpy(y_ptr + (y * kW + x) * 2, &sample, 2);
+      }
+    }
+    for (uint32_t y = 0; y < kH / 2; ++y) {
+      for (uint32_t x = 0; x < kW / 2; ++x) {
+        const uint16_t u = static_cast<uint16_t>(((y % 2 == 0) ? 200u : 820u) << 6);
+        const uint16_t v = static_cast<uint16_t>(((x % 2 == 0) ? 800u : 240u) << 6);
+        std::memcpy(uv_ptr + (y * kOddUvStride + 2 * x) * 2, &u, 2);
+        std::memcpy(uv_ptr + (y * kOddUvStride + 2 * x + 1) * 2, &v, 2);
+      }
+      const uint16_t sentinel = 0xFFC0u;
+      std::memcpy(uv_ptr + (y * kOddUvStride + kW) * 2, &sentinel, 2);
+    }
+
+    uhdr_raw_image_t p010{};
+    p010.fmt = UHDR_IMG_FMT_24bppYCbCrP010;
+    p010.cg = UHDR_CG_BT_2100;
+    p010.ct = UHDR_CT_HLG;
+    p010.range = UHDR_CR_FULL_RANGE;
+    p010.w = kW;
+    p010.h = kH;
+    p010.planes[UHDR_PLANE_Y] = y_ptr;
+    p010.planes[UHDR_PLANE_UV] = uv_ptr;
+    p010.stride[UHDR_PLANE_Y] = kW;
+    p010.stride[UHDR_PLANE_UV] = kOddUvStride;
+
+    auto verifyEffectParity = [&](const char* label, auto add_effect) {
+      SCOPED_TRACE(label);
+      uhdr_codec_private_t* copy_enc = uhdr_create_encoder();
+      uhdr_codec_private_t* ext_enc = uhdr_create_encoder();
+      ASSERT_EQ(uhdr_enc_set_raw_image(copy_enc, &p010, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+      ASSERT_EQ(uhdr_enc_set_raw_image_external(ext_enc, &p010, UHDR_HDR_IMG).error_code,
+                UHDR_CODEC_OK);
+      add_effect(copy_enc);
+      add_effect(ext_enc);
+      EXPECT_EQ(encodeToBytes(ext_enc), encodeToBytes(copy_enc));
+      uhdr_release_encoder(copy_enc);
+      uhdr_release_encoder(ext_enc);
+    };
+
+    verifyEffectParity("mirror_h", [](uhdr_codec_private_t* e) {
+      ASSERT_EQ(uhdr_add_effect_mirror(e, UHDR_MIRROR_HORIZONTAL).error_code, UHDR_CODEC_OK);
+    });
+    verifyEffectParity("mirror_v", [](uhdr_codec_private_t* e) {
+      ASSERT_EQ(uhdr_add_effect_mirror(e, UHDR_MIRROR_VERTICAL).error_code, UHDR_CODEC_OK);
+    });
+    verifyEffectParity("rotate_90", [](uhdr_codec_private_t* e) {
+      ASSERT_EQ(uhdr_add_effect_rotate(e, 90).error_code, UHDR_CODEC_OK);
+    });
+    verifyEffectParity("rotate_180", [](uhdr_codec_private_t* e) {
+      ASSERT_EQ(uhdr_add_effect_rotate(e, 180).error_code, UHDR_CODEC_OK);
+    });
+    verifyEffectParity("crop", [](uhdr_codec_private_t* e) {
+      ASSERT_EQ(uhdr_add_effect_crop(e, 2, 14, 2, 14).error_code, UHDR_CODEC_OK);
+    });
+    verifyEffectParity("resize", [](uhdr_codec_private_t* e) {
+      ASSERT_EQ(uhdr_add_effect_resize(e, 8, 8).error_code, UHDR_CODEC_OK);
+    });
+  }
+
+  // 4. Overlap check stops at the last visible pixel of the final row.
+  {
+    constexpr uint32_t kW = 16;
+    constexpr uint32_t kH = 16;
+    constexpr uint32_t kStride = 32;
+    constexpr size_t kLastVisibleEnd = ((kH - 1) * kStride + kW) * 4;  // 1984 < 2048
+    constexpr size_t kOutCap = 64 * 1024;
+
+    std::vector<uint8_t> arena(kLastVisibleEnd + kOutCap, 0u);
+    for (uint32_t y = 0; y < kH; ++y) {
+      for (uint32_t x = 0; x < kW; ++x) {
+        const uint32_t px = 0xFF6080A0u;
+        std::memcpy(arena.data() + (y * kStride + x) * 4, &px, 4);
+      }
+    }
+    uhdr_raw_image_t sdr{};
+    sdr.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+    sdr.cg = UHDR_CG_BT_709;
+    sdr.ct = UHDR_CT_SRGB;
+    sdr.range = UHDR_CR_FULL_RANGE;
+    sdr.w = kW;
+    sdr.h = kH;
+    sdr.planes[UHDR_PLANE_PACKED] = arena.data();
+    sdr.stride[UHDR_PLANE_PACKED] = kStride;
+
+    std::vector<uint32_t> hdr_px(kW * kH, (3u << 30) | (512u << 20) | (512u << 10) | 512u);
+    uhdr_raw_image_t hdr{};
+    hdr.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
+    hdr.cg = UHDR_CG_BT_709;
+    hdr.ct = UHDR_CT_HLG;
+    hdr.range = UHDR_CR_FULL_RANGE;
+    hdr.w = kW;
+    hdr.h = kH;
+    hdr.planes[UHDR_PLANE_PACKED] = hdr_px.data();
+    hdr.stride[UHDR_PLANE_PACKED] = kW;
+
+    // Output immediately after the last visible pixel of row (kH - 1) must succeed.
+    uhdr_codec_private_t* ok_enc = uhdr_create_encoder();
+    ASSERT_EQ(uhdr_enc_set_raw_image_external(ok_enc, &hdr, UHDR_HDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image_external(ok_enc, &sdr, UHDR_SDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_output_buffer(ok_enc, arena.data() + kLastVisibleEnd, kOutCap).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(ok_enc).error_code, UHDR_CODEC_OK);
+    uhdr_compressed_image_t* out = uhdr_get_encoded_stream(ok_enc);
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(out->data, arena.data() + kLastVisibleEnd);
+    EXPECT_GT(out->data_sz, 0u);
+    uhdr_release_encoder(ok_enc);
+
+    // 1 byte earlier overlaps the last visible pixel and must fail closed.
+    uhdr_codec_private_t* bad_enc = uhdr_create_encoder();
+    ASSERT_EQ(uhdr_enc_set_raw_image_external(bad_enc, &hdr, UHDR_HDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image_external(bad_enc, &sdr, UHDR_SDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_output_buffer(bad_enc, arena.data() + kLastVisibleEnd - 1, kOutCap)
+                  .error_code,
+              UHDR_CODEC_OK);
+    EXPECT_EQ(uhdr_encode(bad_enc).error_code, UHDR_CODEC_INVALID_OPERATION);
+    uhdr_release_encoder(bad_enc);
+  }
+
+  // 5. Tightly packed borrowed RGBA8888 with width % 16 != 0 (partial NEON row).
+  //    Uses exact w * h * 4 allocations so ASan detects any 16-pixel vector over-read
+  //    past the caller's allocation, and checks bit-exact parity with the copying path.
+  for (uint32_t kW : {10u, 18u}) {
+    constexpr uint32_t kH = 10;
+    for (uhdr_color_gamut_t cg : {UHDR_CG_DISPLAY_P3, UHDR_CG_BT_709}) {
+      std::vector<uint8_t> sdr_bytes(static_cast<size_t>(kW) * kH * 4);
+      for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+          const size_t idx = (static_cast<size_t>(y) * kW + x) * 4;
+          sdr_bytes[idx + 0] = static_cast<uint8_t>((x * 23 + y * 11) & 0xFF);
+          sdr_bytes[idx + 1] = static_cast<uint8_t>((x * 7 + y * 29 + 40) & 0xFF);
+          sdr_bytes[idx + 2] = static_cast<uint8_t>((x * 13 + y * 17 + 80) & 0xFF);
+          sdr_bytes[idx + 3] = 0xFF;
+        }
+      }
+      std::vector<uint32_t> hdr_px(static_cast<size_t>(kW) * kH,
+                                   (3u << 30) | (512u << 20) | (512u << 10) | 512u);
+      uhdr_raw_image_t sdr{};
+      sdr.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+      sdr.cg = cg;
+      sdr.ct = UHDR_CT_SRGB;
+      sdr.range = UHDR_CR_FULL_RANGE;
+      sdr.w = kW;
+      sdr.h = kH;
+      sdr.planes[UHDR_PLANE_PACKED] = sdr_bytes.data();
+      sdr.stride[UHDR_PLANE_PACKED] = kW;
+
+      uhdr_raw_image_t hdr{};
+      hdr.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
+      hdr.cg = cg;
+      hdr.ct = UHDR_CT_HLG;
+      hdr.range = UHDR_CR_FULL_RANGE;
+      hdr.w = kW;
+      hdr.h = kH;
+      hdr.planes[UHDR_PLANE_PACKED] = hdr_px.data();
+      hdr.stride[UHDR_PLANE_PACKED] = kW;
+
+      auto run_encode = [&](bool external) -> std::vector<uint8_t> {
+        uhdr_codec_private_t* enc = uhdr_create_encoder();
+        EXPECT_NE(enc, nullptr);
+        if (external) {
+          EXPECT_EQ(uhdr_enc_set_raw_image_external(enc, &hdr, UHDR_HDR_IMG).error_code,
+                    UHDR_CODEC_OK);
+          EXPECT_EQ(uhdr_enc_set_raw_image_external(enc, &sdr, UHDR_SDR_IMG).error_code,
+                    UHDR_CODEC_OK);
+        } else {
+          EXPECT_EQ(uhdr_enc_set_raw_image(enc, &hdr, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+          EXPECT_EQ(uhdr_enc_set_raw_image(enc, &sdr, UHDR_SDR_IMG).error_code, UHDR_CODEC_OK);
+        }
+        EXPECT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+        uhdr_compressed_image_t* out = uhdr_get_encoded_stream(enc);
+        std::vector<uint8_t> res;
+        if (out != nullptr && out->data != nullptr) {
+          res.assign(static_cast<uint8_t*>(out->data),
+                     static_cast<uint8_t*>(out->data) + out->data_sz);
+        }
+        uhdr_release_encoder(enc);
+        return res;
+      };
+
+      const std::vector<uint8_t> copy_out = run_encode(/*external=*/false);
+      const std::vector<uint8_t> ext_out = run_encode(/*external=*/true);
+      ASSERT_FALSE(copy_out.empty());
+      EXPECT_EQ(ext_out, copy_out) << "w=" << kW << " cg=" << cg;
+    }
+  }
+}
+
 }  // namespace ultrahdr
