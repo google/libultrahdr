@@ -23,6 +23,7 @@
 #include <mutex>
 #include <thread>
 
+#include "ultrahdr/agtm.h"
 #include "ultrahdr/editorhelper.h"
 #include "ultrahdr/gainmapmetadata.h"
 #include "ultrahdr/ultrahdrcommon.h"
@@ -243,6 +244,9 @@ static constexpr size_t kMaxIccApp2Chunks = 255;
 static constexpr size_t kMaxIccTotalWithHeaderBytes =
     kICCIdentifierSize + kMaxIccApp2Chunks * kMaxIccApp2ChunkPayloadBytes;
 
+static_assert(sizeof(JpegR) == sizeof(UltraHdr),
+              "JpegR must not add data members to preserve C++ stack/ABI layout");
+
 static uhdr_error_info_t writeIccApp2Segments(uhdr_compressed_image_t* dest, const void* pIcc,
                                               size_t icc_size, size_t& pos) {
   if (pIcc == nullptr || icc_size == 0) {
@@ -294,6 +298,73 @@ static uhdr_error_info_t writeIccApp2Segments(uhdr_compressed_image_t* dest, con
     UHDR_ERR_CHECK(Write(dest, &lengthL, 1, pos));
     UHDR_ERR_CHECK(Write(dest, chunk_hdr, kICCIdentifierSize, pos));
     UHDR_ERR_CHECK(Write(dest, raw_icc + offset, chunk_len, pos));
+  }
+  return g_no_error;
+}
+
+static uhdr_error_info_t validateHagcMode(int mode) {
+  if (mode != UHDR_HAGC_DISABLED && mode != UHDR_HAGC_DERIVE_FROM_GAINMAP) {
+    return makeJpegrError(UHDR_CODEC_INVALID_PARAM,
+                          "invalid hagc mode %d, expects one of {UHDR_HAGC_DISABLED, "
+                          "UHDR_HAGC_DERIVE_FROM_GAINMAP}",
+                          mode);
+  }
+  return g_no_error;
+}
+
+static uhdr_error_info_t validateSideloadHagcPreconditions(int hagc_mode,
+                                                           const uhdr_mem_block_t* hagc) {
+  UHDR_ERR_CHECK(validateHagcMode(hagc_mode));
+  if (hagc_mode != UHDR_HAGC_DISABLED) {
+    return makeJpegrError(UHDR_CODEC_INVALID_OPERATION,
+                          "cannot pass pre-encoded HAGC payload while HAGC mode is %d; set "
+                          "UHDR_HAGC_DISABLED first",
+                          hagc_mode);
+  }
+  return validateHagcMemBlock(hagc);
+}
+
+static uhdr_error_info_t validateGainMapAppColorSpaceIcc(
+    const uhdr_compressed_image_t* gainmap_img_compressed,
+    const uhdr_gainmap_metadata_ext_t* metadata) {
+  if (!metadata->use_base_cg) {
+    JpegDecoderHelper gainmap_decoder;
+    UHDR_ERR_CHECK(
+        gainmap_decoder.parseImage(gainmap_img_compressed->data, gainmap_img_compressed->data_sz));
+    if (!(gainmap_decoder.getICCSize() > 0)) {
+      return makeJpegrError(
+          UHDR_CODEC_UNSUPPORTED_FEATURE,
+          "For gainmap application space to be alternate image space, gainmap image is "
+          "expected to contain alternate image color space in the form of ICC. The ICC marker "
+          "in gainmap jpeg is missing.");
+    }
+  }
+  return g_no_error;
+}
+
+static uhdr_error_info_t buildPrimaryIccProfile(int hagc_mode, uhdr_raw_image_t* sdr_intent,
+                                                uhdr_raw_image_t* gainmap,
+                                                uhdr_gainmap_metadata_ext_t* metadata,
+                                                std::shared_ptr<DataStruct>& out_icc,
+                                                const uhdr_mem_block_t* hagc = nullptr) {
+  UHDR_ERR_CHECK(validateHagcMode(hagc_mode));
+  if (hagc != nullptr) {
+    out_icc = IccHelper::writeIccProfile(UHDR_CT_SRGB, sdr_intent->cg, hagc->data, hagc->data_sz);
+  } else if (hagc_mode == UHDR_HAGC_DERIVE_FROM_GAINMAP) {
+    std::vector<uint8_t> hagc_bytes;
+    UHDR_ERR_CHECK(deriveEncodedHagcFromGainMap(sdr_intent, gainmap, metadata, hagc_bytes));
+    out_icc = IccHelper::writeIccProfile(UHDR_CT_SRGB, sdr_intent->cg, hagc_bytes.data(),
+                                         hagc_bytes.size());
+  } else {
+    out_icc = IccHelper::writeIccProfile(UHDR_CT_SRGB, sdr_intent->cg);
+  }
+  if (out_icc == nullptr) {
+    return makeJpegrError(UHDR_CODEC_ERROR, "failed to serialize primary ICC profile");
+  }
+  if (out_icc->getLength() > kMaxIccTotalWithHeaderBytes) {
+    return makeJpegrError(UHDR_CODEC_ERROR,
+                          "ICC profile length %zu exceeds maximum multi-chunk JPEG APP2 limit",
+                          out_icc->getLength());
   }
   return g_no_error;
 }
@@ -357,6 +428,30 @@ uhdr_error_info_t copyJpegWithoutExif(uhdr_compressed_image_t* pDest,
 /* Encode API-0 */
 uhdr_error_info_t JpegR::encodeJPEGR(uhdr_raw_image_t* hdr_intent, uhdr_compressed_image_t* dest,
                                      int quality, uhdr_mem_block_t* exif) {
+  return encodeJPEGRImpl(hdr_intent, dest, quality, exif, UHDR_HAGC_DISABLED, /* hagc */ nullptr);
+}
+
+uhdr_error_info_t JpegR::encodeJPEGRImpl(uhdr_raw_image_t* hdr_intent,
+                                         uhdr_compressed_image_t* dest, int quality,
+                                         uhdr_mem_block_t* exif, uhdr_hagc_mode_t hagc_mode,
+                                         const uhdr_mem_block_t* hagc) {
+  const int mode = static_cast<int>(hagc_mode);
+  UHDR_ERR_CHECK(hagc != nullptr ? validateSideloadHagcPreconditions(mode, hagc)
+                                 : validateHagcMode(mode));
+  if (hdr_intent == nullptr || dest == nullptr || dest->data == nullptr) {
+    return makeJpegrError(UHDR_CODEC_INVALID_PARAM,
+                          "received nullptr for input or output image in encodeJPEGR");
+  }
+  if (quality < 0 || quality > 100) {
+    return makeJpegrError(UHDR_CODEC_INVALID_PARAM, "quality factor %d is out of range [0, 100]",
+                          quality);
+  }
+  if (exif != nullptr &&
+      (exif->data == nullptr || exif->data_sz > kMaxJpegAppSegmentPayloadBytes)) {
+    return makeJpegrError(UHDR_CODEC_INVALID_PARAM,
+                          "received invalid EXIF block in encodeJPEGR (size %zu)", exif->data_sz);
+  }
+
   uhdr_img_fmt_t sdr_intent_fmt;
   if (hdr_intent->fmt == UHDR_IMG_FMT_24bppYCbCrP010) {
     sdr_intent_fmt = UHDR_IMG_FMT_12bppYCbCr420;
@@ -366,12 +461,8 @@ uhdr_error_info_t JpegR::encodeJPEGR(uhdr_raw_image_t* hdr_intent, uhdr_compress
              hdr_intent->fmt == UHDR_IMG_FMT_64bppRGBAHalfFloat) {
     sdr_intent_fmt = UHDR_IMG_FMT_32bppRGBA8888;
   } else {
-    uhdr_error_info_t status;
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail, "unsupported hdr intent color format %d",
-             hdr_intent->fmt);
-    return status;
+    return makeJpegrError(UHDR_CODEC_INVALID_PARAM, "unsupported hdr intent color format %d",
+                          hdr_intent->fmt);
   }
   std::unique_ptr<uhdr_raw_image_ext_t> sdr_intent = std::make_unique<uhdr_raw_image_ext_t>(
       sdr_intent_fmt, UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED, hdr_intent->w,
@@ -396,7 +487,9 @@ uhdr_error_info_t JpegR::encodeJPEGR(uhdr_raw_image_t* hdr_intent, uhdr_compress
   UHDR_ERR_CHECK(compressGainMap(gainmap.get(), &jpeg_enc_obj_gm));
   uhdr_compressed_image_t gainmap_compressed = jpeg_enc_obj_gm.getCompressedImage();
 
-  std::shared_ptr<DataStruct> icc = IccHelper::writeIccProfile(UHDR_CT_SRGB, sdr_intent->cg);
+  std::shared_ptr<DataStruct> icc;
+  UHDR_ERR_CHECK(
+      buildPrimaryIccProfile(mode, sdr_intent.get(), gainmap.get(), &metadata, icc, hagc));
 
   // compress sdr image
   std::unique_ptr<uhdr_raw_image_ext_t> sdr_intent_yuv_ext;
@@ -426,6 +519,17 @@ uhdr_error_info_t JpegR::encodeJPEGR(uhdr_raw_image_t* hdr_intent, uhdr_compress
 uhdr_error_info_t JpegR::encodeJPEGR(uhdr_raw_image_t* hdr_intent, uhdr_raw_image_t* sdr_intent,
                                      uhdr_compressed_image_t* dest, int quality,
                                      uhdr_mem_block_t* exif) {
+  return encodeJPEGRImpl(hdr_intent, sdr_intent, dest, quality, exif, UHDR_HAGC_DISABLED,
+                         /* hagc */ nullptr);
+}
+
+uhdr_error_info_t JpegR::encodeJPEGRImpl(uhdr_raw_image_t* hdr_intent, uhdr_raw_image_t* sdr_intent,
+                                         uhdr_compressed_image_t* dest, int quality,
+                                         uhdr_mem_block_t* exif, uhdr_hagc_mode_t hagc_mode,
+                                         const uhdr_mem_block_t* hagc) {
+  const int mode = static_cast<int>(hagc_mode);
+  UHDR_ERR_CHECK(hagc != nullptr ? validateSideloadHagcPreconditions(mode, hagc)
+                                 : validateHagcMode(mode));
   // generate gain map
   uhdr_gainmap_metadata_ext_t metadata(kJpegrVersion);
   std::unique_ptr<uhdr_raw_image_ext_t> gainmap;
@@ -436,7 +540,8 @@ uhdr_error_info_t JpegR::encodeJPEGR(uhdr_raw_image_t* hdr_intent, uhdr_raw_imag
   UHDR_ERR_CHECK(compressGainMap(gainmap.get(), &jpeg_enc_obj_gm));
   uhdr_compressed_image_t gainmap_compressed = jpeg_enc_obj_gm.getCompressedImage();
 
-  std::shared_ptr<DataStruct> icc = IccHelper::writeIccProfile(UHDR_CT_SRGB, sdr_intent->cg);
+  std::shared_ptr<DataStruct> icc;
+  UHDR_ERR_CHECK(buildPrimaryIccProfile(mode, sdr_intent, gainmap.get(), &metadata, icc, hagc));
 
   std::unique_ptr<uhdr_raw_image_ext_t> sdr_intent_yuv_ext;
   uhdr_raw_image_t* sdr_intent_yuv = sdr_intent;
@@ -473,6 +578,17 @@ uhdr_error_info_t JpegR::encodeJPEGR(uhdr_raw_image_t* hdr_intent, uhdr_raw_imag
 uhdr_error_info_t JpegR::encodeJPEGR(uhdr_raw_image_t* hdr_intent, uhdr_raw_image_t* sdr_intent,
                                      uhdr_compressed_image_t* sdr_intent_compressed,
                                      uhdr_compressed_image_t* dest) {
+  return encodeJPEGRImpl(hdr_intent, sdr_intent, sdr_intent_compressed, dest, UHDR_HAGC_DISABLED,
+                         /* hagc */ nullptr);
+}
+
+uhdr_error_info_t JpegR::encodeJPEGRImpl(uhdr_raw_image_t* hdr_intent, uhdr_raw_image_t* sdr_intent,
+                                         uhdr_compressed_image_t* sdr_intent_compressed,
+                                         uhdr_compressed_image_t* dest, uhdr_hagc_mode_t hagc_mode,
+                                         const uhdr_mem_block_t* hagc) {
+  const int mode = static_cast<int>(hagc_mode);
+  UHDR_ERR_CHECK(hagc != nullptr ? validateSideloadHagcPreconditions(mode, hagc)
+                                 : validateHagcMode(mode));
   JpegDecoderHelper jpeg_dec_obj_sdr;
   UHDR_ERR_CHECK(jpeg_dec_obj_sdr.decompressImage(sdr_intent_compressed->data,
                                                   sdr_intent_compressed->data_sz, PARSE_STREAM));
@@ -499,6 +615,18 @@ uhdr_error_info_t JpegR::encodeJPEGR(uhdr_raw_image_t* hdr_intent, uhdr_raw_imag
   UHDR_ERR_CHECK(compressGainMap(gainmap.get(), &jpeg_enc_obj_gm));
   uhdr_compressed_image_t gainmap_compressed = jpeg_enc_obj_gm.getCompressedImage();
 
+  if (hagc != nullptr) {
+    return encodeJPEGRWithHagc(sdr_intent_compressed, &gainmap_compressed, &metadata, dest,
+                               static_cast<const uint8_t*>(hagc->data), hagc->data_sz);
+  }
+
+  if (mode == UHDR_HAGC_DERIVE_FROM_GAINMAP) {
+    std::vector<uint8_t> hagc_bytes;
+    UHDR_ERR_CHECK(deriveEncodedHagcFromGainMap(sdr_intent, gainmap.get(), &metadata, hagc_bytes));
+    return encodeJPEGRWithHagc(sdr_intent_compressed, &gainmap_compressed, &metadata, dest,
+                               hagc_bytes.data(), hagc_bytes.size());
+  }
+
   return encodeJPEGR(sdr_intent_compressed, &gainmap_compressed, &metadata, dest);
 }
 
@@ -506,6 +634,24 @@ uhdr_error_info_t JpegR::encodeJPEGR(uhdr_raw_image_t* hdr_intent, uhdr_raw_imag
 uhdr_error_info_t JpegR::encodeJPEGR(uhdr_raw_image_t* hdr_intent,
                                      uhdr_compressed_image_t* sdr_intent_compressed,
                                      uhdr_compressed_image_t* dest) {
+  return encodeJPEGRImpl(hdr_intent, sdr_intent_compressed, dest, UHDR_HAGC_DISABLED,
+                         /* hagc */ nullptr);
+}
+
+uhdr_error_info_t JpegR::encodeJPEGRImpl(uhdr_raw_image_t* hdr_intent,
+                                         uhdr_compressed_image_t* sdr_intent_compressed,
+                                         uhdr_compressed_image_t* dest, uhdr_hagc_mode_t hagc_mode,
+                                         const uhdr_mem_block_t* hagc) {
+  const int mode = static_cast<int>(hagc_mode);
+  UHDR_ERR_CHECK(hagc != nullptr ? validateSideloadHagcPreconditions(mode, hagc)
+                                 : validateHagcMode(mode));
+  if (hdr_intent == nullptr || sdr_intent_compressed == nullptr ||
+      sdr_intent_compressed->data == nullptr || sdr_intent_compressed->data_sz == 0 ||
+      dest == nullptr || dest->data == nullptr) {
+    return makeJpegrError(UHDR_CODEC_INVALID_PARAM,
+                          "received nullptr or empty input/output image in encodeJPEGR");
+  }
+
   // decode input jpeg, gamut is going to be bt601.
   JpegDecoderHelper jpeg_dec_obj_sdr;
   UHDR_ERR_CHECK(jpeg_dec_obj_sdr.decompressImage(sdr_intent_compressed->data,
@@ -560,7 +706,127 @@ uhdr_error_info_t JpegR::encodeJPEGR(uhdr_raw_image_t* hdr_intent,
   UHDR_ERR_CHECK(compressGainMap(gainmap.get(), &jpeg_enc_obj_gm));
   uhdr_compressed_image_t gainmap_compressed = jpeg_enc_obj_gm.getCompressedImage();
 
+  if (hagc != nullptr) {
+    return encodeJPEGRWithHagc(sdr_intent_compressed, &gainmap_compressed, &metadata, dest,
+                               static_cast<const uint8_t*>(hagc->data), hagc->data_sz);
+  }
+
+  if (mode == UHDR_HAGC_DERIVE_FROM_GAINMAP) {
+    smpte2094_50::HagcDerivationOptions hagc_opts;
+    hagc_opts.sdr_is_601 = true;
+    std::vector<uint8_t> hagc_bytes;
+    UHDR_ERR_CHECK(
+        deriveEncodedHagcFromGainMap(&sdr_intent, gainmap.get(), &metadata, hagc_bytes, hagc_opts));
+    return encodeJPEGRWithHagc(sdr_intent_compressed, &gainmap_compressed, &metadata, dest,
+                               hagc_bytes.data(), hagc_bytes.size());
+  }
+
   return encodeJPEGR(sdr_intent_compressed, &gainmap_compressed, &metadata, dest);
+}
+
+uhdr_error_info_t JpegR::encodeJPEGRWithHagc(uhdr_compressed_image_t* base_img_compressed,
+                                             uhdr_compressed_image_t* gainmap_img_compressed,
+                                             uhdr_gainmap_metadata_ext_t* metadata,
+                                             uhdr_compressed_image_t* dest,
+                                             const uint8_t* precomputed_hagc,
+                                             size_t precomputed_hagc_size) {
+  if (base_img_compressed == nullptr || base_img_compressed->data == nullptr ||
+      gainmap_img_compressed == nullptr || gainmap_img_compressed->data == nullptr ||
+      metadata == nullptr || dest == nullptr) {
+    return makeJpegrError(UHDR_CODEC_INVALID_PARAM,
+                          "received nullptr for compressed image or metadata in encodeJPEGR");
+  }
+
+  UHDR_ERR_CHECK(uhdr_validate_gainmap_metadata_descriptor(metadata));
+
+  JpegDecoderHelper decoder;
+  UHDR_ERR_CHECK(decoder.parseImage(base_img_compressed->data, base_img_compressed->data_sz));
+  UHDR_ERR_CHECK(validateGainMapAppColorSpaceIcc(gainmap_img_compressed, metadata));
+
+  if (decoder.getICCSize() == 0) {
+    if (base_img_compressed->cg <= UHDR_CG_UNSPECIFIED ||
+        base_img_compressed->cg > UHDR_CG_BT_2100) {
+      return makeJpegrError(UHDR_CODEC_INVALID_PARAM, "Unrecognized 420 color gamut %d",
+                            base_img_compressed->cg);
+    }
+  }
+
+  std::vector<uint8_t> derived_hagc;
+  const uint8_t* hagc_data = precomputed_hagc;
+  size_t hagc_size = precomputed_hagc_size;
+  if (hagc_data != nullptr) {
+    UHDR_ERR_CHECK(validateHagcPayload(hagc_data, hagc_size));
+  } else {
+    JpegDecoderHelper base_dec;
+    UHDR_ERR_CHECK(base_dec.decompressImage(base_img_compressed->data, base_img_compressed->data_sz,
+                                            DECODE_STREAM));
+    uhdr_raw_image_t sdr_raw = base_dec.getDecompressedImage();
+    sdr_raw.ct = UHDR_CT_SRGB;
+    sdr_raw.range = UHDR_CR_FULL_RANGE;
+    if (base_dec.getICCSize() > 0) {
+      uhdr_color_gamut_t icc_cg =
+          IccHelper::readIccColorGamut(base_dec.getICCPtr(), base_dec.getICCSize());
+      if (icc_cg != UHDR_CG_UNSPECIFIED) {
+        if (base_img_compressed->cg != UHDR_CG_UNSPECIFIED && base_img_compressed->cg != icc_cg) {
+          return makeJpegrError(UHDR_CODEC_INVALID_PARAM,
+                                "configured color gamut %d does not match with color gamut "
+                                "specified in icc box %d",
+                                base_img_compressed->cg, icc_cg);
+        }
+        sdr_raw.cg = icc_cg;
+      } else if (base_img_compressed->cg > UHDR_CG_UNSPECIFIED &&
+                 base_img_compressed->cg <= UHDR_CG_BT_2100) {
+        sdr_raw.cg = base_img_compressed->cg;
+      } else {
+        sdr_raw.cg = UHDR_CG_BT_709;
+      }
+    } else {
+      sdr_raw.cg = base_img_compressed->cg;
+    }
+
+    JpegDecoderHelper gm_dec;
+    UHDR_ERR_CHECK(gm_dec.decompressImage(gainmap_img_compressed->data,
+                                          gainmap_img_compressed->data_sz, DECODE_STREAM));
+    uhdr_raw_image_t gm_raw = gm_dec.getDecompressedImage();
+    if (!metadata->use_base_cg) {
+      uhdr_color_gamut_t gm_cg =
+          IccHelper::readIccColorGamut(gm_dec.getICCPtr(), gm_dec.getICCSize());
+      if (gm_cg == UHDR_CG_UNSPECIFIED && gainmap_img_compressed->cg > UHDR_CG_UNSPECIFIED &&
+          gainmap_img_compressed->cg <= UHDR_CG_BT_2100) {
+        gm_cg = gainmap_img_compressed->cg;
+      }
+      gm_raw.cg = gm_cg;
+    } else {
+      gm_raw.cg = sdr_raw.cg;
+    }
+
+    smpte2094_50::HagcDerivationOptions hagc_opts;
+    hagc_opts.sdr_is_601 = true;
+    UHDR_ERR_CHECK(
+        deriveEncodedHagcFromGainMap(&sdr_raw, &gm_raw, metadata, derived_hagc, hagc_opts));
+    hagc_data = derived_hagc.data();
+    hagc_size = derived_hagc.size();
+  }
+
+  std::shared_ptr<DataStruct> newIcc;
+  if (decoder.getICCSize() > 0) {
+    newIcc = IccHelper::injectHagcIntoIccProfile(decoder.getICCPtr(), decoder.getICCSize(),
+                                                 hagc_data, hagc_size);
+    if (newIcc == nullptr) {
+      return makeJpegrError(UHDR_CODEC_INVALID_PARAM,
+                            "failed to inject HAGC tag into base image ICC profile");
+    }
+  } else {
+    newIcc =
+        IccHelper::writeIccProfile(UHDR_CT_SRGB, base_img_compressed->cg, hagc_data, hagc_size);
+    if (newIcc == nullptr) {
+      return makeJpegrError(UHDR_CODEC_ERROR, "failed to serialize primary ICC profile");
+    }
+  }
+
+  UHDR_ERR_CHECK(appendGainMap(base_img_compressed, gainmap_img_compressed, /* exif */ nullptr,
+                               newIcc->getData(), newIcc->getLength(), metadata, dest));
+  return g_no_error;
 }
 
 /* Encode API-4 */
@@ -568,26 +834,30 @@ uhdr_error_info_t JpegR::encodeJPEGR(uhdr_compressed_image_t* base_img_compresse
                                      uhdr_compressed_image_t* gainmap_img_compressed,
                                      uhdr_gainmap_metadata_ext_t* metadata,
                                      uhdr_compressed_image_t* dest) {
+  return encodeJPEGRImpl(base_img_compressed, gainmap_img_compressed, metadata, dest,
+                         UHDR_HAGC_DISABLED, /* hagc */ nullptr);
+}
+
+uhdr_error_info_t JpegR::encodeJPEGRImpl(uhdr_compressed_image_t* base_img_compressed,
+                                         uhdr_compressed_image_t* gainmap_img_compressed,
+                                         uhdr_gainmap_metadata_ext_t* metadata,
+                                         uhdr_compressed_image_t* dest, uhdr_hagc_mode_t hagc_mode,
+                                         const uhdr_mem_block_t* hagc) {
+  const int mode = static_cast<int>(hagc_mode);
+  UHDR_ERR_CHECK(hagc != nullptr ? validateSideloadHagcPreconditions(mode, hagc)
+                                 : validateHagcMode(mode));
+  if (hagc != nullptr) {
+    return encodeJPEGRWithHagc(base_img_compressed, gainmap_img_compressed, metadata, dest,
+                               static_cast<const uint8_t*>(hagc->data), hagc->data_sz);
+  }
+  if (mode == UHDR_HAGC_DERIVE_FROM_GAINMAP) {
+    return encodeJPEGRWithHagc(base_img_compressed, gainmap_img_compressed, metadata, dest);
+  }
   // We just want to check if ICC is present, so don't do a full decode. Note,
   // this doesn't verify that the ICC is valid.
   JpegDecoderHelper decoder;
   UHDR_ERR_CHECK(decoder.parseImage(base_img_compressed->data, base_img_compressed->data_sz));
-
-  if (!metadata->use_base_cg) {
-    JpegDecoderHelper gainmap_decoder;
-    UHDR_ERR_CHECK(
-        gainmap_decoder.parseImage(gainmap_img_compressed->data, gainmap_img_compressed->data_sz));
-    if (!(gainmap_decoder.getICCSize() > 0)) {
-      uhdr_error_info_t status;
-      status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "For gainmap application space to be alternate image space, gainmap image is "
-               "expected to contain alternate image color space in the form of ICC. The ICC marker "
-               "in gainmap jpeg is missing.");
-      return status;
-    }
-  }
+  UHDR_ERR_CHECK(validateGainMapAppColorSpaceIcc(gainmap_img_compressed, metadata));
 
   // Add ICC if not already present.
   if (decoder.getICCSize() > 0) {
@@ -596,12 +866,8 @@ uhdr_error_info_t JpegR::encodeJPEGR(uhdr_compressed_image_t* base_img_compresse
   } else {
     if (base_img_compressed->cg <= UHDR_CG_UNSPECIFIED ||
         base_img_compressed->cg > UHDR_CG_BT_2100) {
-      uhdr_error_info_t status;
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail, "Unrecognized 420 color gamut %d",
-               base_img_compressed->cg);
-      return status;
+      return makeJpegrError(UHDR_CODEC_INVALID_PARAM, "Unrecognized 420 color gamut %d",
+                            base_img_compressed->cg);
     }
     std::shared_ptr<DataStruct> newIcc =
         IccHelper::writeIccProfile(UHDR_CT_SRGB, base_img_compressed->cg);
@@ -700,6 +966,9 @@ uhdr_error_info_t JpegR::compressGainMap(uhdr_raw_image_t* gainmap_img,
                                          JpegEncoderHelper* jpeg_enc_obj) {
   if (!kWriteXmpMetadata) {
     std::shared_ptr<DataStruct> icc = IccHelper::writeIccProfile(gainmap_img->ct, gainmap_img->cg);
+    if (icc == nullptr) {
+      return makeJpegrError(UHDR_CODEC_INVALID_PARAM, "failed to serialize gainmap ICC profile");
+    }
     return jpeg_enc_obj->compressImage(gainmap_img, mMapCompressQuality, icc->getData(),
                                        icc->getLength());
   }
@@ -1454,7 +1723,7 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
     UHDR_ERR_CHECK(Write(dest, (void*)xmp_primary.c_str(), xmp_primary.size(), pos));
   }
 
-  // Write ICC
+  // Write ICC (single APP2 segment when <= 65533 bytes, chunked multi-APP2 otherwise).
   if (pIcc != nullptr && icc_size > 0) {
     UHDR_ERR_CHECK(writeIccApp2Segments(dest, pIcc, icc_size, pos));
   }
@@ -1608,6 +1877,131 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
   return g_no_error;
 }
 
+namespace {
+
+void resetJpegInfoStruct(j_info_ptr info) {
+  if (info == nullptr) {
+    return;
+  }
+  info->imgData.clear();
+  info->iccData.clear();
+  info->exifData.clear();
+  info->xmpData.clear();
+  info->isoData.clear();
+  info->width = 0;
+  info->height = 0;
+  info->numComponents = 0;
+}
+
+uhdr_error_info_t decodeHagcOnlyJpeg(uhdr_compressed_image_t* primary_jpeg_image,
+                                     uhdr_raw_image_t* dest, float max_display_boost,
+                                     uhdr_color_transfer_t output_ct, uhdr_raw_image_t* gainmap_img,
+                                     uhdr_gainmap_metadata_t* gainmap_metadata) {
+  if (gainmap_img != nullptr) {
+    return makeJpegrError(UHDR_CODEC_INVALID_PARAM,
+                          "input HAGC-only jpeg does not contain a spatial gainmap image");
+  }
+  if (dest == nullptr || dest->planes[UHDR_PLANE_PACKED] == nullptr) {
+    return makeJpegrError(UHDR_CODEC_INVALID_PARAM,
+                          "received nullptr for destination image or plane pointer");
+  }
+  if ((output_ct == UHDR_CT_SRGB && dest->fmt != UHDR_IMG_FMT_32bppRGBA8888) ||
+      (output_ct == UHDR_CT_LINEAR && dest->fmt != UHDR_IMG_FMT_64bppRGBAHalfFloat) ||
+      ((output_ct == UHDR_CT_HLG || output_ct == UHDR_CT_PQ) &&
+       dest->fmt != UHDR_IMG_FMT_32bppRGBA1010102) ||
+      (output_ct != UHDR_CT_SRGB && output_ct != UHDR_CT_LINEAR && output_ct != UHDR_CT_HLG &&
+       output_ct != UHDR_CT_PQ)) {
+    return makeJpegrError(UHDR_CODEC_INVALID_PARAM,
+                          "unsupported destination pixel format %d for output color transfer %d",
+                          dest->fmt, output_ct);
+  }
+  if (std::isnan(max_display_boost) || max_display_boost < 1.0f) {
+    return makeJpegrError(UHDR_CODEC_INVALID_PARAM, "received bad value for max_display_boost %f",
+                          max_display_boost);
+  }
+
+  JpegDecoderHelper header_parser;
+  if (header_parser.parseImage(primary_jpeg_image->data, primary_jpeg_image->data_sz).error_code !=
+      UHDR_CODEC_OK) {
+    return makeJpegrError(UHDR_CODEC_INVALID_PARAM,
+                          "input uhdr image does not contain gainmap image");
+  }
+
+  smpte2094_50::DynamicMetadata hagc{};
+  UHDR_ERR_CHECK(
+      parseAndValidateHagcFromIcc(header_parser.getICCPtr(), header_parser.getICCSize(), hagc));
+
+  if (dest->w != header_parser.getDecompressedImageWidth() ||
+      dest->h != header_parser.getDecompressedImageHeight() ||
+      dest->stride[UHDR_PLANE_PACKED] < dest->w) {
+    return makeJpegrError(
+        UHDR_CODEC_INVALID_PARAM,
+        "destination dimensions/stride (%ux%u, stride %u) do not match image (%ux%u)", dest->w,
+        dest->h, dest->stride[UHDR_PLANE_PACKED], header_parser.getDecompressedImageWidth(),
+        header_parser.getDecompressedImageHeight());
+  }
+
+  uhdr_color_gamut_t base_cg =
+      IccHelper::readIccColorGamut(header_parser.getICCPtr(), header_parser.getICCSize());
+  if (base_cg == UHDR_CG_UNSPECIFIED &&
+      (primary_jpeg_image->cg == UHDR_CG_BT_709 || primary_jpeg_image->cg == UHDR_CG_DISPLAY_P3 ||
+       primary_jpeg_image->cg == UHDR_CG_BT_2100)) {
+    base_cg = primary_jpeg_image->cg;
+  }
+  bool has_unsupported_cicp_ct = false;
+  const uhdr_color_transfer_t icc_ct = readIccColorTransfer(
+      header_parser.getICCPtr(), header_parser.getICCSize(), &has_unsupported_cicp_ct);
+  if (has_unsupported_cicp_ct) {
+    return makeJpegrError(UHDR_CODEC_UNSUPPORTED_FEATURE,
+                          "unsupported CICP color transfer function in base image ICC profile");
+  }
+  uhdr_color_transfer_t base_ct = icc_ct;
+  if (base_ct == UHDR_CT_UNSPECIFIED) {
+    // Only inherit non-zero transfer hints (PQ/HLG/sRGB): UHDR_CT_LINEAR is 0, which matches
+    // zero-initialized uhdr_compressed_image_t structs; linear JPEGs must signal CICP transfer=8.
+    if (primary_jpeg_image->ct == UHDR_CT_SRGB || primary_jpeg_image->ct == UHDR_CT_HLG ||
+        primary_jpeg_image->ct == UHDR_CT_PQ) {
+      base_ct = primary_jpeg_image->ct;
+    } else {
+      base_ct = UHDR_CT_SRGB;
+    }
+  }
+
+  if (gainmap_metadata != nullptr) {
+    populateGainMapMetadataFromHagc(hagc, base_cg, gainmap_metadata);
+  }
+
+  if (output_ct == UHDR_CT_SRGB && base_ct == UHDR_CT_SRGB &&
+      hagc.baseline_hdr_headroom_log2 == 0.0f && header_parser.getNumComponentsInImage() == 3u) {
+    JpegDecoderHelper jpeg_dec_obj_sdr;
+    UHDR_ERR_CHECK(jpeg_dec_obj_sdr.decompressImage(primary_jpeg_image->data,
+                                                    primary_jpeg_image->data_sz, DECODE_TO_RGB_CS));
+    uhdr_raw_image_t sdr_intent = jpeg_dec_obj_sdr.getDecompressedImage();
+    sdr_intent.cg = (base_cg == UHDR_CG_UNSPECIFIED) ? UHDR_CG_BT_709 : base_cg;
+    sdr_intent.ct = UHDR_CT_SRGB;
+    sdr_intent.range = UHDR_CR_FULL_RANGE;
+    return copy_raw_image(&sdr_intent, dest);
+  }
+
+  JpegDecoderHelper jpeg_dec_obj_base;
+  bool base_is_601_yuv = true;
+  uhdr_error_info_t dec_status = jpeg_dec_obj_base.decompressImage(
+      primary_jpeg_image->data, primary_jpeg_image->data_sz, DECODE_TO_YCBCR_CS);
+  if (dec_status.error_code != UHDR_CODEC_OK ||
+      getPixelFn(jpeg_dec_obj_base.getDecompressedImage().fmt) == nullptr) {
+    UHDR_ERR_CHECK(jpeg_dec_obj_base.decompressImage(primary_jpeg_image->data,
+                                                     primary_jpeg_image->data_sz, DECODE_STREAM));
+    base_is_601_yuv = false;
+  }
+
+  uhdr_raw_image_t base_raw = jpeg_dec_obj_base.getDecompressedImage();
+  base_raw.cg = base_cg;
+  base_raw.ct = base_ct;
+  return applyHagc(&base_raw, hagc, output_ct, max_display_boost, base_is_601_yuv, dest);
+}
+
+}  // namespace
+
 uhdr_error_info_t JpegR::getJPEGRInfo(uhdr_compressed_image_t* uhdr_compressed_img,
                                       jr_info_ptr uhdr_image_info) {
   return getJPEGRInfo(uhdr_compressed_img, uhdr_image_info, true, false);
@@ -1621,10 +2015,39 @@ uhdr_error_info_t JpegR::getJPEGRInfoForProbe(uhdr_compressed_image_t* uhdr_comp
 uhdr_error_info_t JpegR::getJPEGRInfo(uhdr_compressed_image_t* uhdr_compressed_img,
                                       jr_info_ptr uhdr_image_info, bool copy_image_data,
                                       bool require_mpf_association) {
-  uhdr_compressed_image_t primary_image, gainmap;
+  if (uhdr_image_info == nullptr) {
+    return makeJpegrError(UHDR_CODEC_INVALID_PARAM, "received nullptr for uhdr_image_info");
+  }
 
-  UHDR_ERR_CHECK(extractPrimaryImageAndGainMap(uhdr_compressed_img, &primary_image, &gainmap,
-                                               require_mpf_association))
+  uhdr_compressed_image_t primary_image{}, gainmap{};
+  uhdr_error_info_t extract_status = extractPrimaryImageAndGainMap(
+      uhdr_compressed_img, &primary_image, &gainmap, require_mpf_association);
+  if (extract_status.error_code != UHDR_CODEC_OK) {
+    if (primary_image.data != nullptr && primary_image.data_sz > 0 && gainmap.data == nullptr) {
+      jpeg_info_struct parsed_primary;
+      unsigned int parsed_w = 0, parsed_h = 0;
+      smpte2094_50::DynamicMetadata hagc{};
+      if (parseJpegInfo(&primary_image, &parsed_primary, &parsed_w, &parsed_h,
+                        /*copy_image_data=*/false)
+                  .error_code == UHDR_CODEC_OK &&
+          parseAndValidateHagcFromIcc(parsed_primary.iccData.data(), parsed_primary.iccData.size(),
+                                      hagc)
+                  .error_code == UHDR_CODEC_OK) {
+        uhdr_image_info->width = parsed_w;
+        uhdr_image_info->height = parsed_h;
+        if (uhdr_image_info->primaryImgInfo != nullptr) {
+          if (copy_image_data) {
+            parsed_primary.imgData.resize(primary_image.data_sz);
+            memcpy(parsed_primary.imgData.data(), primary_image.data, primary_image.data_sz);
+          }
+          *uhdr_image_info->primaryImgInfo = std::move(parsed_primary);
+        }
+        resetJpegInfoStruct(uhdr_image_info->gainmapImgInfo);
+        return g_no_error;
+      }
+    }
+    return extract_status;
+  }
 
   UHDR_ERR_CHECK(parseJpegInfo(&primary_image, uhdr_image_info->primaryImgInfo,
                                &uhdr_image_info->width, &uhdr_image_info->height, copy_image_data))
@@ -1678,9 +2101,19 @@ uhdr_error_info_t JpegR::decodeJPEGR(uhdr_compressed_image_t* uhdr_compressed_im
                                      uhdr_color_transfer_t output_ct, uhdr_img_fmt_t output_format,
                                      uhdr_raw_image_t* gainmap_img,
                                      uhdr_gainmap_metadata_t* gainmap_metadata) {
-  uhdr_compressed_image_t primary_jpeg_image, gainmap_jpeg_image;
-  UHDR_ERR_CHECK(
-      extractPrimaryImageAndGainMap(uhdr_compressed_img, &primary_jpeg_image, &gainmap_jpeg_image))
+  uhdr_compressed_image_t primary_jpeg_image{}, gainmap_jpeg_image{};
+  uhdr_error_info_t extract_status =
+      extractPrimaryImageAndGainMap(uhdr_compressed_img, &primary_jpeg_image, &gainmap_jpeg_image);
+  if (extract_status.error_code != UHDR_CODEC_OK) {
+    if (primary_jpeg_image.data != nullptr && primary_jpeg_image.data_sz > 0 &&
+        gainmap_jpeg_image.data == nullptr) {
+      primary_jpeg_image.cg = uhdr_compressed_img->cg;
+      primary_jpeg_image.ct = uhdr_compressed_img->ct;
+      return decodeHagcOnlyJpeg(&primary_jpeg_image, dest, max_display_boost, output_ct,
+                                gainmap_img, gainmap_metadata);
+    }
+    return extract_status;
+  }
 
   JpegDecoderHelper jpeg_dec_obj_sdr;
   UHDR_ERR_CHECK(jpeg_dec_obj_sdr.decompressImage(
@@ -2228,6 +2661,18 @@ uhdr_error_info_t JpegR::extractPrimaryImageAndGainMap(uhdr_compressed_image_t* 
                                                        uhdr_compressed_image_t* primary_image,
                                                        uhdr_compressed_image_t* gainmap_image,
                                                        bool require_mpf_association) {
+  if (primary_image != nullptr) {
+    primary_image->data = nullptr;
+    primary_image->data_sz = 0;
+  }
+  if (gainmap_image != nullptr) {
+    gainmap_image->data = nullptr;
+    gainmap_image->data_sz = 0;
+  }
+  if (jpegr_image == nullptr || jpegr_image->data == nullptr || jpegr_image->data_sz == 0) {
+    return makeJpegrError(UHDR_CODEC_INVALID_PARAM, "received nullptr or empty jpegr image");
+  }
+
   MessageHandler msg_handler;
   msg_handler.SetMessageWriter(make_unique<AlogMessageWriter>(AlogMessageWriter()));
 
@@ -2280,6 +2725,11 @@ uhdr_error_info_t JpegR::extractPrimaryImageAndGainMap(uhdr_compressed_image_t* 
     return status;
   }
 
+  if (gainmap_image != nullptr) {
+    gainmap_image->data = static_cast<uint8_t*>(jpegr_image->data) + image_ranges[1].GetBegin();
+    gainmap_image->data_sz = image_ranges[1].GetLength();
+  }
+
   if (require_mpf_association && !hasValidMpfAssociation(jpegr_image, jpeg_info)) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_INVALID_PARAM;
@@ -2287,11 +2737,6 @@ uhdr_error_info_t JpegR::extractPrimaryImageAndGainMap(uhdr_compressed_image_t* 
     snprintf(status.detail, sizeof status.detail,
              "input uhdr image does not contain a valid MPF gain map association");
     return status;
-  }
-
-  if (gainmap_image != nullptr) {
-    gainmap_image->data = static_cast<uint8_t*>(jpegr_image->data) + image_ranges[1].GetBegin();
-    gainmap_image->data_sz = image_ranges[1].GetLength();
   }
 
   // TODO: choose primary image and gain map image carefully
