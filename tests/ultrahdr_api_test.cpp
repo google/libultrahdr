@@ -8,9 +8,11 @@
 #include <gtest/gtest.h>
 #endif
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <string>
@@ -542,6 +544,268 @@ TEST_F(UltraHdrApiTest, RoutingProbeRejectsInvalidInputAndOrdinaryJpeg) {
 
   const uint8_t truncated_jpeg[] = {0xff, 0xd8, 0xff};
   EXPECT_EQ(uhdr_is_supported_gainmap_image(truncated_jpeg, sizeof truncated_jpeg), 0);
+}
+
+TEST_F(UltraHdrApiTest, GlesRoutingKeepsGenericJpegAndForcesAppleHdrToCpu) {
+  EXPECT_TRUE(shouldUseGlesForJpegDecoder(true, UHDR_CT_LINEAR, false, false));
+  EXPECT_TRUE(shouldUseGlesForJpegDecoder(true, UHDR_CT_LINEAR, true, false));
+  EXPECT_FALSE(shouldUseGlesForJpegDecoder(true, UHDR_CT_LINEAR, false, true));
+  EXPECT_FALSE(shouldUseGlesForJpegDecoder(true, UHDR_CT_LINEAR, true, true));
+  EXPECT_TRUE(shouldUseGlesForJpegDecoder(true, UHDR_CT_SRGB, true, true));
+  EXPECT_FALSE(shouldUseGlesForJpegDecoder(false, UHDR_CT_LINEAR, true, false));
+}
+
+static uhdr_compressed_image_t appleCompressedImage(std::vector<uint8_t>& data) {
+  return {data.data(), data.size(), data.size(), UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED,
+          UHDR_CR_UNSPECIFIED};
+}
+
+static void expectAppleRawGainmapGetters(uhdr_codec_private_t* decoder,
+                                         const std::vector<uint8_t>& expected_map) {
+  const uhdr_mem_block_t* compressed_map = uhdr_dec_get_gainmap_image(decoder);
+  ASSERT_NE(compressed_map, nullptr);
+  ASSERT_EQ(compressed_map->data_sz, expected_map.size());
+  EXPECT_EQ(std::memcmp(compressed_map->data, expected_map.data(), expected_map.size()), 0);
+
+  const uhdr_gainmap_metadata_t* metadata = uhdr_dec_get_gainmap_metadata(decoder);
+  ASSERT_NE(metadata, nullptr);
+  EXPECT_FLOAT_EQ(metadata->hdr_capacity_max, 4.532783f);
+  EXPECT_FLOAT_EQ(metadata->max_content_boost[0], 4.532783f);
+  EXPECT_EQ(metadata->use_base_cg, 1);
+}
+
+static float getLinearRgbaHalfChannel(const uhdr_raw_image_t* image, unsigned int x,
+                                      unsigned int y, unsigned int channel) {
+  const auto* pixels = static_cast<const uint64_t*>(image->planes[UHDR_PLANE_PACKED]);
+  const uint64_t rgba = pixels[y * image->stride[UHDR_PLANE_PACKED] + x];
+  return halfToFloat(static_cast<uint16_t>((rgba >> (channel * 16)) & 0xffff));
+}
+
+static double halfFloatRoundingRadius(float value) {
+  if (std::fabs(value) < std::ldexp(1.0f, -14)) return std::ldexp(1.0, -25);
+  int exponent = 0;
+  std::frexp(static_cast<double>(std::fabs(value)), &exponent);
+  return std::ldexp(1.0, exponent - 12);
+}
+
+TEST_F(UltraHdrApiTest, AppleHlgAndPqOutputsMatchIndependentTransferExpectations) {
+  std::vector<uint8_t> apple_data;
+  ASSERT_TRUE(loadFile("apple_gainmap_old.jpg", apple_data));
+  uhdr_compressed_image_t apple_image = appleCompressedImage(apple_data);
+
+  struct SampleExpectation {
+    const char* name;
+    unsigned int x;
+    unsigned int y;
+    float d1[3];
+    float map;
+    int hlg_codes[3][3];
+    int pq_codes[3][3];
+    int pq_tolerance;
+  };
+  // D1 is public linear RGB in SDR-white units. Map comes from the public raw gain-map decode,
+  // read independently before gain application; sample the secondary JPEG at centered coordinates
+  // ((x+.5)*mapWidth/imageWidth-.5, (y+.5)*mapHeight/imageHeight-.5), then divide by 255. For
+  // boosts D=1,2,8, linear = D1*(1+(D-1)*map^2.2).
+  // HLG applies BT.2100 after 203/1000 scaling and inverse OOTF gamma 1.2; PQ applies ST 2084
+  // after 203/10000 scaling. Round the 16-bit transfer-LUT input, then output to nearest 10-bit
+  // code. Code arrays are [D1,D2,D8] x [R,G,B]. D1/map samples matched on libjpeg-turbo 3.1.0
+  // NEON/scalar and 3.2.1 builds. Linear bounds propagate D1/output half-float rounding and the
+  // map-power error; HLG allows 2 codes, and PQ allows 2 near black for LUT quantization, 1 else.
+  const SampleExpectation samples[] = {
+      {"near black", 95, 0, {0.007858276f, 0.008529663f, 0.010589600f}, 0.002941176f,
+       {{121, 125, 137}, {121, 125, 137}, {121, 125, 137}},
+       {{177, 182, 197}, {177, 182, 197}, {177, 182, 197}}, 2},
+      {"blue midtone", 128, 170, {0.312011719f, 0.556152344f, 0.865722656f}, 0.311764706f,
+       {{557, 666, 743}, {572, 679, 755}, {639, 741, 815}},
+       {{474, 532, 579}, {481, 540, 587}, {517, 578, 625}}, 1},
+      {"bright highlight", 128, 252, {0.997558594f, 0.951660156f, 0.548339844f}, 0.630392157f,
+       {{767, 759, 663}, {818, 810, 718}, {971, 963, 876}},
+       {{594, 589, 531}, {627, 622, 563}, {732, 727, 666}}, 1},
+  };
+  const std::vector<float> display_boosts = {1.0f, 2.0f, 8.0f};
+  constexpr double kMapPowerApproximationError = 8.0e-7;
+
+  for (size_t boost_index = 0; boost_index < display_boosts.size(); ++boost_index) {
+    for (uhdr_color_transfer_t transfer : {UHDR_CT_LINEAR, UHDR_CT_HLG, UHDR_CT_PQ}) {
+      SCOPED_TRACE(testing::Message() << "boost=" << display_boosts[boost_index]
+                                     << " transfer=" << transfer);
+      std::unique_ptr<uhdr_codec_private_t, decltype(&uhdr_release_decoder)> decoder(
+          uhdr_create_decoder(), uhdr_release_decoder);
+      ASSERT_NE(decoder, nullptr);
+      ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &apple_image).error_code, UHDR_CODEC_OK);
+      ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder.get(), transfer).error_code, UHDR_CODEC_OK);
+      const uhdr_img_fmt_t format = transfer == UHDR_CT_LINEAR
+                                        ? UHDR_IMG_FMT_64bppRGBAHalfFloat
+                                        : UHDR_IMG_FMT_32bppRGBA1010102;
+      ASSERT_EQ(uhdr_dec_set_out_img_format(decoder.get(), format).error_code, UHDR_CODEC_OK);
+      ASSERT_EQ(uhdr_dec_set_out_max_display_boost(decoder.get(), display_boosts[boost_index])
+                    .error_code,
+                UHDR_CODEC_OK);
+      const bool check_gpu_fallback = transfer != UHDR_CT_LINEAR;
+      if (check_gpu_fallback) {
+        ASSERT_EQ(uhdr_enable_gpu_acceleration(decoder.get(), 1).error_code, UHDR_CODEC_OK);
+      }
+      ASSERT_EQ(uhdr_dec_probe(decoder.get()).error_code, UHDR_CODEC_OK);
+      auto* decoder_handle = dynamic_cast<uhdr_decoder_private*>(decoder.get());
+      ASSERT_NE(decoder_handle, nullptr);
+      ASSERT_TRUE(decoder_handle->m_is_apple_gainmap);
+      const uhdr_gainmap_metadata_t* metadata = uhdr_dec_get_gainmap_metadata(decoder.get());
+      ASSERT_NE(metadata, nullptr);
+      ASSERT_FLOAT_EQ(metadata->hdr_capacity_max, 8.0f);
+      if (check_gpu_fallback) {
+#ifdef UHDR_ENABLE_GLES
+        ASSERT_TRUE(decoder_handle->m_enable_gles);
+#endif
+      }
+      ASSERT_EQ(uhdr_decode(decoder.get()).error_code, UHDR_CODEC_OK);
+      if (check_gpu_fallback) {
+#ifdef UHDR_ENABLE_GLES
+        EXPECT_EQ(decoder_handle->m_uhdr_gl_ctxt.mEGLContext, EGL_NO_CONTEXT);
+#endif
+      }
+
+      uhdr_raw_image_t* decoded_image = uhdr_get_decoded_image(decoder.get());
+      ASSERT_NE(decoded_image, nullptr);
+      ASSERT_EQ(decoded_image->fmt, format);
+      ASSERT_EQ(decoded_image->ct, transfer);
+      ASSERT_EQ(decoded_image->w, 384u);
+      ASSERT_EQ(decoded_image->h, 512u);
+
+      const auto* packed = static_cast<const uint32_t*>(decoded_image->planes[UHDR_PLANE_PACKED]);
+      for (const SampleExpectation& sample : samples) {
+        SCOPED_TRACE(sample.name);
+        if (transfer == UHDR_CT_LINEAR) {
+          const float gain = static_cast<float>(
+              1.0 + (display_boosts[boost_index] - 1.0) * std::pow(sample.map, 2.2));
+          for (unsigned int channel = 0; channel < 3; ++channel) {
+            const float expected = sample.d1[channel] * gain;
+            const double tolerance = gain * halfFloatRoundingRadius(sample.d1[channel]) +
+                                     halfFloatRoundingRadius(expected) +
+                                     sample.d1[channel] * (display_boosts[boost_index] - 1.0) *
+                                         kMapPowerApproximationError +
+                                     4.0 * std::numeric_limits<float>::epsilon() *
+                                         std::fabs(expected);
+            EXPECT_NEAR(getLinearRgbaHalfChannel(decoded_image, sample.x, sample.y, channel),
+                        expected, tolerance)
+                << "channel=" << channel;
+          }
+          EXPECT_FLOAT_EQ(getLinearRgbaHalfChannel(decoded_image, sample.x, sample.y, 3), 1.0f);
+        } else {
+          const uint32_t rgba =
+              packed[sample.y * decoded_image->stride[UHDR_PLANE_PACKED] + sample.x];
+          for (unsigned int channel = 0; channel < 3; ++channel) {
+            const int actual = (rgba >> (channel * 10)) & 0x3ff;
+            const int expected = transfer == UHDR_CT_HLG ? sample.hlg_codes[boost_index][channel]
+                                                         : sample.pq_codes[boost_index][channel];
+            const int tolerance = transfer == UHDR_CT_HLG ? 2 : sample.pq_tolerance;
+            EXPECT_LE(std::abs(actual - expected), tolerance)
+                << "actual=" << actual << " expected=" << expected << " channel=" << channel;
+          }
+          EXPECT_EQ((rgba >> 30) & 0x3, 0x3u);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(UltraHdrApiTest, AppleGpuRequestUsesCpuAndPreservesRawGainmapGetters) {
+  std::vector<uint8_t> apple_data;
+  ASSERT_TRUE(loadFile("apple_gainmap_new.jpg", apple_data));
+  uhdr_compressed_image_t apple_image = appleCompressedImage(apple_data);
+
+  JpegR jpegr;
+  jpeg_info_struct base_info;
+  jpeg_info_struct source_map_info;
+  jpegr_info_struct container_info;
+  container_info.primaryImgInfo = &base_info;
+  container_info.gainmapImgInfo = &source_map_info;
+  ASSERT_EQ(jpegr.getJPEGRInfo(&apple_image, &container_info).error_code, UHDR_CODEC_OK);
+  ASSERT_FALSE(source_map_info.imgData.empty());
+
+  JpegDecoderHelper source_map_decoder;
+  ASSERT_EQ(source_map_decoder
+                .decompressImage(source_map_info.imgData.data(), source_map_info.imgData.size(),
+                                 DECODE_STREAM)
+                .error_code,
+            UHDR_CODEC_OK);
+  const uhdr_raw_image_t source_map = source_map_decoder.getDecompressedImage();
+
+  const int resized_width = std::max(1, static_cast<int>(base_info.width / 2));
+  const int resized_height = std::max(1, static_cast<int>(base_info.height / 2));
+  const std::vector<std::string> effects = {"none", "rotation", "resize"};
+  for (const std::string& effect : effects) {
+    SCOPED_TRACE("effect=" + effect);
+    const bool rotate_output = effect == "rotation";
+    const bool resize_output = effect == "resize";
+    const auto add_effect = [&](uhdr_codec_private_t* decoder) {
+      if (rotate_output) return uhdr_add_effect_rotate(decoder, 180);
+      if (resize_output) return uhdr_add_effect_resize(decoder, resized_width, resized_height);
+      return g_no_error;
+    };
+    std::unique_ptr<uhdr_codec_private_t, decltype(&uhdr_release_decoder)> gpu_requested(
+        uhdr_create_decoder(), uhdr_release_decoder);
+    ASSERT_NE(gpu_requested, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(gpu_requested.get(), &apple_image).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enable_gpu_acceleration(gpu_requested.get(), 1).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(add_effect(gpu_requested.get()).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_probe(gpu_requested.get()).error_code, UHDR_CODEC_OK);
+
+    auto* gpu_handle = dynamic_cast<uhdr_decoder_private*>(gpu_requested.get());
+    ASSERT_NE(gpu_handle, nullptr);
+    ASSERT_TRUE(gpu_handle->m_is_apple_gainmap);
+#ifdef UHDR_ENABLE_GLES
+    ASSERT_TRUE(gpu_handle->m_enable_gles);
+#endif
+    ASSERT_NO_FATAL_FAILURE(
+        expectAppleRawGainmapGetters(gpu_requested.get(), source_map_info.imgData));
+
+    ASSERT_EQ(uhdr_decode(gpu_requested.get()).error_code, UHDR_CODEC_OK);
+#ifdef UHDR_ENABLE_GLES
+    EXPECT_EQ(gpu_handle->m_uhdr_gl_ctxt.mEGLContext, EGL_NO_CONTEXT);
+#endif
+    ASSERT_NO_FATAL_FAILURE(
+        expectAppleRawGainmapGetters(gpu_requested.get(), source_map_info.imgData));
+
+    if (effect == "none") {
+      uhdr_raw_image_t* decoded_map = uhdr_get_decoded_gainmap_image(gpu_requested.get());
+      ASSERT_NE(decoded_map, nullptr);
+      ASSERT_NO_FATAL_FAILURE(expectGainMapsEqual(&source_map, decoded_map));
+    }
+
+    std::unique_ptr<uhdr_codec_private_t, decltype(&uhdr_release_decoder)> cpu_reference(
+        uhdr_create_decoder(), uhdr_release_decoder);
+    ASSERT_NE(cpu_reference, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(cpu_reference.get(), &apple_image).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(add_effect(cpu_reference.get()).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_decode(cpu_reference.get()).error_code, UHDR_CODEC_OK);
+    uhdr_raw_image_t* requested_image = uhdr_get_decoded_image(gpu_requested.get());
+    uhdr_raw_image_t* cpu_image = uhdr_get_decoded_image(cpu_reference.get());
+    ASSERT_NE(requested_image, nullptr);
+    ASSERT_NE(cpu_image, nullptr);
+    ASSERT_EQ(requested_image->fmt, cpu_image->fmt);
+    ASSERT_EQ(requested_image->w, cpu_image->w);
+    ASSERT_EQ(requested_image->h, cpu_image->h);
+    constexpr size_t kBytesPerPixel = 8;
+    for (unsigned int y = 0; y < requested_image->h; ++y) {
+      const auto* requested_row =
+          static_cast<const uint8_t*>(requested_image->planes[UHDR_PLANE_PACKED]) +
+          y * requested_image->stride[UHDR_PLANE_PACKED] * kBytesPerPixel;
+      const auto* cpu_row = static_cast<const uint8_t*>(cpu_image->planes[UHDR_PLANE_PACKED]) +
+                            y * cpu_image->stride[UHDR_PLANE_PACKED] * kBytesPerPixel;
+      EXPECT_EQ(std::memcmp(requested_row, cpu_row, requested_image->w * kBytesPerPixel), 0)
+          << "row " << y;
+    }
+
+    if (effect == "none") {
+      uhdr_reset_decoder(gpu_requested.get());
+      ASSERT_FALSE(gpu_handle->m_is_apple_gainmap);
+      ASSERT_EQ(uhdr_dec_set_image(gpu_requested.get(), &mSdrCompressed).error_code,
+                UHDR_CODEC_OK);
+      EXPECT_EQ(uhdr_dec_probe(gpu_requested.get()).error_code, UHDR_CODEC_INVALID_PARAM);
+      EXPECT_FALSE(gpu_handle->m_is_apple_gainmap);
+    }
+  }
 }
 
 TEST_F(UltraHdrApiTest, InvalidCompressedImageIntentDoesNotMutateEncoder) {

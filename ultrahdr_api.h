@@ -794,6 +794,9 @@ UHDR_EXTERN uhdr_mem_block_t* uhdr_dec_get_base_image(uhdr_codec_private_t* dec)
 
 /*!\brief Get gain map image (compressed)
  *
+ * For Apple-only JPEG-R input, this returns the source Apple-encoded map, not an ISO-compatible
+ * recomposition component.
+ *
  * \param[in]  dec  decoder instance.
  *
  * \return nullptr if probe process call is unsuccessful, memory block with gainmap image data
@@ -802,6 +805,9 @@ UHDR_EXTERN uhdr_mem_block_t* uhdr_dec_get_base_image(uhdr_codec_private_t* dec)
 UHDR_EXTERN uhdr_mem_block_t* uhdr_dec_get_gainmap_image(uhdr_codec_private_t* dec);
 
 /*!\brief Get gain map metadata
+ *
+ * For Apple-only JPEG-R input, this describes the source Apple map and is not an ISO-compatible
+ * recomposition pair with uhdr_dec_get_gainmap_image().
  *
  * \param[in]  dec  decoder instance.
  *

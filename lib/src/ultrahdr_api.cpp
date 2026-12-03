@@ -356,10 +356,17 @@ bool is_resize_effect(const ultrahdr::uhdr_effect_desc_t* effect) {
   return dynamic_cast<const ultrahdr::uhdr_resize_effect_t*>(effect) != nullptr;
 }
 
-uhdr_error_info_t apply_effects(uhdr_decoder_private* dec) {
+bool shouldUseGlesForJpegDecoder(bool requested, uhdr_color_transfer_t output_transfer,
+                                 bool has_effects, bool is_apple_gainmap) {
+  if (!requested) return false;
+  if (is_apple_gainmap && output_transfer != UHDR_CT_SRGB) return false;
+  return output_transfer != UHDR_CT_SRGB || has_effects;
+}
+
+uhdr_error_info_t apply_effects(uhdr_decoder_private* dec, [[maybe_unused]] bool use_gles) {
   void *gl_ctxt = nullptr, *disp_texture_ptr = nullptr, *gm_texture_ptr = nullptr;
 #ifdef UHDR_ENABLE_GLES
-  if (dec->m_enable_gles) {
+  if (use_gles) {
     gl_ctxt = &dec->m_uhdr_gl_ctxt;
     bool texture_created =
         dec->m_uhdr_gl_ctxt.mDecodedImgTexture != 0 && dec->m_uhdr_gl_ctxt.mGainmapImgTexture != 0;
@@ -595,11 +602,14 @@ bool inspect_jpeg_gainmap(const void* data, size_t size) {
   if (jpegr.getJPEGRInfoForProbe(&image, &info).error_code != UHDR_CODEC_OK) return false;
 
   ultrahdr::uhdr_gainmap_metadata_ext_t metadata;
-  return jpegr
-             .parseGainMapMetadata(gainmap.isoData.data(), gainmap.isoData.size(),
-                                   gainmap.xmpData.data(), gainmap.xmpData.size(),
-                                   primary.exifData.data(), primary.exifData.size(), &metadata)
-             .error_code == UHDR_CODEC_OK;
+  if (jpegr
+          .parseGainMapMetadata(gainmap.isoData.data(), gainmap.isoData.size(),
+                                gainmap.xmpData.data(), gainmap.xmpData.size(),
+                                primary.exifData.data(), primary.exifData.size(), &metadata)
+          .error_code != UHDR_CODEC_OK) {
+    return false;
+  }
+  return !metadata.is_apple_gainmap || (gainmap.numComponents == 1 && gainmap.bitDepth == 8);
 }
 
 #ifdef UHDR_ENABLE_HEIF
@@ -2000,6 +2010,7 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
 
   if (!handle->m_probed) {
     handle->m_probed = true;
+    handle->m_is_apple_gainmap = false;
 
     if (handle->m_uhdr_compressed_img.get() == nullptr) {
       status.error_code = UHDR_CODEC_INVALID_OPERATION;
@@ -2111,6 +2122,15 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
                                         primary_image.exifData.data(),
                                         primary_image.exifData.size(), &metadata);
     if (status.error_code != UHDR_CODEC_OK) return status;
+    if (metadata.is_apple_gainmap &&
+        (gainmap_image.numComponents != 1 || gainmap_image.bitDepth != 8)) {
+      status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "Apple gain map must be an 8-bit monochrome JPEG");
+      return status;
+    }
+    handle->m_is_apple_gainmap = metadata.is_apple_gainmap;
     std::copy(metadata.max_content_boost, metadata.max_content_boost + 3,
               handle->m_metadata.max_content_boost);
     std::copy(metadata.min_content_boost, metadata.min_content_boost + 3,
@@ -2318,16 +2338,23 @@ uhdr_error_info_t uhdr_decode(uhdr_codec_private_t* dec) {
         handle->m_output_max_disp_boost, handle->m_output_ct, handle->m_output_fmt,
         handle->m_gainmap_img_buffer.get(), nullptr);
     if (status.error_code == UHDR_CODEC_OK && dec->m_effects.size() != 0) {
-      status = ultrahdr::apply_effects(handle);
+      bool use_gles = false;
+#ifdef UHDR_ENABLE_GLES
+      use_gles = handle->m_enable_gles;
+#endif
+      status = ultrahdr::apply_effects(handle, use_gles);
     }
     return status;
   }
 #endif
 
+  bool use_gles = false;
 #ifdef UHDR_ENABLE_GLES
   ultrahdr::uhdr_opengl_ctxt_t* uhdrGLESCtxt = nullptr;
-  if (handle->m_enable_gles &&
-      (handle->m_output_ct != UHDR_CT_SRGB || handle->m_effects.size() > 0)) {
+  use_gles = ultrahdr::shouldUseGlesForJpegDecoder(
+      handle->m_enable_gles, handle->m_output_ct, !handle->m_effects.empty(),
+      handle->m_is_apple_gainmap);
+  if (use_gles) {
     handle->m_uhdr_gl_ctxt.init_opengl_ctxt();
     status = handle->m_uhdr_gl_ctxt.mErrorStatus;
     if (status.error_code != UHDR_CODEC_OK) return status;
@@ -2344,11 +2371,11 @@ uhdr_error_info_t uhdr_decode(uhdr_codec_private_t* dec) {
                         handle->m_gainmap_img_buffer.get(), nullptr);
 
   if (status.error_code == UHDR_CODEC_OK && dec->m_effects.size() != 0) {
-    status = ultrahdr::apply_effects(handle);
+    status = ultrahdr::apply_effects(handle, use_gles);
   }
 
 #ifdef UHDR_ENABLE_GLES
-  if (handle->m_enable_gles) {
+  if (use_gles) {
     if (handle->m_uhdr_gl_ctxt.mDecodedImgTexture != 0) {
       handle->m_uhdr_gl_ctxt.read_texture(
           &handle->m_uhdr_gl_ctxt.mDecodedImgTexture, handle->m_decoded_img_buffer->fmt,
@@ -2413,6 +2440,7 @@ void uhdr_reset_decoder(uhdr_codec_private_t* dec) {
     handle->m_probed = false;
     handle->m_decoded_img_buffer.reset();
     handle->m_gainmap_img_buffer.reset();
+    handle->m_is_apple_gainmap = false;
     handle->m_img_wd = 0;
     handle->m_img_ht = 0;
     handle->m_gainmap_wd = 0;
