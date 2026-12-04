@@ -26,6 +26,7 @@
 #include "ultrahdr/ultrahdrcommon.h"
 #include "ultrahdr/jpegr.h"
 #include "ultrahdr/jpegrutils.h"
+#include "ultrahdr/jpegencoderhelper.h"
 
 //#define DUMP_OUTPUT
 
@@ -1578,6 +1579,72 @@ TEST(JpegRTest, DecodeLegacyApiWithGainMapOutputKeepsPrimaryDescriptor) {
   EXPECT_LE(gainmapImage.width, kImageWidth);
   EXPECT_LE(gainmapImage.height, kImageHeight);
   EXPECT_GT(metadata.hdrCapacityMax, 1.0f);
+}
+
+TEST(JpegRTest, DecodeLargeRgbGainmapKeepsSdrAndGainmapPixels) {
+  constexpr unsigned int kWidth = 1024;
+  constexpr unsigned int kHeight = 1024;
+  const size_t pixel_count = static_cast<size_t>(kWidth) * kHeight;
+  uhdr_raw_image_ext_t base_source(UHDR_IMG_FMT_24bppRGB888, UHDR_CG_BT_709, UHDR_CT_SRGB,
+                                   UHDR_CR_FULL_RANGE, kWidth, kHeight, 64);
+  uhdr_raw_image_ext_t gainmap_source(UHDR_IMG_FMT_24bppRGB888, UHDR_CG_BT_709, UHDR_CT_SRGB,
+                                      UHDR_CR_FULL_RANGE, kWidth, kHeight, 64);
+  std::fill_n(static_cast<uint8_t*>(base_source.planes[UHDR_PLANE_PACKED]), pixel_count * 3, 40);
+  std::fill_n(static_cast<uint8_t*>(gainmap_source.planes[UHDR_PLANE_PACKED]), pixel_count * 3,
+              200);
+
+  JpegEncoderHelper base_encoder;
+  JpegEncoderHelper gainmap_encoder;
+  ASSERT_EQ(base_encoder.compressImage(&base_source, kQuality, nullptr, 0).error_code,
+            UHDR_CODEC_OK);
+  ASSERT_EQ(gainmap_encoder.compressImage(&gainmap_source, kQuality, nullptr, 0).error_code,
+            UHDR_CODEC_OK);
+  uhdr_compressed_image_t base_image = base_encoder.getCompressedImage();
+  uhdr_compressed_image_t gainmap_image = gainmap_encoder.getCompressedImage();
+  base_image.cg = UHDR_CG_BT_709;
+
+  uhdr_compressed_image_ext_t jpegr_image(UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED,
+                                          UHDR_CR_UNSPECIFIED,
+                                          base_image.data_sz + gainmap_image.data_sz + 65536);
+
+  uhdr_gainmap_metadata_ext_t metadata("1.0");
+  std::fill_n(metadata.max_content_boost, 3, 2.0f);
+  std::fill_n(metadata.min_content_boost, 3, 1.0f);
+  std::fill_n(metadata.gamma, 3, 1.0f);
+  std::fill_n(metadata.offset_sdr, 3, 0.0f);
+  std::fill_n(metadata.offset_hdr, 3, 0.0f);
+  metadata.hdr_capacity_min = 1.0f;
+  metadata.hdr_capacity_max = 2.0f;
+  metadata.use_base_cg = true;
+
+  JpegR jpeg_r;
+  const uhdr_error_info_t encode_status =
+      jpeg_r.encodeJPEGR(&base_image, &gainmap_image, &metadata, &jpegr_image);
+  ASSERT_EQ(encode_status.error_code, UHDR_CODEC_OK) << encode_status.detail;
+
+  uhdr_raw_image_ext_t decoded_sdr(UHDR_IMG_FMT_32bppRGBA8888, UHDR_CG_UNSPECIFIED,
+                                   UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED, kWidth, kHeight, 64);
+  uhdr_raw_image_ext_t decoded_gainmap(UHDR_IMG_FMT_32bppRGBA8888, UHDR_CG_UNSPECIFIED,
+                                       UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED, kWidth, kHeight,
+                                       64);
+
+  const uhdr_error_info_t decode_status =
+      jpeg_r.decodeJPEGR(&jpegr_image, &decoded_sdr, FLT_MAX, UHDR_CT_SRGB,
+                         UHDR_IMG_FMT_32bppRGBA8888, &decoded_gainmap);
+  ASSERT_EQ(decode_status.error_code, UHDR_CODEC_OK) << decode_status.detail;
+
+  auto has_solid_rgba = [pixel_count](const uhdr_raw_image_t& image, uint8_t value) {
+    const uint8_t* pixels = static_cast<const uint8_t*>(image.planes[UHDR_PLANE_PACKED]);
+    for (size_t pixel = 0; pixel < pixel_count; ++pixel) {
+      if (pixels[pixel * 4] != value || pixels[pixel * 4 + 1] != value ||
+          pixels[pixel * 4 + 2] != value || pixels[pixel * 4 + 3] != 0xff) {
+        return false;
+      }
+    }
+    return true;
+  };
+  EXPECT_TRUE(has_solid_rgba(decoded_sdr, 40));
+  EXPECT_TRUE(has_solid_rgba(decoded_gainmap, 200));
 }
 
 class TestJpegR : public JpegR {
