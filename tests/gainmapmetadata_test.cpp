@@ -9,9 +9,13 @@
  */
 
 #include <gtest/gtest.h>
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
+#include "ultrahdr/bytebuffer.h"
 #include "ultrahdr/gainmapmetadata.h"
 
 namespace ultrahdr {
@@ -555,6 +559,103 @@ TEST_F(GainMapMetadataTest, EncodeLeavesOutputUntouchedOnValidationFailure) {
   EXPECT_EQ(uhdr_gainmap_metadata_frac::encodeGainmapMetadata(&frac, data).error_code,
             UHDR_CODEC_INVALID_PARAM);
   EXPECT_TRUE(data.empty()) << "encoder wrote " << data.size() << " byte(s) before failing";
+}
+
+TEST_F(GainMapMetadataTest, DecodesHighBitSetUnsignedAndNegativeSignedFields) {
+  uhdr_gainmap_metadata_frac frac{};
+  frac.baseHdrHeadroomN = 0x80000001u;
+  frac.baseHdrHeadroomD = 0x80000002u;
+  frac.alternateHdrHeadroomN = 0xffffffffu;
+  frac.alternateHdrHeadroomD = 0x80000000u;
+  for (int c = 0; c < 3; ++c) {
+    frac.gainMapMinN[c] = INT32_MIN;
+    frac.gainMapMinD[c] = 0x80000005u;
+    frac.gainMapMaxN[c] = -1;
+    frac.gainMapMaxD[c] = 0x80000006u;
+    frac.gainMapGammaN[c] = 0x80000007u;
+    frac.gainMapGammaD[c] = 0x80000008u;
+    frac.baseOffsetN[c] = -64;
+    frac.baseOffsetD[c] = 0x80000009u;
+    frac.alternateOffsetN[c] = INT32_MIN + 1;
+    frac.alternateOffsetD[c] = 0xffffffffu;
+  }
+  frac.useBaseColorSpace = true;
+
+  std::vector<uint8_t> encoded;
+  ASSERT_EQ(uhdr_gainmap_metadata_frac::encodeGainmapMetadata(&frac, encoded).error_code,
+            UHDR_CODEC_OK);
+
+  uhdr_gainmap_metadata_frac decoded{};
+  ASSERT_EQ(uhdr_gainmap_metadata_frac::decodeGainmapMetadata(encoded, &decoded).error_code,
+            UHDR_CODEC_OK);
+  EXPECT_EQ(decoded.baseHdrHeadroomN, frac.baseHdrHeadroomN);
+  EXPECT_EQ(decoded.baseHdrHeadroomD, frac.baseHdrHeadroomD);
+  EXPECT_EQ(decoded.alternateHdrHeadroomN, frac.alternateHdrHeadroomN);
+  EXPECT_EQ(decoded.alternateHdrHeadroomD, frac.alternateHdrHeadroomD);
+  for (int c = 0; c < 3; ++c) {
+    EXPECT_EQ(decoded.gainMapMinN[c], frac.gainMapMinN[c]);
+    EXPECT_EQ(decoded.gainMapMinD[c], frac.gainMapMinD[c]);
+    EXPECT_EQ(decoded.gainMapMaxN[c], frac.gainMapMaxN[c]);
+    EXPECT_EQ(decoded.gainMapMaxD[c], frac.gainMapMaxD[c]);
+    EXPECT_EQ(decoded.gainMapGammaN[c], frac.gainMapGammaN[c]);
+    EXPECT_EQ(decoded.gainMapGammaD[c], frac.gainMapGammaD[c]);
+    EXPECT_EQ(decoded.baseOffsetN[c], frac.baseOffsetN[c]);
+    EXPECT_EQ(decoded.baseOffsetD[c], frac.baseOffsetD[c]);
+    EXPECT_EQ(decoded.alternateOffsetN[c], frac.alternateOffsetN[c]);
+    EXPECT_EQ(decoded.alternateOffsetD[c], frac.alternateOffsetD[c]);
+  }
+
+  for (size_t truncated_len = 0; truncated_len < encoded.size(); ++truncated_len) {
+    std::vector<uint8_t> truncated(encoded.begin(),
+                                   encoded.begin() + static_cast<std::ptrdiff_t>(truncated_len));
+    uhdr_gainmap_metadata_frac out{};
+    EXPECT_EQ(uhdr_gainmap_metadata_frac::decodeGainmapMetadata(truncated, &out).error_code,
+              UHDR_CODEC_MEM_ERROR)
+        << "truncated_len=" << truncated_len;
+  }
+}
+
+TEST_F(GainMapMetadataTest, ByteSpanCheckedArithmeticAndEndianness) {
+  const size_t kMax = std::numeric_limits<size_t>::max();
+  EXPECT_TRUE(checkedRangeFits(0, 0, 0));
+  EXPECT_TRUE(checkedRangeFits(4, 12, 16));
+  EXPECT_FALSE(checkedRangeFits(1, kMax, 16));
+  EXPECT_FALSE(checkedRangeFits(kMax, 1, 16));
+  EXPECT_FALSE(checkedRangeFits(17, 0, 16));
+
+  const ByteSpan null_span(static_cast<const uint8_t*>(nullptr), 4);
+  EXPECT_EQ(null_span.size(), 0u);
+  uint8_t u8 = 0;
+  EXPECT_FALSE(null_span.readU8At(0, &u8));
+
+  const std::array<uint8_t, 4> bytes = {0x80, 0x01, 0x02, 0xfe};
+  const ByteSpan span(bytes);
+  uint16_t u16_be = 0;
+  uint32_t u32_be = 0;
+  int32_t s32_be = 0;
+  size_t pos = 0;
+  EXPECT_TRUE(span.readU8(pos, &u8));
+  EXPECT_EQ(u8, 0x80u);
+  EXPECT_EQ(pos, 1u);
+  EXPECT_TRUE(span.readU16BE(pos, &u16_be));
+  EXPECT_EQ(u16_be, 0x0102u);
+  EXPECT_EQ(pos, 3u);
+  EXPECT_FALSE(span.readU16BE(pos, &u16_be));
+  EXPECT_EQ(pos, 3u);
+
+  EXPECT_TRUE(span.readU32BEAt(0, &u32_be));
+  EXPECT_EQ(u32_be, 0x800102feu);
+  EXPECT_TRUE(span.readS32BEAt(0, &s32_be));
+  EXPECT_EQ(s32_be, INT32_MIN + 0x0102fe);
+  EXPECT_FALSE(span.readU32BEAt(1, &u32_be));
+  EXPECT_FALSE(span.readU32BEAt(kMax, &u32_be));
+
+  float channels[3] = {1.0f, 2.0f, 3.0f};
+  auto ch_span = asSpan(channels);
+  EXPECT_EQ(ch_span.size(), 3u);
+  EXPECT_FLOAT_EQ(ch_span[2], 3.0f);
+  ch_span[1] = 4.5f;
+  EXPECT_FLOAT_EQ(channels[1], 4.5f);
 }
 
 }  // namespace ultrahdr
