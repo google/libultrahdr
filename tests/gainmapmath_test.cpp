@@ -2145,4 +2145,28 @@ TEST_F(GainMapMathTest, AffineMapGainClampsBeforeGamma) {
   EXPECT_EQ(affineMapGain(mid_boost, min_boost, max_boost, 2.0f), 64);
 }
 
+TEST_F(GainMapMathTest, SampleMapExactCornerReturnsE4AndShepardsIDWClampsInvalidScale) {
+  uint8_t data[4] = {10, 50, 100, 200};
+  uhdr_raw_image_t map{};
+  map.fmt = UHDR_IMG_FMT_8bppYCbCr400;
+  map.w = 2;
+  map.h = 2;
+  map.planes[UHDR_PLANE_Y] = data;
+  map.stride[UHDR_PLANE_Y] = 2;
+
+  // At x_map = 1.0, y_map = 1.0, x_lower=1, x_upper=1, y_lower=1, y_upper=1 (e4_dist == 0).
+  // Verify sampleMap returns e4 (data[3] = 200/255) rather than e2.
+  EXPECT_NEAR(sampleMap(&map, 2.0f, 2, 2), 200.0f / 255.0f, 1e-5f);
+
+  // Zero or negative scale factors must clamp safely without negative/zero-sized allocations.
+  ShepardsIDW idw_zero(0);
+  EXPECT_EQ(idw_zero.mMapScaleFactor, 1);
+  EXPECT_FLOAT_EQ(idw_zero.mWeights[0], 1.0f);
+
+  // Copy/move ownership must be safe under ASan (no double-free).
+  ShepardsIDW idw_copy(idw_zero);
+  EXPECT_EQ(idw_copy.mMapScaleFactor, 1);
+  EXPECT_FLOAT_EQ(idw_copy.mWeights[0], 1.0f);
+}
+
 }  // namespace ultrahdr
