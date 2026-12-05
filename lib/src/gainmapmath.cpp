@@ -10,10 +10,22 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #include "ultrahdr/gainmapmath.h"
 
 namespace ultrahdr {
+
+namespace {
+
+template <typename T>
+inline T loadUnaligned(const void* base, size_t elem_index) {
+  T value;
+  std::memcpy(&value, static_cast<const uint8_t*>(base) + elem_index * sizeof(T), sizeof(T));
+  return value;
+}
+
+}  // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 // Framework
@@ -403,20 +415,17 @@ Color getYuv400Pixel(uhdr_raw_image_t* image, size_t x, size_t y) {
 }
 
 Color getYuv444Pixel10bit(uhdr_raw_image_t* image, size_t x, size_t y) {
-  uint16_t* luma_data = reinterpret_cast<uint16_t*>(image->planes[UHDR_PLANE_Y]);
   size_t luma_stride = image->stride[UHDR_PLANE_Y];
-  uint16_t* cb_data = reinterpret_cast<uint16_t*>(image->planes[UHDR_PLANE_U]);
   size_t cb_stride = image->stride[UHDR_PLANE_U];
-  uint16_t* cr_data = reinterpret_cast<uint16_t*>(image->planes[UHDR_PLANE_V]);
   size_t cr_stride = image->stride[UHDR_PLANE_V];
 
   size_t pixel_y_idx = y * luma_stride + x;
   size_t pixel_u_idx = y * cb_stride + x;
   size_t pixel_v_idx = y * cr_stride + x;
 
-  uint16_t y_uint = luma_data[pixel_y_idx];
-  uint16_t u_uint = cb_data[pixel_u_idx];
-  uint16_t v_uint = cr_data[pixel_v_idx];
+  uint16_t y_uint = loadUnaligned<uint16_t>(image->planes[UHDR_PLANE_Y], pixel_y_idx);
+  uint16_t u_uint = loadUnaligned<uint16_t>(image->planes[UHDR_PLANE_U], pixel_u_idx);
+  uint16_t v_uint = loadUnaligned<uint16_t>(image->planes[UHDR_PLANE_V], pixel_v_idx);
 
   if (image->range == UHDR_CR_FULL_RANGE) {
     return {{{static_cast<float>(y_uint) / 1023.0f, static_cast<float>(u_uint) / 1023.0f - 0.5f,
@@ -430,9 +439,7 @@ Color getYuv444Pixel10bit(uhdr_raw_image_t* image, size_t x, size_t y) {
 }
 
 Color getP010Pixel(uhdr_raw_image_t* image, size_t x, size_t y) {
-  uint16_t* luma_data = reinterpret_cast<uint16_t*>(image->planes[UHDR_PLANE_Y]);
   size_t luma_stride = image->stride[UHDR_PLANE_Y];
-  uint16_t* chroma_data = reinterpret_cast<uint16_t*>(image->planes[UHDR_PLANE_UV]);
   size_t chroma_stride = image->stride[UHDR_PLANE_UV];
 
   size_t pixel_y_idx = y * luma_stride + x;
@@ -446,12 +453,12 @@ Color getP010Pixel(uhdr_raw_image_t* image, size_t x, size_t y) {
   size_t pixel_u_idx = (y >> 1) * chroma_stride + chroma_x;
   size_t pixel_v_idx = pixel_u_idx + 1;
 
-  uint16_t y_uint = luma_data[pixel_y_idx] >> 6;
+  uint16_t y_uint = loadUnaligned<uint16_t>(image->planes[UHDR_PLANE_Y], pixel_y_idx) >> 6;
   uint16_t u_uint = 512;
   uint16_t v_uint = 512;
   if (available_chroma_samples >= 2) {
-    u_uint = chroma_data[pixel_u_idx] >> 6;
-    v_uint = chroma_data[pixel_v_idx] >> 6;
+    u_uint = loadUnaligned<uint16_t>(image->planes[UHDR_PLANE_UV], pixel_u_idx) >> 6;
+    v_uint = loadUnaligned<uint16_t>(image->planes[UHDR_PLANE_UV], pixel_v_idx) >> 6;
   }
 
   if (image->range == UHDR_CR_FULL_RANGE) {
@@ -477,35 +484,38 @@ Color getRgb888Pixel(uhdr_raw_image_t* image, size_t x, size_t y) {
 }
 
 Color getRgba8888Pixel(uhdr_raw_image_t* image, size_t x, size_t y) {
-  uint32_t* rgbData = static_cast<uint32_t*>(image->planes[UHDR_PLANE_PACKED]);
-  unsigned int srcStride = image->stride[UHDR_PLANE_PACKED];
+  const size_t srcStride = image->stride[UHDR_PLANE_PACKED];
+  const uint32_t packed =
+      loadUnaligned<uint32_t>(image->planes[UHDR_PLANE_PACKED], x + y * srcStride);
 
   Color pixel;
-  pixel.r = float(rgbData[x + y * srcStride] & 0xff);
-  pixel.g = float((rgbData[x + y * srcStride] >> 8) & 0xff);
-  pixel.b = float((rgbData[x + y * srcStride] >> 16) & 0xff);
+  pixel.r = float(packed & 0xff);
+  pixel.g = float((packed >> 8) & 0xff);
+  pixel.b = float((packed >> 16) & 0xff);
   return pixel / 255.0f;
 }
 
 Color getRgba1010102Pixel(uhdr_raw_image_t* image, size_t x, size_t y) {
-  uint32_t* rgbData = static_cast<uint32_t*>(image->planes[UHDR_PLANE_PACKED]);
-  unsigned int srcStride = image->stride[UHDR_PLANE_PACKED];
+  const size_t srcStride = image->stride[UHDR_PLANE_PACKED];
+  const uint32_t packed =
+      loadUnaligned<uint32_t>(image->planes[UHDR_PLANE_PACKED], x + y * srcStride);
 
   Color pixel;
-  pixel.r = float(rgbData[x + y * srcStride] & 0x3ff);
-  pixel.g = float((rgbData[x + y * srcStride] >> 10) & 0x3ff);
-  pixel.b = float((rgbData[x + y * srcStride] >> 20) & 0x3ff);
+  pixel.r = float(packed & 0x3ff);
+  pixel.g = float((packed >> 10) & 0x3ff);
+  pixel.b = float((packed >> 20) & 0x3ff);
   return pixel / 1023.0f;
 }
 
 Color getRgbaF16Pixel(uhdr_raw_image_t* image, size_t x, size_t y) {
-  uint64_t* rgbData = static_cast<uint64_t*>(image->planes[UHDR_PLANE_PACKED]);
-  unsigned int srcStride = image->stride[UHDR_PLANE_PACKED];
+  const size_t srcStride = image->stride[UHDR_PLANE_PACKED];
+  const uint64_t packed =
+      loadUnaligned<uint64_t>(image->planes[UHDR_PLANE_PACKED], x + y * srcStride);
 
   Color pixel;
-  pixel.r = halfToFloat(rgbData[x + y * srcStride] & 0xffff);
-  pixel.g = halfToFloat((rgbData[x + y * srcStride] >> 16) & 0xffff);
-  pixel.b = halfToFloat((rgbData[x + y * srcStride] >> 32) & 0xffff);
+  pixel.r = halfToFloat(packed & 0xffff);
+  pixel.g = halfToFloat((packed >> 16) & 0xffff);
+  pixel.b = halfToFloat((packed >> 32) & 0xffff);
   return sanitizePixel(pixel);
 }
 
@@ -1359,8 +1369,8 @@ std::unique_ptr<uhdr_raw_image_ext_t> convert_raw_input_to_ycbcr(uhdr_raw_image_
     dst = std::make_unique<uhdr_raw_image_ext_t>(UHDR_IMG_FMT_24bppYCbCrP010, src->cg, src->ct,
                                                  UHDR_CR_FULL_RANGE, src->w, src->h, 64);
 
-    uint32_t* rgbData = static_cast<uint32_t*>(src->planes[UHDR_PLANE_PACKED]);
-    unsigned int srcStride = src->stride[UHDR_PLANE_PACKED];
+    const void* rgbData = src->planes[UHDR_PLANE_PACKED];
+    const size_t srcStride = src->stride[UHDR_PLANE_PACKED];
 
     uint16_t* yData = static_cast<uint16_t*>(dst->planes[UHDR_PLANE_Y]);
     uint16_t* uData = static_cast<uint16_t*>(dst->planes[UHDR_PLANE_UV]);
@@ -1370,23 +1380,27 @@ std::unique_ptr<uhdr_raw_image_ext_t> convert_raw_input_to_ycbcr(uhdr_raw_image_
       for (size_t j = 0; j < dst->w; j += 2) {
         const size_t next_i = i + 1 < src->h ? i + 1 : i;
         const size_t next_j = j + 1 < src->w ? j + 1 : j;
+        const uint32_t p0 = loadUnaligned<uint32_t>(rgbData, srcStride * i + j);
+        const uint32_t p1 = loadUnaligned<uint32_t>(rgbData, srcStride * i + next_j);
+        const uint32_t p2 = loadUnaligned<uint32_t>(rgbData, srcStride * next_i + j);
+        const uint32_t p3 = loadUnaligned<uint32_t>(rgbData, srcStride * next_i + next_j);
         Color pixel[4];
 
-        pixel[0].r = float(rgbData[srcStride * i + j] & 0x3ff);
-        pixel[0].g = float((rgbData[srcStride * i + j] >> 10) & 0x3ff);
-        pixel[0].b = float((rgbData[srcStride * i + j] >> 20) & 0x3ff);
+        pixel[0].r = float(p0 & 0x3ff);
+        pixel[0].g = float((p0 >> 10) & 0x3ff);
+        pixel[0].b = float((p0 >> 20) & 0x3ff);
 
-        pixel[1].r = float(rgbData[srcStride * i + next_j] & 0x3ff);
-        pixel[1].g = float((rgbData[srcStride * i + next_j] >> 10) & 0x3ff);
-        pixel[1].b = float((rgbData[srcStride * i + next_j] >> 20) & 0x3ff);
+        pixel[1].r = float(p1 & 0x3ff);
+        pixel[1].g = float((p1 >> 10) & 0x3ff);
+        pixel[1].b = float((p1 >> 20) & 0x3ff);
 
-        pixel[2].r = float(rgbData[srcStride * next_i + j] & 0x3ff);
-        pixel[2].g = float((rgbData[srcStride * next_i + j] >> 10) & 0x3ff);
-        pixel[2].b = float((rgbData[srcStride * next_i + j] >> 20) & 0x3ff);
+        pixel[2].r = float(p2 & 0x3ff);
+        pixel[2].g = float((p2 >> 10) & 0x3ff);
+        pixel[2].b = float((p2 >> 20) & 0x3ff);
 
-        pixel[3].r = float(rgbData[srcStride * next_i + next_j] & 0x3ff);
-        pixel[3].g = float((rgbData[srcStride * next_i + next_j] >> 10) & 0x3ff);
-        pixel[3].b = float((rgbData[srcStride * next_i + next_j] >> 20) & 0x3ff);
+        pixel[3].r = float(p3 & 0x3ff);
+        pixel[3].g = float((p3 >> 10) & 0x3ff);
+        pixel[3].b = float((p3 >> 20) & 0x3ff);
 
         for (int k = 0; k < 4; k++) {
           // Now we only support the RGB input being full range
@@ -1425,8 +1439,8 @@ std::unique_ptr<uhdr_raw_image_ext_t> convert_raw_input_to_ycbcr(uhdr_raw_image_
     dst = std::make_unique<uhdr_raw_image_ext_t>(UHDR_IMG_FMT_30bppYCbCr444, src->cg, src->ct,
                                                  UHDR_CR_FULL_RANGE, src->w, src->h, 64);
 
-    uint32_t* rgbData = static_cast<uint32_t*>(src->planes[UHDR_PLANE_PACKED]);
-    unsigned int srcStride = src->stride[UHDR_PLANE_PACKED];
+    const void* rgbData = src->planes[UHDR_PLANE_PACKED];
+    const size_t srcStride = src->stride[UHDR_PLANE_PACKED];
 
     uint16_t* yData = static_cast<uint16_t*>(dst->planes[UHDR_PLANE_Y]);
     uint16_t* uData = static_cast<uint16_t*>(dst->planes[UHDR_PLANE_U]);
@@ -1434,11 +1448,12 @@ std::unique_ptr<uhdr_raw_image_ext_t> convert_raw_input_to_ycbcr(uhdr_raw_image_
 
     for (size_t i = 0; i < dst->h; i++) {
       for (size_t j = 0; j < dst->w; j++) {
+        const uint32_t packed = loadUnaligned<uint32_t>(rgbData, srcStride * i + j);
         Color pixel;
 
-        pixel.r = float(rgbData[srcStride * i + j] & 0x3ff);
-        pixel.g = float((rgbData[srcStride * i + j] >> 10) & 0x3ff);
-        pixel.b = float((rgbData[srcStride * i + j] >> 20) & 0x3ff);
+        pixel.r = float(packed & 0x3ff);
+        pixel.g = float((packed >> 10) & 0x3ff);
+        pixel.b = float((packed >> 20) & 0x3ff);
 
         // Now we only support the RGB input being full range
         pixel /= 1023.0f;
