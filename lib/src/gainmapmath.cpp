@@ -51,7 +51,7 @@ void ShepardsIDW::fillShepardsIDW(float* weights, int incR, int incB) {
       int next_x = curr_x + incR;
       int next_y = curr_y + incB;
       float e1_distance = euclideanDistance(pos_x, curr_x, pos_y, curr_y);
-      int index = y * mMapScaleFactor * 4 + x * 4;
+      size_t index = (static_cast<size_t>(y) * mMapScaleFactor + x) * 4;
       if (e1_distance == 0) {
         weights[index++] = 1.f;
         weights[index++] = 0.f;
@@ -930,7 +930,7 @@ float sampleMap(uhdr_raw_image_t* map, float map_scale_factor, size_t x, size_t 
   float e4 = mapUintToFloat(data[x_upper + y_upper * stride]);
   float e4_dist =
       pythDistance(x_map - static_cast<float>(x_upper), y_map - static_cast<float>(y_upper));
-  if (e4_dist == 0.0f) return e2;
+  if (e4_dist == 0.0f) return e4;
 
   float e1_weight = 1.0f / e1_dist;
   float e2_weight = 1.0f / e2_dist;
@@ -975,13 +975,13 @@ float sampleMap(uhdr_raw_image_t* map, size_t map_scale_factor, size_t x, size_t
   size_t offset_x = x % map_scale_factor;
   size_t offset_y = y % map_scale_factor;
 
-  float* weights = weightTables.mWeights;
+  float* weights = weightTables.mWeights.data();
   if (x_lower == x_upper && y_lower == y_upper)
-    weights = weightTables.mWeightsC;
+    weights = weightTables.mWeightsC.data();
   else if (x_lower == x_upper)
-    weights = weightTables.mWeightsNR;
+    weights = weightTables.mWeightsNR.data();
   else if (y_lower == y_upper)
-    weights = weightTables.mWeightsNB;
+    weights = weightTables.mWeightsNB.data();
   weights += offset_y * map_scale_factor * 4 + offset_x * 4;
 
   return e1 * weights[0] + e2 * weights[1] + e3 * weights[2] + e4 * weights[3];
@@ -1109,13 +1109,13 @@ Color sampleMap3Channel(uhdr_raw_image_t* map, size_t map_scale_factor, size_t x
   size_t offset_x = x % map_scale_factor;
   size_t offset_y = y % map_scale_factor;
 
-  float* weights = weightTables.mWeights;
+  float* weights = weightTables.mWeights.data();
   if (x_lower == x_upper && y_lower == y_upper)
-    weights = weightTables.mWeightsC;
+    weights = weightTables.mWeightsC.data();
   else if (x_lower == x_upper)
-    weights = weightTables.mWeightsNR;
+    weights = weightTables.mWeightsNR.data();
   else if (y_lower == y_upper)
-    weights = weightTables.mWeightsNB;
+    weights = weightTables.mWeightsNB.data();
   weights += offset_y * map_scale_factor * 4 + offset_x * 4;
 
   return rgb1 * weights[0] + rgb2 * weights[1] + rgb3 * weights[2] + rgb4 * weights[3];
