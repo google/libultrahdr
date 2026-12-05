@@ -2066,6 +2066,19 @@ TEST_F(UltraHdrApiTest, HeifPreservesRawAlpha) {
   images.makeHdr1010102AlphaOpaque();
   expectRawAlphaPreserved(UHDR_CODEC_HEIF, &images.hdr1010102Desc, &images.sdr8888Desc);
 }
+
+TEST_F(UltraHdrApiTest, HagcUnsupportedForHeifAndAvif) {
+  const uhdr_codec_t codecs[] = {UHDR_CODEC_HEIF, UHDR_CODEC_AVIF};
+  for (uhdr_codec_t codec : codecs) {
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_NE(enc, nullptr);
+    EXPECT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    EXPECT_EQ(uhdr_enc_set_output_format(enc, codec).error_code, UHDR_CODEC_OK);
+    EXPECT_EQ(uhdr_enc_set_hagc_mode(enc, UHDR_HAGC_DERIVE_FROM_GAINMAP).error_code, UHDR_CODEC_OK);
+    EXPECT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_UNSUPPORTED_FEATURE);
+    uhdr_release_encoder(enc);
+  }
+}
 #else
 TEST_F(UltraHdrApiTest, HeicCodecUnsupportedWhenDisabled) {
   uhdr_codec_private_t* enc = uhdr_create_encoder();
@@ -2164,6 +2177,913 @@ TEST_F(UltraHdrApiTest, ContentBoostFloorWithNonUnitGammaClampsBelowMinGain) {
   }
 }
 
+TEST_F(UltraHdrApiTest, HagcModeValidationAndReset) {
+  EXPECT_EQ(uhdr_enc_set_hagc_mode(nullptr, UHDR_HAGC_DISABLED).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+
+  uhdr_codec_private_t* dec = uhdr_create_decoder();
+  ASSERT_NE(dec, nullptr);
+  EXPECT_EQ(uhdr_enc_set_hagc_mode(dec, UHDR_HAGC_DERIVE_FROM_GAINMAP).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  uhdr_release_decoder(dec);
+
+  uhdr_codec_private_t* enc = uhdr_create_encoder();
+  ASSERT_NE(enc, nullptr);
+  auto* handle = dynamic_cast<uhdr_encoder_private*>(enc);
+  ASSERT_NE(handle, nullptr);
+  EXPECT_EQ(handle->m_hagc_mode, UHDR_HAGC_DISABLED);
+
+  EXPECT_EQ(uhdr_enc_set_hagc_mode(enc, UHDR_HAGC_DERIVE_FROM_GAINMAP).error_code, UHDR_CODEC_OK);
+  EXPECT_EQ(handle->m_hagc_mode, UHDR_HAGC_DERIVE_FROM_GAINMAP);
+
+  // Invalid enum values must fail without mutating encoder state.
+  EXPECT_EQ(uhdr_enc_set_hagc_mode(enc, static_cast<uhdr_hagc_mode_t>(-1)).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(uhdr_enc_set_hagc_mode(enc, static_cast<uhdr_hagc_mode_t>(2)).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(handle->m_hagc_mode, UHDR_HAGC_DERIVE_FROM_GAINMAP);
+
+  // Once uhdr_encode() has sailed, uhdr_enc_set_hagc_mode() returns UHDR_CODEC_INVALID_OPERATION.
+  ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+  EXPECT_EQ(uhdr_enc_set_hagc_mode(enc, UHDR_HAGC_DISABLED).error_code,
+            UHDR_CODEC_INVALID_OPERATION);
+
+  // uhdr_reset_encoder() restores default UHDR_HAGC_DISABLED and re-opens configuration.
+  uhdr_reset_encoder(enc);
+  EXPECT_EQ(handle->m_hagc_mode, UHDR_HAGC_DISABLED);
+  EXPECT_EQ(uhdr_enc_set_hagc_mode(enc, UHDR_HAGC_DERIVE_FROM_GAINMAP).error_code, UHDR_CODEC_OK);
+
+  uhdr_release_encoder(enc);
+}
+
+TEST_F(UltraHdrApiTest, JpegHagcEndToEndAcrossIntents) {
+  auto verifyDecodedHagcAndImage = [](uhdr_compressed_image_t* encoded, bool expect_hagc) {
+    ASSERT_NE(encoded, nullptr);
+    ASSERT_GT(encoded->data_sz, 0u);
+    EXPECT_EQ(is_uhdr_image(encoded->data, static_cast<int>(encoded->data_sz)), 1);
+    EXPECT_EQ(uhdr_is_supported_gainmap_image(encoded->data, encoded->data_sz), 1);
+
+    uhdr_codec_private_t* dec = uhdr_create_decoder();
+    ASSERT_NE(dec, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(dec, encoded).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_probe(dec).error_code, UHDR_CODEC_OK);
+
+    uhdr_mem_block_t* icc = uhdr_dec_get_icc(dec);
+    ASSERT_NE(icc, nullptr);
+    ASSERT_NE(icc->data, nullptr);
+    ASSERT_GT(icc->data_sz, 0u);
+
+    std::vector<uint8_t> hagc_bytes;
+    if (expect_hagc) {
+      ASSERT_TRUE(IccHelper::readIccHagc(icc->data, icc->data_sz, hagc_bytes));
+      smpte2094_50::DynamicMetadata parsed;
+      ASSERT_EQ(
+          smpte2094_50::parseSt2094_50(hagc_bytes.data(), hagc_bytes.size(), parsed).error_code,
+          UHDR_CODEC_OK);
+      ASSERT_EQ(smpte2094_50::validateDynamicMetadata(parsed).error_code, UHDR_CODEC_OK);
+      EXPECT_EQ(parsed.rules.size(), 1u);
+    } else {
+      EXPECT_FALSE(IccHelper::readIccHagc(icc->data, icc->data_sz, hagc_bytes));
+    }
+
+    ASSERT_EQ(uhdr_decode(dec).error_code, UHDR_CODEC_OK);
+    uhdr_raw_image_t* decoded = uhdr_get_decoded_image(dec);
+    ASSERT_NE(decoded, nullptr);
+    EXPECT_EQ(decoded->w, kImageWidth);
+    EXPECT_EQ(decoded->h, kImageHeight);
+
+    uhdr_release_decoder(dec);
+  };
+
+  // Baseline default vs explicit UHDR_HAGC_DISABLED bit-exactness on API-1.
+  std::vector<uint8_t> default_stream;
+  {
+    uhdr_codec_private_t* enc_def = uhdr_create_encoder();
+    uhdr_codec_private_t* enc_dis = uhdr_create_encoder();
+    ASSERT_NE(enc_def, nullptr);
+    ASSERT_NE(enc_dis, nullptr);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc_def, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc_def, &mSdrRaw, UHDR_SDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc_dis, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc_dis, &mSdrRaw, UHDR_SDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_hagc_mode(enc_dis, UHDR_HAGC_DISABLED).error_code, UHDR_CODEC_OK);
+
+    ASSERT_EQ(uhdr_encode(enc_def).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(enc_dis).error_code, UHDR_CODEC_OK);
+    uhdr_compressed_image_t* out_def = uhdr_get_encoded_stream(enc_def);
+    uhdr_compressed_image_t* out_dis = uhdr_get_encoded_stream(enc_dis);
+    ASSERT_NE(out_def, nullptr);
+    ASSERT_NE(out_dis, nullptr);
+    ASSERT_EQ(out_def->data_sz, out_dis->data_sz);
+    EXPECT_EQ(std::memcmp(out_def->data, out_dis->data, out_def->data_sz), 0);
+    verifyDecodedHagcAndImage(out_def, /*expect_hagc=*/false);
+
+    default_stream.assign(static_cast<const uint8_t*>(out_def->data),
+                          static_cast<const uint8_t*>(out_def->data) + out_def->data_sz);
+    uhdr_release_encoder(enc_def);
+    uhdr_release_encoder(enc_dis);
+  }
+
+  // API-0 with HAGC
+  {
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_NE(enc, nullptr);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_hagc_mode(enc, UHDR_HAGC_DERIVE_FROM_GAINMAP).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    verifyDecodedHagcAndImage(uhdr_get_encoded_stream(enc), /*expect_hagc=*/true);
+    uhdr_release_encoder(enc);
+  }
+
+  // API-1 with HAGC
+  {
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_NE(enc, nullptr);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mSdrRaw, UHDR_SDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_hagc_mode(enc, UHDR_HAGC_DERIVE_FROM_GAINMAP).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    verifyDecodedHagcAndImage(uhdr_get_encoded_stream(enc), /*expect_hagc=*/true);
+    uhdr_release_encoder(enc);
+  }
+
+  // API-2 with HAGC
+  {
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_NE(enc, nullptr);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mSdrRaw, UHDR_SDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_compressed_image(enc, &mSdrCompressed, UHDR_SDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_hagc_mode(enc, UHDR_HAGC_DERIVE_FROM_GAINMAP).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    verifyDecodedHagcAndImage(uhdr_get_encoded_stream(enc), /*expect_hagc=*/true);
+    uhdr_release_encoder(enc);
+  }
+
+  // API-3 with HAGC
+  {
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_NE(enc, nullptr);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_compressed_image(enc, &mSdrCompressed, UHDR_SDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_hagc_mode(enc, UHDR_HAGC_DERIVE_FROM_GAINMAP).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    verifyDecodedHagcAndImage(uhdr_get_encoded_stream(enc), /*expect_hagc=*/true);
+    uhdr_release_encoder(enc);
+  }
+
+  // API-4 with HAGC (using base & gain map extracted from default_stream which had no HAGC)
+  {
+    uhdr_compressed_image_t src{};
+    src.data = default_stream.data();
+    src.data_sz = default_stream.size();
+    src.capacity = default_stream.size();
+
+    uhdr_codec_private_t* probe_dec = uhdr_create_decoder();
+    ASSERT_NE(probe_dec, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(probe_dec, &src).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_probe(probe_dec).error_code, UHDR_CODEC_OK);
+    uhdr_mem_block_t* base_blk = uhdr_dec_get_base_image(probe_dec);
+    uhdr_mem_block_t* gm_blk = uhdr_dec_get_gainmap_image(probe_dec);
+    uhdr_gainmap_metadata_t* gm_meta = uhdr_dec_get_gainmap_metadata(probe_dec);
+    ASSERT_NE(base_blk, nullptr);
+    ASSERT_NE(gm_blk, nullptr);
+    ASSERT_NE(gm_meta, nullptr);
+
+    uhdr_compressed_image_t base_img{};
+    base_img.data = base_blk->data;
+    base_img.data_sz = base_blk->data_sz;
+    base_img.capacity = base_blk->capacity;
+    base_img.cg = UHDR_CG_BT_709;
+
+    uhdr_compressed_image_t gm_img{};
+    gm_img.data = gm_blk->data;
+    gm_img.data_sz = gm_blk->data_sz;
+    gm_img.capacity = gm_blk->capacity;
+
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_NE(enc, nullptr);
+    ASSERT_EQ(uhdr_enc_set_compressed_image(enc, &base_img, UHDR_BASE_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_gainmap_image(enc, &gm_img, gm_meta).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_hagc_mode(enc, UHDR_HAGC_DERIVE_FROM_GAINMAP).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    verifyDecodedHagcAndImage(uhdr_get_encoded_stream(enc), /*expect_hagc=*/true);
+
+    uhdr_release_encoder(enc);
+    uhdr_release_decoder(probe_dec);
+  }
+}
+
+namespace {
+
+std::vector<uint8_t> buildSingleImageJpegWithApp2Markers(
+    const uint8_t* sdr_jpg, size_t sdr_size,
+    const std::vector<std::vector<uint8_t>>& app2_payloads) {
+  if (sdr_jpg == nullptr || sdr_size < 4 || sdr_jpg[0] != 0xFF || sdr_jpg[1] != 0xD8) {
+    return {};
+  }
+  std::vector<uint8_t> out = {0xFF, 0xD8};
+  for (const auto& payload : app2_payloads) {
+    const size_t seg_len = payload.size() + 2;
+    const uint8_t hdr[4] = {0xFF, 0xE2, static_cast<uint8_t>((seg_len >> 8) & 0xFF),
+                            static_cast<uint8_t>(seg_len & 0xFF)};
+    out.insert(out.end(), hdr, hdr + 4);
+    out.insert(out.end(), payload.begin(), payload.end());
+  }
+  // Copy existing segments from sdr_jpg except any existing ICC_PROFILE APP2 segment.
+  size_t pos = 2;
+  while (pos + 1 < sdr_size) {
+    if (sdr_jpg[pos] != 0xFF) return {};
+    const size_t m_start = pos;
+    while (pos < sdr_size && sdr_jpg[pos] == 0xFF) ++pos;
+    if (pos >= sdr_size) return {};
+    const uint8_t marker = sdr_jpg[pos++];
+    if (marker == 0xDA || marker == 0xD9) {
+      out.insert(out.end(), sdr_jpg + m_start, sdr_jpg + sdr_size);
+      return out;
+    }
+    if (marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+      out.insert(out.end(), sdr_jpg + m_start, sdr_jpg + pos);
+      continue;
+    }
+    if (pos + 2 > sdr_size) return {};
+    const size_t seg_len = (static_cast<size_t>(sdr_jpg[pos]) << 8) | sdr_jpg[pos + 1];
+    if (seg_len < 2 || seg_len > sdr_size - pos) return {};
+    const size_t p_len = seg_len - 2;
+    const bool is_icc =
+        (marker == 0xE2 && p_len >= 12 && std::memcmp(sdr_jpg + pos + 2, "ICC_PROFILE\0", 12) == 0);
+    if (!is_icc) {
+      out.insert(out.end(), sdr_jpg + m_start, sdr_jpg + pos + seg_len);
+    }
+    pos += seg_len;
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_F(UltraHdrApiTest, HagcOnlyJpegProbeDecodeEffectsAndMultiChunkIcc) {
+  // 1. Encode Dual JPEG_R with HAGC, extract primary JPEG via uhdr_dec_get_base_image(), and
+  //    verify C API probe, getters, decode, display boosts, color transfers, and effects.
+  uhdr_codec_private_t* enc = uhdr_create_encoder();
+  ASSERT_NE(enc, nullptr);
+  ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mSdrRaw, UHDR_SDR_IMG).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_hagc_mode(enc, UHDR_HAGC_DERIVE_FROM_GAINMAP).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+  uhdr_compressed_image_t* dual_stream = uhdr_get_encoded_stream(enc);
+  ASSERT_NE(dual_stream, nullptr);
+
+  uhdr_codec_private_t* split_dec = uhdr_create_decoder();
+  ASSERT_NE(split_dec, nullptr);
+  ASSERT_EQ(uhdr_dec_set_image(split_dec, dual_stream).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_dec_probe(split_dec).error_code, UHDR_CODEC_OK);
+  uhdr_mem_block_t* base_blk = uhdr_dec_get_base_image(split_dec);
+  ASSERT_NE(base_blk, nullptr);
+  std::vector<uint8_t> hagc_only(static_cast<const uint8_t*>(base_blk->data),
+                                 static_cast<const uint8_t*>(base_blk->data) + base_blk->data_sz);
+  uhdr_release_decoder(split_dec);
+  uhdr_release_encoder(enc);
+
+  EXPECT_EQ(is_uhdr_image(hagc_only.data(), static_cast<int>(hagc_only.size())), 1);
+  // HAGC-only JPEG has no spatial gain map, so uhdr_is_supported_gainmap_image() must return 0.
+  EXPECT_EQ(uhdr_is_supported_gainmap_image(hagc_only.data(), hagc_only.size()), 0);
+
+  uhdr_compressed_image_t hagc_img{};
+  hagc_img.data = hagc_only.data();
+  hagc_img.data_sz = hagc_only.size();
+  hagc_img.capacity = hagc_only.size();
+
+  for (const auto& [fmt, ct] : std::vector<std::pair<uhdr_img_fmt_t, uhdr_color_transfer_t>>{
+           {UHDR_IMG_FMT_32bppRGBA8888, UHDR_CT_SRGB},
+           {UHDR_IMG_FMT_64bppRGBAHalfFloat, UHDR_CT_LINEAR},
+           {UHDR_IMG_FMT_32bppRGBA1010102, UHDR_CT_HLG},
+           {UHDR_IMG_FMT_32bppRGBA1010102, UHDR_CT_PQ}}) {
+    uhdr_codec_private_t* dec = uhdr_create_decoder();
+    ASSERT_NE(dec, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(dec, &hagc_img).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_set_out_img_format(dec, fmt).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_set_out_color_transfer(dec, ct).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_set_out_max_display_boost(dec, 3.0f).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_probe(dec).error_code, UHDR_CODEC_OK);
+
+    EXPECT_EQ(uhdr_dec_get_image_width(dec), static_cast<int>(kImageWidth));
+    EXPECT_EQ(uhdr_dec_get_image_height(dec), static_cast<int>(kImageHeight));
+    EXPECT_EQ(uhdr_dec_get_gainmap_width(dec), 0);
+    EXPECT_EQ(uhdr_dec_get_gainmap_height(dec), 0);
+    EXPECT_NE(uhdr_dec_get_icc(dec), nullptr);
+    EXPECT_NE(uhdr_dec_get_base_image(dec), nullptr);
+    EXPECT_EQ(uhdr_dec_get_gainmap_image(dec), nullptr);
+    uhdr_gainmap_metadata_t* meta = uhdr_dec_get_gainmap_metadata(dec);
+    ASSERT_NE(meta, nullptr);
+    EXPECT_GE(meta->hdr_capacity_min, 1.0f);
+    EXPECT_GE(meta->hdr_capacity_max, meta->hdr_capacity_min);
+
+    ASSERT_EQ(uhdr_decode(dec).error_code, UHDR_CODEC_OK);
+    uhdr_raw_image_t* decoded = uhdr_get_decoded_image(dec);
+    ASSERT_NE(decoded, nullptr);
+    EXPECT_EQ(decoded->w, kImageWidth);
+    EXPECT_EQ(decoded->h, kImageHeight);
+    EXPECT_EQ(decoded->fmt, fmt);
+    EXPECT_EQ(decoded->ct, ct);
+    EXPECT_EQ(uhdr_get_decoded_gainmap_image(dec), nullptr);
+    uhdr_release_decoder(dec);
+  }
+
+  // 2. Post-decode effects (mirror, rotate, crop, resize) on HAGC-only JPEG must succeed cleanly
+  //    without dereferencing or dividing by a null/0x0 spatial gainmap buffer.
+  {
+    uhdr_codec_private_t* dec = uhdr_create_decoder();
+    ASSERT_NE(dec, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(dec, &hagc_img).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_set_out_img_format(dec, UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_set_out_color_transfer(dec, UHDR_CT_LINEAR).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_add_effect_mirror(dec, UHDR_MIRROR_HORIZONTAL).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_add_effect_rotate(dec, 90).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_add_effect_crop(dec, 0, 32, 0, 32).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_add_effect_resize(dec, 16, 16).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_decode(dec).error_code, UHDR_CODEC_OK);
+    uhdr_raw_image_t* decoded = uhdr_get_decoded_image(dec);
+    ASSERT_NE(decoded, nullptr);
+    EXPECT_EQ(decoded->w, 16u);
+    EXPECT_EQ(decoded->h, 16u);
+    EXPECT_EQ(uhdr_get_decoded_gainmap_image(dec), nullptr);
+    uhdr_release_decoder(dec);
+  }
+
+  // 3. Multi-chunk APP2 ICC_PROFILE (3 chunks) HAGC-only JPEG probes and decodes identically.
+  {
+    smpte2094_50::DynamicMetadata hagc{};
+    hagc.hdr_reference_white = 203.0f;
+    hagc.has_adaptive_tone_map_flag = true;
+    hagc.baseline_hdr_headroom_log2 = 0.0f;
+    smpte2094_50::ToneMappingRule rule{};
+    rule.alternate_hdr_headroom_log2 = 2.0f;
+    rule.mix.max = 1.0f;
+    rule.use_pchip_slope = true;
+    rule.curve = {{0.0f, 0.0f, 0.0f}, {0.5f, 1.0f, 0.0f}, {1.0f, 2.0f, 0.0f}};
+    hagc.rules = {rule};
+    ASSERT_EQ(smpte2094_50::populateImplicitParameters(hagc).error_code, UHDR_CODEC_OK);
+    std::vector<uint8_t> hagc_bytes;
+    ASSERT_EQ(smpte2094_50::encodeSt2094_50(hagc, hagc_bytes).error_code, UHDR_CODEC_OK);
+
+    auto icc = IccHelper::writeIccProfile(UHDR_CT_SRGB, UHDR_CG_BT_709, hagc_bytes.data(),
+                                          hagc_bytes.size());
+    ASSERT_NE(icc, nullptr);
+    const uint8_t* raw_prof = static_cast<const uint8_t*>(icc->getData()) + kICCIdentifierSize;
+    const size_t raw_len = icc->getLength() - kICCIdentifierSize;
+    const size_t s1 = raw_len / 3, s2 = raw_len / 3, s3 = raw_len - s1 - s2;
+    auto makeChunk = [](uint8_t seq, uint8_t tot, const uint8_t* p, size_t n) {
+      std::vector<uint8_t> c(14 + n);
+      std::memcpy(c.data(), "ICC_PROFILE\0", 12);
+      c[12] = seq;
+      c[13] = tot;
+      std::memcpy(c.data() + 14, p, n);
+      return c;
+    };
+    const std::vector<uint8_t> multi_jpg = buildSingleImageJpegWithApp2Markers(
+        static_cast<const uint8_t*>(mSdrCompressed.data), mSdrCompressed.data_sz,
+        {makeChunk(2, 3, raw_prof + s1, s2), makeChunk(1, 3, raw_prof, s1),
+         makeChunk(3, 3, raw_prof + s1 + s2, s3)});
+    ASSERT_FALSE(multi_jpg.empty());
+
+    EXPECT_EQ(
+        is_uhdr_image(const_cast<uint8_t*>(multi_jpg.data()), static_cast<int>(multi_jpg.size())),
+        1);
+    EXPECT_EQ(uhdr_is_supported_gainmap_image(multi_jpg.data(), multi_jpg.size()), 0);
+
+    uhdr_compressed_image_t multi_comp{const_cast<uint8_t*>(multi_jpg.data()),
+                                       multi_jpg.size(),
+                                       multi_jpg.size(),
+                                       UHDR_CG_UNSPECIFIED,
+                                       UHDR_CT_UNSPECIFIED,
+                                       UHDR_CR_UNSPECIFIED};
+    uhdr_codec_private_t* dec = uhdr_create_decoder();
+    ASSERT_NE(dec, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(dec, &multi_comp).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_decode(dec).error_code, UHDR_CODEC_OK);
+    ASSERT_NE(uhdr_get_decoded_image(dec), nullptr);
+    uhdr_release_decoder(dec);
+  }
+}
+
+TEST_F(UltraHdrApiTest, HagcOnlyJpegRejectsOrdinaryAndMalformedHagcInputs) {
+  auto expectRejectedEverywhere = [](const std::vector<uint8_t>& jpg, const char* label) {
+    SCOPED_TRACE(label);
+    ASSERT_FALSE(jpg.empty());
+    EXPECT_EQ(is_uhdr_image(const_cast<uint8_t*>(jpg.data()), static_cast<int>(jpg.size())), 0);
+    EXPECT_EQ(uhdr_is_supported_gainmap_image(jpg.data(), jpg.size()), 0);
+
+    uhdr_compressed_image_t comp{const_cast<uint8_t*>(jpg.data()),
+                                 jpg.size(),
+                                 jpg.size(),
+                                 UHDR_CG_UNSPECIFIED,
+                                 UHDR_CT_UNSPECIFIED,
+                                 UHDR_CR_UNSPECIFIED};
+    uhdr_codec_private_t* dec = uhdr_create_decoder();
+    ASSERT_NE(dec, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(dec, &comp).error_code, UHDR_CODEC_OK);
+    EXPECT_EQ(uhdr_dec_probe(dec).error_code, UHDR_CODEC_INVALID_PARAM);
+    EXPECT_EQ(uhdr_decode(dec).error_code, UHDR_CODEC_INVALID_PARAM);
+    uhdr_release_decoder(dec);
+
+    jpegr_info_struct info{};
+    EXPECT_EQ(JpegR().getJPEGRInfo(&comp, &info).error_code, UHDR_CODEC_INVALID_PARAM);
+    uhdr_raw_image_ext_t out(UHDR_IMG_FMT_64bppRGBAHalfFloat, UHDR_CG_UNSPECIFIED, UHDR_CT_LINEAR,
+                             UHDR_CR_UNSPECIFIED, kImageWidth, kImageHeight, 1);
+    EXPECT_EQ(
+        JpegR()
+            .decodeJPEGR(&comp, &out, FLT_MAX, UHDR_CT_LINEAR, UHDR_IMG_FMT_64bppRGBAHalfFloat)
+            .error_code,
+        UHDR_CODEC_INVALID_PARAM);
+  };
+
+  // 1. Ordinary SDR JPEG without 'HAGC'.
+  const std::vector<uint8_t> plain_sdr(
+      static_cast<const uint8_t*>(mSdrCompressed.data),
+      static_cast<const uint8_t*>(mSdrCompressed.data) + mSdrCompressed.data_sz);
+  expectRejectedEverywhere(plain_sdr, "ordinary SDR JPEG without HAGC");
+
+  // 2. Single-image JPEG with has_adaptive_tone_map_flag == false.
+  {
+    smpte2094_50::DynamicMetadata no_atm{};
+    no_atm.hdr_reference_white = 203.0f;
+    no_atm.has_adaptive_tone_map_flag = false;
+    std::vector<uint8_t> annex_c;
+    ASSERT_EQ(smpte2094_50::encodeSt2094_50(no_atm, annex_c).error_code, UHDR_CODEC_OK);
+    auto icc =
+        IccHelper::writeIccProfile(UHDR_CT_SRGB, UHDR_CG_BT_709, annex_c.data(), annex_c.size());
+    ASSERT_NE(icc, nullptr);
+    std::vector<uint8_t> icc_payload(
+        static_cast<const uint8_t*>(icc->getData()),
+        static_cast<const uint8_t*>(icc->getData()) + icc->getLength());
+    expectRejectedEverywhere(
+        buildSingleImageJpegWithApp2Markers(plain_sdr.data(), plain_sdr.size(), {icc_payload}),
+        "has_adaptive_tone_map_flag == false");
+  }
+
+  // Build valid Annex C payload for mutation tests.
+  smpte2094_50::DynamicMetadata valid_meta{};
+  valid_meta.hdr_reference_white = 203.0f;
+  valid_meta.has_adaptive_tone_map_flag = true;
+  valid_meta.baseline_hdr_headroom_log2 = 0.0f;
+  smpte2094_50::ToneMappingRule rule{};
+  rule.alternate_hdr_headroom_log2 = 2.0f;
+  rule.mix.max = 1.0f;
+  rule.use_pchip_slope = false;
+  rule.curve = {{0.0f, 0.0f, 0.0f}, {1.0f, 2.0f, 0.0f}};
+  valid_meta.rules = {rule};
+  std::vector<uint8_t> valid_annex_c;
+  ASSERT_EQ(smpte2094_50::encodeSt2094_50(valid_meta, valid_annex_c).error_code, UHDR_CODEC_OK);
+
+  // 3. Truncated Annex C inside 'HAGC'.
+  {
+    std::vector<uint8_t> trunc(valid_annex_c.begin(), valid_annex_c.end() - 1);
+    auto icc = IccHelper::writeIccProfile(UHDR_CT_SRGB, UHDR_CG_BT_709, trunc.data(), trunc.size());
+    ASSERT_NE(icc, nullptr);
+    std::vector<uint8_t> icc_payload(
+        static_cast<const uint8_t*>(icc->getData()),
+        static_cast<const uint8_t*>(icc->getData()) + icc->getLength());
+    expectRejectedEverywhere(
+        buildSingleImageJpegWithApp2Markers(plain_sdr.data(), plain_sdr.size(), {icc_payload}),
+        "truncated Annex C payload");
+  }
+
+  // 4. Non-zero trailing byte appended to Annex C inside 'HAGC' must fail closed (while Annex C.2.1
+  //    trailing zero padding is accepted).
+  {
+    std::vector<uint8_t> trailing_nonzero = valid_annex_c;
+    trailing_nonzero.push_back(0x01u);
+    auto icc = IccHelper::writeIccProfile(UHDR_CT_SRGB, UHDR_CG_BT_709, trailing_nonzero.data(),
+                                          trailing_nonzero.size());
+    ASSERT_NE(icc, nullptr);
+    std::vector<uint8_t> icc_payload(
+        static_cast<const uint8_t*>(icc->getData()),
+        static_cast<const uint8_t*>(icc->getData()) + icc->getLength());
+    expectRejectedEverywhere(
+        buildSingleImageJpegWithApp2Markers(plain_sdr.data(), plain_sdr.size(), {icc_payload}),
+        "non-zero trailing byte in Annex C payload");
+  }
+
+  // 5. Corrupt 'hagc' tag type in ICC profile.
+  {
+    auto icc = IccHelper::writeIccProfile(UHDR_CT_SRGB, UHDR_CG_BT_709, valid_annex_c.data(),
+                                          valid_annex_c.size());
+    ASSERT_NE(icc, nullptr);
+    std::vector<uint8_t> icc_payload(
+        static_cast<const uint8_t*>(icc->getData()),
+        static_cast<const uint8_t*>(icc->getData()) + icc->getLength());
+    // Corrupt last tag's type descriptor ('hagc' -> 'bad!').
+    for (size_t i = kICCIdentifierSize + sizeof(ICCHeader); i + 4 <= icc_payload.size(); ++i) {
+      if (std::memcmp(icc_payload.data() + i, "hagc", 4) == 0) {
+        std::memcpy(icc_payload.data() + i, "bad!", 4);
+        break;
+      }
+    }
+    expectRejectedEverywhere(
+        buildSingleImageJpegWithApp2Markers(plain_sdr.data(), plain_sdr.size(), {icc_payload}),
+        "corrupt hagc tag type");
+  }
+
+  // 6. Incomplete multi-chunk ICC_PROFILE (chunk 1/2 without chunk 2/2).
+  {
+    auto icc = IccHelper::writeIccProfile(UHDR_CT_SRGB, UHDR_CG_BT_709, valid_annex_c.data(),
+                                          valid_annex_c.size());
+    ASSERT_NE(icc, nullptr);
+    std::vector<uint8_t> chunk1(static_cast<const uint8_t*>(icc->getData()),
+                                static_cast<const uint8_t*>(icc->getData()) + icc->getLength() / 2);
+    chunk1[12] = 1;
+    chunk1[13] = 2;
+    expectRejectedEverywhere(
+        buildSingleImageJpegWithApp2Markers(plain_sdr.data(), plain_sdr.size(), {chunk1}),
+        "incomplete multi-chunk ICC APP2");
+  }
+
+  // 7. 2-image Dual JPEG_R + 'HAGC' with corrupted MPF association must be rejected by
+  //    uhdr_is_supported_gainmap_image and getJPEGRInfoForProbe (never falling back to HAGC-only).
+  {
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_NE(enc, nullptr);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mSdrRaw, UHDR_SDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_hagc_mode(enc, UHDR_HAGC_DERIVE_FROM_GAINMAP).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    uhdr_compressed_image_t* dual = uhdr_get_encoded_stream(enc);
+    ASSERT_NE(dual, nullptr);
+    std::vector<uint8_t> broken_mpf(static_cast<const uint8_t*>(dual->data),
+                                    static_cast<const uint8_t*>(dual->data) + dual->data_sz);
+    uhdr_release_encoder(enc);
+
+    // Corrupt MPF version ("0100" -> "9999") inside the primary image's APP2 MPF segment.
+    bool corrupted = false;
+    for (size_t i = 2; i + 16 <= broken_mpf.size(); ++i) {
+      if (broken_mpf[i] == 0xFF && broken_mpf[i + 1] == 0xE2 &&
+          std::memcmp(broken_mpf.data() + i + 4, "MPF\0", 4) == 0) {
+        for (size_t j = i + 8; j + 4 <= broken_mpf.size() && j < i + 64; ++j) {
+          if (std::memcmp(broken_mpf.data() + j, "0100", 4) == 0) {
+            std::memcpy(broken_mpf.data() + j, "9999", 4);
+            corrupted = true;
+            break;
+          }
+        }
+        break;
+      }
+    }
+    ASSERT_TRUE(corrupted);
+    EXPECT_EQ(uhdr_is_supported_gainmap_image(broken_mpf.data(), broken_mpf.size()), 0);
+    uhdr_compressed_image_t broken_comp{broken_mpf.data(),   broken_mpf.size(),
+                                        broken_mpf.size(),   UHDR_CG_UNSPECIFIED,
+                                        UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
+    jpegr_info_struct info{};
+    EXPECT_EQ(JpegR().getJPEGRInfoForProbe(&broken_comp, &info).error_code,
+              UHDR_CODEC_INVALID_PARAM);
+  }
+}
+
+TEST_F(UltraHdrApiTest, HagcDataSideloadAllApisAndCameraPattern) {
+  auto makeCustomHagcBytes = [](float alt_headroom_log2, float mid_gain_log2) {
+    smpte2094_50::DynamicMetadata meta{};
+    meta.hdr_reference_white = 203.0f;
+    meta.has_adaptive_tone_map_flag = true;
+    meta.baseline_hdr_headroom_log2 = 0.0f;
+    smpte2094_50::ToneMappingRule rule{};
+    rule.alternate_hdr_headroom_log2 = alt_headroom_log2;
+    rule.mix.max = 1.0f;
+    rule.use_pchip_slope = true;
+    rule.curve = {{0.0f, 0.0f, 0.0f}, {0.5f, mid_gain_log2, 0.0f}, {1.0f, alt_headroom_log2, 0.0f}};
+    meta.rules = {rule};
+    EXPECT_EQ(smpte2094_50::populateImplicitParameters(meta).error_code, UHDR_CODEC_OK);
+    std::vector<uint8_t> bytes;
+    EXPECT_EQ(smpte2094_50::encodeSt2094_50(meta, bytes).error_code, UHDR_CODEC_OK);
+    return bytes;
+  };
+
+  const std::vector<uint8_t> hal_hagc = makeCustomHagcBytes(2.5f, 1.25f);
+  const std::vector<uint8_t> hal_hagc_alt = makeCustomHagcBytes(1.75f, 0.75f);
+  ASSERT_GE(hal_hagc.size(), 2u);
+  ASSERT_GE(hal_hagc_alt.size(), 2u);
+  ASSERT_NE(hal_hagc, hal_hagc_alt);
+
+  auto verifyEmbeddedHagcExact =
+      [](uhdr_compressed_image_t* encoded, const std::vector<uint8_t>& expected_hagc,
+         bool expect_hagc_present, int expect_gm_w = -1, int expect_gm_h = -1) {
+        ASSERT_NE(encoded, nullptr);
+        ASSERT_NE(encoded->data, nullptr);
+        ASSERT_GT(encoded->data_sz, 0u);
+
+        uhdr_codec_private_t* dec = uhdr_create_decoder();
+        ASSERT_NE(dec, nullptr);
+        ASSERT_EQ(uhdr_dec_set_image(dec, encoded).error_code, UHDR_CODEC_OK);
+        ASSERT_EQ(uhdr_dec_set_out_img_format(dec, UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code,
+                  UHDR_CODEC_OK);
+        ASSERT_EQ(uhdr_dec_set_out_color_transfer(dec, UHDR_CT_LINEAR).error_code, UHDR_CODEC_OK);
+        ASSERT_EQ(uhdr_dec_probe(dec).error_code, UHDR_CODEC_OK);
+
+        if (expect_gm_w > 0) EXPECT_EQ(uhdr_dec_get_gainmap_width(dec), expect_gm_w);
+        if (expect_gm_h > 0) EXPECT_EQ(uhdr_dec_get_gainmap_height(dec), expect_gm_h);
+
+        uhdr_mem_block_t* icc = uhdr_dec_get_icc(dec);
+        ASSERT_NE(icc, nullptr);
+        std::vector<uint8_t> extracted;
+        const bool found = IccHelper::readIccHagc(icc->data, icc->data_sz, extracted);
+        EXPECT_EQ(found, expect_hagc_present);
+        if (expect_hagc_present) {
+          EXPECT_EQ(extracted, expected_hagc);
+        }
+
+        ASSERT_EQ(uhdr_decode(dec).error_code, UHDR_CODEC_OK);
+        uhdr_raw_image_t* decoded = uhdr_get_decoded_image(dec);
+        ASSERT_NE(decoded, nullptr);
+        EXPECT_EQ(decoded->w, kImageWidth);
+        EXPECT_EQ(decoded->h, kImageHeight);
+
+        uhdr_release_decoder(dec);
+      };
+
+  uhdr_mem_block_t hagc_blk{const_cast<uint8_t*>(hal_hagc.data()), hal_hagc.size(),
+                            hal_hagc.size()};
+
+  // API-0 with uhdr_enc_set_hagc_data + caller buffer ownership check + Camera2 Android params.
+  std::vector<uint8_t> default_stream;
+  {
+    std::vector<uint8_t> ephemeral_hagc = hal_hagc;
+    uhdr_mem_block_t ephemeral_blk{ephemeral_hagc.data(), ephemeral_hagc.size(),
+                                   ephemeral_hagc.size()};
+    std::vector<uint8_t> fake_exif = {'E', 'x', 'i', 'f', 0, 0, 'M', 'M', 0, 42};
+    uhdr_mem_block_t exif_blk{fake_exif.data(), fake_exif.size(), fake_exif.size()};
+
+    uhdr_raw_image_t p010_limited = mHdrRaw;
+    p010_limited.range = UHDR_CR_LIMITED_RANGE;
+
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_NE(enc, nullptr);
+    ASSERT_EQ(uhdr_enc_set_gainmap_scale_factor(enc, 4).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_quality(enc, 85, UHDR_GAIN_MAP_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_using_multi_channel_gainmap(enc, 0).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_preset(enc, UHDR_USAGE_REALTIME).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_quality(enc, 95, UHDR_BASE_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_exif_data(enc, &exif_blk).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &p010_limited, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_hagc_data(enc, &ephemeral_blk).error_code, UHDR_CODEC_OK);
+
+    // Mutate caller buffer after setter returns to verify deep copy.
+    std::fill(ephemeral_hagc.begin(), ephemeral_hagc.end(), 0xFFu);
+
+    ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    verifyEmbeddedHagcExact(uhdr_get_encoded_stream(enc), hal_hagc, /*expect_hagc_present=*/true,
+                            static_cast<int>(kImageWidth / 4), static_cast<int>(kImageHeight / 4));
+
+    // Reset must clear stored HAGC payload so a subsequent encode emits no 'HAGC' tag.
+    uhdr_reset_encoder(enc);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mSdrRaw, UHDR_SDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    uhdr_compressed_image_t* no_hagc_out = uhdr_get_encoded_stream(enc);
+    verifyEmbeddedHagcExact(no_hagc_out, {}, /*expect_hagc_present=*/false);
+    default_stream.assign(static_cast<const uint8_t*>(no_hagc_out->data),
+                          static_cast<const uint8_t*>(no_hagc_out->data) + no_hagc_out->data_sz);
+
+    // Also verify P010 PQ without EXIF & prove sideload bypasses the GainMap-to-HAGC L1 solver.
+    uhdr_reset_encoder(enc);
+    uhdr_raw_image_t p010_pq = mHdrRaw;
+    p010_pq.ct = UHDR_CT_PQ;
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &p010_pq, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_hagc_mode(enc, UHDR_HAGC_DERIVE_FROM_GAINMAP).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    {
+      uhdr_codec_private_t* dec = uhdr_create_decoder();
+      ASSERT_EQ(uhdr_dec_set_image(dec, uhdr_get_encoded_stream(enc)).error_code, UHDR_CODEC_OK);
+      ASSERT_EQ(uhdr_dec_probe(dec).error_code, UHDR_CODEC_OK);
+      uhdr_mem_block_t* icc = uhdr_dec_get_icc(dec);
+      ASSERT_NE(icc, nullptr);
+      std::vector<uint8_t> derived_hagc;
+      ASSERT_TRUE(IccHelper::readIccHagc(icc->data, icc->data_sz, derived_hagc));
+      EXPECT_NE(derived_hagc, hal_hagc);
+      uhdr_release_decoder(dec);
+    }
+    uhdr_reset_encoder(enc);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &p010_pq, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_hagc_data(enc, &hagc_blk).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    verifyEmbeddedHagcExact(uhdr_get_encoded_stream(enc), hal_hagc, /*expect_hagc_present=*/true);
+    uhdr_release_encoder(enc);
+  }
+
+  // API-1 with uhdr_enc_set_hagc_data + replacement check.
+  {
+    uhdr_mem_block_t alt_blk{const_cast<uint8_t*>(hal_hagc_alt.data()), hal_hagc_alt.size(),
+                             hal_hagc_alt.size()};
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_NE(enc, nullptr);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mSdrRaw, UHDR_SDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_hagc_data(enc, &hagc_blk).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_hagc_data(enc, &alt_blk).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    verifyEmbeddedHagcExact(uhdr_get_encoded_stream(enc), hal_hagc_alt,
+                            /*expect_hagc_present=*/true);
+    uhdr_release_encoder(enc);
+  }
+
+  // API-2 with uhdr_enc_set_hagc_data.
+  {
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_NE(enc, nullptr);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mSdrRaw, UHDR_SDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_compressed_image(enc, &mSdrCompressed, UHDR_SDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_hagc_data(enc, &hagc_blk).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    verifyEmbeddedHagcExact(uhdr_get_encoded_stream(enc), hal_hagc, /*expect_hagc_present=*/true);
+    uhdr_release_encoder(enc);
+  }
+
+  // API-3 with uhdr_enc_set_hagc_data (exact Camera2 JpegRCompositeStream mSupportInternalJpeg
+  // pattern).
+  {
+    uhdr_raw_image_t p010_limited = mHdrRaw;
+    p010_limited.range = UHDR_CR_LIMITED_RANGE;
+
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_NE(enc, nullptr);
+    ASSERT_EQ(uhdr_enc_set_gainmap_scale_factor(enc, 4).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_quality(enc, 85, UHDR_GAIN_MAP_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_using_multi_channel_gainmap(enc, 0).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_preset(enc, UHDR_USAGE_REALTIME).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &p010_limited, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_compressed_image(enc, &mSdrCompressed, UHDR_SDR_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_hagc_data(enc, &hagc_blk).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    verifyEmbeddedHagcExact(uhdr_get_encoded_stream(enc), hal_hagc, /*expect_hagc_present=*/true,
+                            static_cast<int>(kImageWidth / 4), static_cast<int>(kImageHeight / 4));
+    uhdr_release_encoder(enc);
+  }
+
+  // API-4 with uhdr_enc_set_hagc_data (pre-compressed base + gainmap, e.g. LyricCameraHAL).
+  {
+    uhdr_compressed_image_t src{default_stream.data(), default_stream.size(), default_stream.size(),
+                                UHDR_CG_UNSPECIFIED,   UHDR_CT_UNSPECIFIED,   UHDR_CR_UNSPECIFIED};
+    uhdr_codec_private_t* probe_dec = uhdr_create_decoder();
+    ASSERT_NE(probe_dec, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(probe_dec, &src).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_probe(probe_dec).error_code, UHDR_CODEC_OK);
+    uhdr_mem_block_t* base_blk = uhdr_dec_get_base_image(probe_dec);
+    uhdr_mem_block_t* gm_blk = uhdr_dec_get_gainmap_image(probe_dec);
+    uhdr_gainmap_metadata_t* gm_meta = uhdr_dec_get_gainmap_metadata(probe_dec);
+    ASSERT_NE(base_blk, nullptr);
+    ASSERT_NE(gm_blk, nullptr);
+    ASSERT_NE(gm_meta, nullptr);
+
+    uhdr_compressed_image_t base_img{base_blk->data, base_blk->data_sz,   base_blk->capacity,
+                                     UHDR_CG_BT_709, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
+    uhdr_compressed_image_t gm_img{gm_blk->data,        gm_blk->data_sz,     gm_blk->capacity,
+                                   UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
+
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_NE(enc, nullptr);
+    ASSERT_EQ(uhdr_enc_set_compressed_image(enc, &base_img, UHDR_BASE_IMG).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_gainmap_image(enc, &gm_img, gm_meta).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_hagc_data(enc, &hagc_blk).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+    verifyEmbeddedHagcExact(uhdr_get_encoded_stream(enc), hal_hagc, /*expect_hagc_present=*/true);
+
+    uhdr_release_encoder(enc);
+    uhdr_release_decoder(probe_dec);
+  }
+}
+
+TEST_F(UltraHdrApiTest, HagcDataSideloadValidationAndErrors) {
+  smpte2094_50::DynamicMetadata valid_meta{};
+  valid_meta.hdr_reference_white = 203.0f;
+  valid_meta.has_adaptive_tone_map_flag = true;
+  valid_meta.baseline_hdr_headroom_log2 = 0.0f;
+  smpte2094_50::ToneMappingRule rule{};
+  rule.alternate_hdr_headroom_log2 = 2.0f;
+  rule.mix.max = 1.0f;
+  rule.use_pchip_slope = false;
+  rule.curve = {{0.0f, 0.0f, 0.0f}, {1.0f, 2.0f, 0.0f}};
+  valid_meta.rules = {rule};
+  std::vector<uint8_t> valid_bytes;
+  ASSERT_EQ(smpte2094_50::encodeSt2094_50(valid_meta, valid_bytes).error_code, UHDR_CODEC_OK);
+  uhdr_mem_block_t valid_blk{valid_bytes.data(), valid_bytes.size(), valid_bytes.size()};
+
+  // Null / non-encoder handle.
+  EXPECT_EQ(uhdr_enc_set_hagc_data(nullptr, &valid_blk).error_code, UHDR_CODEC_INVALID_PARAM);
+  uhdr_codec_private_t* dec = uhdr_create_decoder();
+  ASSERT_NE(dec, nullptr);
+  EXPECT_EQ(uhdr_enc_set_hagc_data(dec, &valid_blk).error_code, UHDR_CODEC_INVALID_PARAM);
+  uhdr_release_decoder(dec);
+
+  uhdr_codec_private_t* enc = uhdr_create_encoder();
+  ASSERT_NE(enc, nullptr);
+
+  // Malformed descriptors / payloads.
+  EXPECT_EQ(uhdr_enc_set_hagc_data(enc, nullptr).error_code, UHDR_CODEC_INVALID_PARAM);
+  uhdr_mem_block_t null_data{nullptr, 4, 4};
+  EXPECT_EQ(uhdr_enc_set_hagc_data(enc, &null_data).error_code, UHDR_CODEC_INVALID_PARAM);
+  uhdr_mem_block_t empty_blk{valid_bytes.data(), 0, valid_bytes.size()};
+  EXPECT_EQ(uhdr_enc_set_hagc_data(enc, &empty_blk).error_code, UHDR_CODEC_INVALID_PARAM);
+  uhdr_mem_block_t tiny_blk{valid_bytes.data(), 1, valid_bytes.size()};
+  EXPECT_EQ(uhdr_enc_set_hagc_data(enc, &tiny_blk).error_code, UHDR_CODEC_INVALID_PARAM);
+  uhdr_mem_block_t bad_cap{valid_bytes.data(), valid_bytes.size(), valid_bytes.size() - 1};
+  EXPECT_EQ(uhdr_enc_set_hagc_data(enc, &bad_cap).error_code, UHDR_CODEC_INVALID_PARAM);
+
+  std::vector<uint8_t> oversized(kMaxHagcPayloadBytes + 1, 0u);
+  uhdr_mem_block_t oversized_blk{oversized.data(), oversized.size(), oversized.size()};
+  EXPECT_EQ(uhdr_enc_set_hagc_data(enc, &oversized_blk).error_code, UHDR_CODEC_INVALID_PARAM);
+
+  std::vector<uint8_t> t35_prefixed = {0xB5u, 0x00u, 0x90u, 0x00u, 0x01u, 0x01u};
+  t35_prefixed.insert(t35_prefixed.end(), valid_bytes.begin(), valid_bytes.end());
+  uhdr_mem_block_t t35_blk{t35_prefixed.data(), t35_prefixed.size(), t35_prefixed.size()};
+  EXPECT_EQ(uhdr_enc_set_hagc_data(enc, &t35_blk).error_code, UHDR_CODEC_INVALID_PARAM);
+
+  std::vector<uint8_t> trailing = valid_bytes;
+  trailing.push_back(0x01u);
+  uhdr_mem_block_t trailing_blk{trailing.data(), trailing.size(), trailing.size()};
+  EXPECT_EQ(uhdr_enc_set_hagc_data(enc, &trailing_blk).error_code, UHDR_CODEC_INVALID_PARAM);
+
+  // Invalid Annex C header reserved bits / unsupported min_app_version must be rejected.
+  std::vector<uint8_t> bad_reserved = {0x01u, 0x00u};
+  uhdr_mem_block_t bad_res_blk{bad_reserved.data(), bad_reserved.size(), bad_reserved.size()};
+  EXPECT_EQ(uhdr_enc_set_hagc_data(enc, &bad_res_blk).error_code, UHDR_CODEC_INVALID_PARAM);
+  std::vector<uint8_t> bad_min_ver = {0x04u, 0x00u};
+  uhdr_mem_block_t bad_ver_blk{bad_min_ver.data(), bad_min_ver.size(), bad_min_ver.size()};
+  EXPECT_EQ(uhdr_enc_set_hagc_data(enc, &bad_ver_blk).error_code, UHDR_CODEC_INVALID_PARAM);
+
+  // Annex C.2.1 trailing zero padding and Annex C.3.3/C.3.4 clamped fields are accepted.
+  std::vector<uint8_t> trailing_zero = valid_bytes;
+  trailing_zero.push_back(0x00u);
+  uhdr_mem_block_t trailing_zero_blk{trailing_zero.data(), trailing_zero.size(),
+                                     trailing_zero.size()};
+  EXPECT_EQ(uhdr_enc_set_hagc_data(enc, &trailing_zero_blk).error_code, UHDR_CODEC_OK);
+  std::vector<uint8_t> zero_white = {0x00u, 0x80u, 0x00u, 0x00u};
+  uhdr_mem_block_t zero_white_blk{zero_white.data(), zero_white.size(), zero_white.size()};
+  EXPECT_EQ(uhdr_enc_set_hagc_data(enc, &zero_white_blk).error_code, UHDR_CODEC_OK);
+  uhdr_reset_encoder(enc);
+
+  // Mutual exclusion with UHDR_HAGC_DERIVE_FROM_GAINMAP (both configuration orders).
+  ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_compressed_image(enc, &mSdrCompressed, UHDR_SDR_IMG).error_code,
+            UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_hagc_mode(enc, UHDR_HAGC_DERIVE_FROM_GAINMAP).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_hagc_data(enc, &valid_blk).error_code, UHDR_CODEC_OK);
+  EXPECT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_INVALID_OPERATION);
+  EXPECT_EQ(uhdr_get_encoded_stream(enc), nullptr);
+
+  // Setter after uhdr_encode() fails with INVALID_OPERATION.
+  EXPECT_EQ(uhdr_enc_set_hagc_data(enc, &valid_blk).error_code, UHDR_CODEC_INVALID_OPERATION);
+
+  // Reverse order: data first, then derive mode, then toggling back to DISABLED succeeds.
+  uhdr_reset_encoder(enc);
+  ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_compressed_image(enc, &mSdrCompressed, UHDR_SDR_IMG).error_code,
+            UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_hagc_data(enc, &valid_blk).error_code, UHDR_CODEC_OK);
+  // A failed replacement must preserve the previously stored valid HAGC payload.
+  EXPECT_EQ(uhdr_enc_set_hagc_data(enc, &trailing_blk).error_code, UHDR_CODEC_INVALID_PARAM);
+  ASSERT_EQ(uhdr_enc_set_hagc_mode(enc, UHDR_HAGC_DERIVE_FROM_GAINMAP).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_hagc_mode(enc, UHDR_HAGC_DISABLED).error_code, UHDR_CODEC_OK);
+  EXPECT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+  uhdr_compressed_image_t* encoded = uhdr_get_encoded_stream(enc);
+  ASSERT_NE(encoded, nullptr);
+  {
+    uhdr_codec_private_t* verify_dec = uhdr_create_decoder();
+    ASSERT_NE(verify_dec, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(verify_dec, encoded).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_probe(verify_dec).error_code, UHDR_CODEC_OK);
+    uhdr_mem_block_t* icc = uhdr_dec_get_icc(verify_dec);
+    ASSERT_NE(icc, nullptr);
+    std::vector<uint8_t> extracted;
+    EXPECT_TRUE(IccHelper::readIccHagc(icc->data, icc->data_sz, extracted));
+    EXPECT_EQ(extracted, valid_bytes);
+    uhdr_release_decoder(verify_dec);
+  }
+
+#ifdef UHDR_ENABLE_HEIF
+  uhdr_reset_encoder(enc);
+  ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_output_format(enc, UHDR_CODEC_AVIF).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_hagc_data(enc, &valid_blk).error_code, UHDR_CODEC_OK);
+  EXPECT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_UNSUPPORTED_FEATURE);
+
+  uhdr_reset_encoder(enc);
+  ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_output_format(enc, UHDR_CODEC_HEIF).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_hagc_data(enc, &valid_blk).error_code, UHDR_CODEC_OK);
+  EXPECT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_UNSUPPORTED_FEATURE);
+#endif
+
+  uhdr_release_encoder(enc);
+}
+
 TEST_F(UltraHdrApiTest, CreateIccWithHagcSizeQueryDirectWriteAndErrors) {
   smpte2094_50::DynamicMetadata meta{};
   meta.hdr_reference_white = 203.0f;
@@ -2236,6 +3156,186 @@ TEST_F(UltraHdrApiTest, CreateIccWithHagcSizeQueryDirectWriteAndErrors) {
   uhdr_mem_block_t t35_blk{t35.data(), t35.size(), t35.size()};
   EXPECT_EQ(uhdr_create_icc_with_hagc(UHDR_CT_SRGB, UHDR_CG_BT_709, &t35_blk, &q).error_code,
             UHDR_CODEC_INVALID_PARAM);
+}
+
+TEST_F(UltraHdrApiTest, HagcOnlyPqBaseJpegDecodesExactLinearRgbAtSdrAndBaseHeadrooms) {
+  constexpr unsigned int kW = 32;
+  constexpr unsigned int kH = 32;
+
+  // HAGC curve on PQ HDR base (baseline headroom = 4.0x = 2.0 stops, alternate = SDR 1.0x = 0.0):
+  //   0..1.0x -> 0 stops (reference white preserved), 4.0x -> -2.0 stops (812 nits -> 203 nits).
+  smpte2094_50::DynamicMetadata hagc{};
+  hagc.hdr_reference_white = 203.0f;
+  hagc.has_adaptive_tone_map_flag = true;
+  hagc.baseline_hdr_headroom_log2 = 2.0f;
+  hagc.gain_application_space_chromaticities = smpte2094_50::DynamicMetadata::kChromaticitiesRec2020;
+  smpte2094_50::ToneMappingRule sdr_rule{};
+  sdr_rule.alternate_hdr_headroom_log2 = 0.0f;
+  sdr_rule.mix.max = 1.0f;
+  sdr_rule.use_pchip_slope = false;
+  sdr_rule.curve = {
+      {0.0f, 0.0f, 0.0f},
+      {1.0f, 0.0f, 0.0f},
+      {4.0f, -2.0f, 0.0f},
+  };
+  hagc.rules = {sdr_rule};
+  std::vector<uint8_t> hagc_bytes;
+  ASSERT_EQ(smpte2094_50::encodeSt2094_50(hagc, hagc_bytes).error_code, UHDR_CODEC_OK);
+
+  auto encodeSolidYuv444Jpeg = [&](uint8_t pq_code, const void* icc_ptr, size_t icc_sz) {
+    // Neutral gray in JPEG full-range YCbCr: Y = pq_code, Cb = 128, Cr = 128.
+    std::vector<uint8_t> y_plane(kW * kH, pq_code);
+    std::vector<uint8_t> u_plane(kW * kH, 128u);
+    std::vector<uint8_t> v_plane(kW * kH, 128u);
+    const uint8_t* planes[3] = {y_plane.data(), u_plane.data(), v_plane.data()};
+    const unsigned int strides[3] = {kW, kW, kW};
+    JpegEncoderHelper enc;
+    EXPECT_EQ(
+        enc.compressImage(planes, strides, kW, kH, UHDR_IMG_FMT_24bppYCbCr444, 100, icc_ptr, icc_sz)
+            .error_code,
+        UHDR_CODEC_OK);
+    uhdr_compressed_image_t comp = enc.getCompressedImage();
+    return std::vector<uint8_t>(static_cast<const uint8_t*>(comp.data),
+                                static_cast<const uint8_t*>(comp.data) + comp.data_sz);
+  };
+
+  auto decodeCenterLinear = [&](const std::vector<uint8_t>& jpg, uhdr_color_transfer_t input_ct,
+                                float boost, Color& out_rgb) -> uhdr_error_info_t {
+    uhdr_compressed_image_t ci{const_cast<uint8_t*>(jpg.data()),
+                               jpg.size(),
+                               jpg.size(),
+                               UHDR_CG_BT_2100,
+                               input_ct,
+                               UHDR_CR_FULL_RANGE};
+    uhdr_codec_private_t* dec = uhdr_create_decoder();
+    EXPECT_NE(dec, nullptr);
+    uhdr_error_info_t st = uhdr_dec_set_image(dec, &ci);
+    if (st.error_code == UHDR_CODEC_OK)
+      st = uhdr_dec_set_out_img_format(dec, UHDR_IMG_FMT_64bppRGBAHalfFloat);
+    if (st.error_code == UHDR_CODEC_OK) st = uhdr_dec_set_out_color_transfer(dec, UHDR_CT_LINEAR);
+    if (st.error_code == UHDR_CODEC_OK) st = uhdr_dec_set_out_max_display_boost(dec, boost);
+    if (st.error_code == UHDR_CODEC_OK) st = uhdr_decode(dec);
+    if (st.error_code == UHDR_CODEC_OK) {
+      uhdr_raw_image_t* img = uhdr_get_decoded_image(dec);
+      EXPECT_NE(img, nullptr);
+      EXPECT_EQ(uhdr_get_decoded_gainmap_image(dec), nullptr);
+      out_rgb = getPixelFn(img->fmt)(img, kW / 2, kH / 2);
+    }
+    uhdr_release_decoder(dec);
+    return st;
+  };
+
+  // PQ 8-bit codes for 812 nits (4.0x 203 nits) and 203 nits (1.0x 203 nits).
+  const uint8_t kPqCode812Nits =
+      static_cast<uint8_t>(std::lround(pqOetf(812.0f / kPqMaxNits) * 255.0f));  // 186
+  const uint8_t kPqCode203Nits =
+      static_cast<uint8_t>(std::lround(pqOetf(203.0f / kPqMaxNits) * 255.0f));  // 148
+  const float kExpectedLin812 = pqInvOetf(kPqCode812Nits / 255.0f) * (kPqMaxNits / 203.0f);
+  const float kExpectedLin203 = pqInvOetf(kPqCode203Nits / 255.0f) * (kPqMaxNits / 203.0f);
+
+  // 1. Standard PQ ICC with CICP transfer=16 + HAGC (no gain map): uhdr_decode() must decode PQ
+  //    EOTF accurately at both SDR headroom (1.0 -> ~1.0 linear) and base headroom (4.0 -> ~4.01
+  //    linear), rather than mis-decoding PQ codes as sRGB (~0.49).
+  auto pq_icc =
+      IccHelper::writeIccProfile(UHDR_CT_PQ, UHDR_CG_BT_2100, hagc_bytes.data(), hagc_bytes.size());
+  ASSERT_NE(pq_icc, nullptr);
+
+  const std::vector<uint8_t> pq_jpg_812 =
+      encodeSolidYuv444Jpeg(kPqCode812Nits, pq_icc->getData(), pq_icc->getLength());
+  EXPECT_EQ(uhdr_is_supported_gainmap_image(pq_jpg_812.data(), pq_jpg_812.size()), 0);
+  EXPECT_EQ(is_uhdr_image(const_cast<uint8_t*>(pq_jpg_812.data()),
+                          static_cast<int>(pq_jpg_812.size())),
+            1);
+
+  Color lin_sdr{};
+  ASSERT_EQ(decodeCenterLinear(pq_jpg_812, UHDR_CT_UNSPECIFIED, 1.0f, lin_sdr).error_code,
+            UHDR_CODEC_OK);
+  EXPECT_NEAR(lin_sdr.r, 1.0f, 0.03f);
+  EXPECT_NEAR(lin_sdr.g, 1.0f, 0.03f);
+  EXPECT_NEAR(lin_sdr.b, 1.0f, 0.03f);
+
+  Color lin_base{};
+  ASSERT_EQ(decodeCenterLinear(pq_jpg_812, UHDR_CT_UNSPECIFIED, 4.0f, lin_base).error_code,
+            UHDR_CODEC_OK);
+  EXPECT_NEAR(lin_base.r, kExpectedLin812, 0.08f);
+  EXPECT_NEAR(lin_base.g, kExpectedLin812, 0.08f);
+  EXPECT_NEAR(lin_base.b, kExpectedLin812, 0.08f);
+
+  // Also check UHDR_CT_SRGB output on the same 812-nit PQ pixel (tone-mapped to ~1.0 -> sRGB 255).
+  {
+    uhdr_compressed_image_t ci{const_cast<uint8_t*>(pq_jpg_812.data()),
+                               pq_jpg_812.size(),
+                               pq_jpg_812.size(),
+                               UHDR_CG_UNSPECIFIED,
+                               UHDR_CT_UNSPECIFIED,
+                               UHDR_CR_UNSPECIFIED};
+    uhdr_codec_private_t* dec = uhdr_create_decoder();
+    ASSERT_NE(dec, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(dec, &ci).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_set_out_img_format(dec, UHDR_IMG_FMT_32bppRGBA8888).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_set_out_color_transfer(dec, UHDR_CT_SRGB).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_decode(dec).error_code, UHDR_CODEC_OK);
+    uhdr_raw_image_t* img = uhdr_get_decoded_image(dec);
+    ASSERT_NE(img, nullptr);
+    const uint32_t px = reinterpret_cast<const uint32_t*>(
+        img->planes[UHDR_PLANE_PACKED])[(kH / 2) * img->stride[UHDR_PLANE_PACKED] + (kW / 2)];
+    EXPECT_GE(px & 0xFFu, 250u);
+    EXPECT_GE((px >> 8) & 0xFFu, 250u);
+    EXPECT_GE((px >> 16) & 0xFFu, 250u);
+    uhdr_release_decoder(dec);
+  }
+
+  // 203-nit white pixel stays near 1.0 linear at both SDR and base headrooms (vs sRGB ~0.296).
+  const std::vector<uint8_t> pq_jpg_203 =
+      encodeSolidYuv444Jpeg(kPqCode203Nits, pq_icc->getData(), pq_icc->getLength());
+  for (float boost : {1.0f, 4.0f}) {
+    Color lin_white{};
+    ASSERT_EQ(decodeCenterLinear(pq_jpg_203, UHDR_CT_UNSPECIFIED, boost, lin_white).error_code,
+              UHDR_CODEC_OK);
+    EXPECT_NEAR(lin_white.r, kExpectedLin203, 0.03f);
+    EXPECT_NEAR(lin_white.g, kExpectedLin203, 0.03f);
+    EXPECT_NEAR(lin_white.b, kExpectedLin203, 0.03f);
+  }
+
+  // 2. PQ JPEG whose ICC lacks a CICP tag, with caller setting compressed_image.ct = UHDR_CT_PQ:
+  //    uhdr_decode() must respect compressed_image.ct rather than silently falling back to sRGB.
+  auto no_cicp_icc = IccHelper::writeIccProfile(UHDR_CT_SRGB, UHDR_CG_BT_2100, hagc_bytes.data(),
+                                                hagc_bytes.size());
+  ASSERT_NE(no_cicp_icc, nullptr);
+  const std::vector<uint8_t> no_cicp_jpg =
+      encodeSolidYuv444Jpeg(kPqCode812Nits, no_cicp_icc->getData(), no_cicp_icc->getLength());
+  Color no_cicp_sdr{}, no_cicp_base{};
+  ASSERT_EQ(decodeCenterLinear(no_cicp_jpg, UHDR_CT_PQ, 1.0f, no_cicp_sdr).error_code,
+            UHDR_CODEC_OK);
+  ASSERT_EQ(decodeCenterLinear(no_cicp_jpg, UHDR_CT_PQ, 4.0f, no_cicp_base).error_code,
+            UHDR_CODEC_OK);
+  EXPECT_NEAR(no_cicp_sdr.r, 1.0f, 0.03f);
+  EXPECT_NEAR(no_cicp_base.r, kExpectedLin812, 0.08f);
+
+  // 3. Explicit unsupported CICP transfer (BT.709=1, BT.601=6) must fail closed rather than
+  //    silently decoding as sRGB.
+  for (uint8_t unsupported_tc : {uint8_t{1u}, uint8_t{6u}}) {
+    std::vector<uint8_t> mut_icc(
+        static_cast<const uint8_t*>(pq_icc->getData()),
+        static_cast<const uint8_t*>(pq_icc->getData()) + pq_icc->getLength());
+    bool patched = false;
+    for (size_t i = kICCIdentifierSize + sizeof(ICCHeader); i + 12 <= mut_icc.size(); ++i) {
+      if (std::memcmp(mut_icc.data() + i, "cicp", 4) == 0 && mut_icc[i + 4] == 0 &&
+          mut_icc[i + 5] == 0 && mut_icc[i + 6] == 0 && mut_icc[i + 7] == 0 &&
+          mut_icc[i + 9] == 16u) {
+        mut_icc[i + 9] = unsupported_tc;
+        patched = true;
+        break;
+      }
+    }
+    ASSERT_TRUE(patched);
+    const std::vector<uint8_t> bad_ct_jpg =
+        encodeSolidYuv444Jpeg(kPqCode812Nits, mut_icc.data(), mut_icc.size());
+    Color unused{};
+    EXPECT_EQ(decodeCenterLinear(bad_ct_jpg, UHDR_CT_UNSPECIFIED, 1.0f, unused).error_code,
+              UHDR_CODEC_UNSUPPORTED_FEATURE);
+  }
 }
 
 }  // namespace ultrahdr

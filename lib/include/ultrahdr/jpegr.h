@@ -388,6 +388,40 @@ class JpegR : public UltraHdr {
                                   jr_uncompressed_ptr yuv420_image_ptr,
                                   ultrahdr_transfer_function hdr_tf, jr_compressed_ptr dest,
                                   int quality);
+
+  uhdr_error_info_t encodeJPEGRImpl(uhdr_raw_image_t* hdr_intent, uhdr_compressed_image_t* dest,
+                                    int quality, uhdr_mem_block_t* exif,
+                                    uhdr_hagc_mode_t hagc_mode, const uhdr_mem_block_t* hagc);
+
+  uhdr_error_info_t encodeJPEGRImpl(uhdr_raw_image_t* hdr_intent, uhdr_raw_image_t* sdr_intent,
+                                    uhdr_compressed_image_t* dest, int quality,
+                                    uhdr_mem_block_t* exif, uhdr_hagc_mode_t hagc_mode,
+                                    const uhdr_mem_block_t* hagc);
+
+  uhdr_error_info_t encodeJPEGRImpl(uhdr_raw_image_t* hdr_intent, uhdr_raw_image_t* sdr_intent,
+                                    uhdr_compressed_image_t* sdr_intent_compressed,
+                                    uhdr_compressed_image_t* dest, uhdr_hagc_mode_t hagc_mode,
+                                    const uhdr_mem_block_t* hagc);
+
+  uhdr_error_info_t encodeJPEGRImpl(uhdr_raw_image_t* hdr_intent,
+                                    uhdr_compressed_image_t* sdr_intent_compressed,
+                                    uhdr_compressed_image_t* dest, uhdr_hagc_mode_t hagc_mode,
+                                    const uhdr_mem_block_t* hagc);
+
+  uhdr_error_info_t encodeJPEGRImpl(uhdr_compressed_image_t* base_img_compressed,
+                                    uhdr_compressed_image_t* gainmap_img_compressed,
+                                    uhdr_gainmap_metadata_ext_t* metadata,
+                                    uhdr_compressed_image_t* dest, uhdr_hagc_mode_t hagc_mode,
+                                    const uhdr_mem_block_t* hagc);
+
+  uhdr_error_info_t encodeJPEGRWithHagc(uhdr_compressed_image_t* base_img_compressed,
+                                        uhdr_compressed_image_t* gainmap_img_compressed,
+                                        uhdr_gainmap_metadata_ext_t* metadata,
+                                        uhdr_compressed_image_t* dest,
+                                        const uint8_t* precomputed_hagc = nullptr,
+                                        size_t precomputed_hagc_size = 0);
+
+  friend struct JpegRApiAccess;
 };
 
 }  // namespace ultrahdr

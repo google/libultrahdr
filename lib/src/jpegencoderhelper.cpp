@@ -143,6 +143,8 @@ uhdr_error_info_t JpegEncoderHelper::encode(const uint8_t* planes[3], const unsi
     return status;
   }
   std::vector<int>& factors = sample_factors.find(format)->second;
+  // Declared before setjmp so any libjpeg error_exit longjmp destroys it cleanly.
+  std::vector<JOCTET> icc_chunk;
 
   cinfo.err = jpeg_std_error(&myerr);
   myerr.error_exit = jpegrerror_exit;
@@ -200,7 +202,48 @@ uhdr_error_info_t JpegEncoderHelper::encode(const uint8_t* planes[3], const unsi
     // start compress
     jpeg_start_compress(&cinfo, TRUE);
     if (iccBuffer != nullptr && iccSize > 0) {
-      jpeg_write_marker(&cinfo, JPEG_APP0 + 2, static_cast<const JOCTET*>(iccBuffer), iccSize);
+      constexpr size_t kMaxApp2Payload = 65533;
+      constexpr size_t kIccSigLen = 12;     // "ICC_PROFILE\0"
+      constexpr size_t kIccHeaderLen = 14;  // "ICC_PROFILE\0" + seq + total
+      constexpr size_t kMaxChunkPayload = kMaxApp2Payload - kIccHeaderLen;
+      constexpr size_t kMaxChunks = 255;
+      if (iccSize <= kMaxApp2Payload) {
+        jpeg_write_marker(&cinfo, JPEG_APP0 + 2, static_cast<const JOCTET*>(iccBuffer), iccSize);
+      } else {
+        const uint8_t* icc_bytes = static_cast<const uint8_t*>(iccBuffer);
+        if (iccSize <= kIccHeaderLen || memcmp(icc_bytes, "ICC_PROFILE\0", kIccSigLen) != 0) {
+          status.error_code = UHDR_CODEC_ERROR;
+          status.has_detail = 1;
+          snprintf(status.detail, sizeof status.detail,
+                   "oversized ICC segment (%zu bytes) is missing ICC_PROFILE header", iccSize);
+          jpeg_destroy_compress(&cinfo);
+          return status;
+        }
+        const uint8_t* raw_icc = icc_bytes + kIccHeaderLen;
+        const size_t raw_len = iccSize - kIccHeaderLen;
+        if (raw_len > kMaxChunks * kMaxChunkPayload) {
+          status.error_code = UHDR_CODEC_ERROR;
+          status.has_detail = 1;
+          snprintf(status.detail, sizeof status.detail,
+                   "ICC profile size %zu exceeds max multi-chunk APP2 payload (%zu bytes)",
+                   raw_len, kMaxChunks * kMaxChunkPayload);
+          jpeg_destroy_compress(&cinfo);
+          return status;
+        }
+        const size_t num_chunks = (raw_len + kMaxChunkPayload - 1) / kMaxChunkPayload;
+        for (size_t c = 0; c < num_chunks; ++c) {
+          const size_t offset = c * kMaxChunkPayload;
+          const size_t chunk_len =
+              (raw_len - offset > kMaxChunkPayload) ? kMaxChunkPayload : (raw_len - offset);
+          icc_chunk.resize(kIccHeaderLen + chunk_len);
+          memcpy(icc_chunk.data(), "ICC_PROFILE\0", kIccSigLen);
+          icc_chunk[kIccSigLen] = static_cast<JOCTET>(c + 1);
+          icc_chunk[kIccSigLen + 1] = static_cast<JOCTET>(num_chunks);
+          memcpy(icc_chunk.data() + kIccHeaderLen, raw_icc + offset, chunk_len);
+          jpeg_write_marker(&cinfo, JPEG_APP0 + 2, icc_chunk.data(),
+                            static_cast<unsigned int>(icc_chunk.size()));
+        }
+      }
     }
     if (isGainMapImg) {
       char comment[255];
