@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <vector>
 
 #include "ultrahdr_api.h"
 #include "ultrahdr/ultrahdrcommon.h"
@@ -220,31 +221,24 @@ inline float halfToFloat(uint16_t bits) {
 // Use Shepard's method for inverse distance weighting. For more information:
 // en.wikipedia.org/wiki/Inverse_distance_weighting#Shepard's_method
 struct ShepardsIDW {
-  ShepardsIDW(int mapScaleFactor) : mMapScaleFactor{mapScaleFactor} {
-    const int size = mMapScaleFactor * mMapScaleFactor * 4;
-    mWeights = new float[size];
-    mWeightsNR = new float[size];
-    mWeightsNB = new float[size];
-    mWeightsC = new float[size];
-    fillShepardsIDW(mWeights, 1, 1);
-    fillShepardsIDW(mWeightsNR, 0, 1);
-    fillShepardsIDW(mWeightsNB, 1, 0);
-    fillShepardsIDW(mWeightsC, 0, 0);
-  }
-
-  ~ShepardsIDW() {
-    delete[] mWeights;
-    delete[] mWeightsNR;
-    delete[] mWeightsNB;
-    delete[] mWeightsC;
+  ShepardsIDW(int mapScaleFactor) : mMapScaleFactor{mapScaleFactor < 1 ? 1 : mapScaleFactor} {
+    const size_t size = static_cast<size_t>(mMapScaleFactor) * mMapScaleFactor * 4;
+    mWeights.resize(size);
+    mWeightsNR.resize(size);
+    mWeightsNB.resize(size);
+    mWeightsC.resize(size);
+    fillShepardsIDW(mWeights.data(), 1, 1);
+    fillShepardsIDW(mWeightsNR.data(), 0, 1);
+    fillShepardsIDW(mWeightsNB.data(), 1, 0);
+    fillShepardsIDW(mWeightsC.data(), 0, 0);
   }
 
   int mMapScaleFactor;
   // curr, right, bottom, bottom-right are used during interpolation. hence table weight size is 4.
-  float* mWeights;    // default
-  float* mWeightsNR;  // no right
-  float* mWeightsNB;  // no bottom
-  float* mWeightsC;   // no right & bottom
+  std::vector<float> mWeights;    // default
+  std::vector<float> mWeightsNR;  // no right
+  std::vector<float> mWeightsNB;  // no bottom
+  std::vector<float> mWeightsC;   // no right & bottom
 
   float euclideanDistance(float x1, float x2, float y1, float y2);
   void fillShepardsIDW(float* weights, int incR, int incB);
