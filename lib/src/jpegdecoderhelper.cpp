@@ -525,9 +525,10 @@ uhdr_error_info_t JpegDecoderHelper::decodeToCSYCbCr(jpeg_decompress_struct* cin
   size_t alignedPlaneWidth[kMaxNumComponents]{};
   JSAMPARRAY subImage[kMaxNumComponents];
 
-  for (int i = 0, plane_offset = 0; i < cinfo->num_components; i++) {
+  size_t plane_offset = 0;
+  for (int i = 0; i < cinfo->num_components; i++) {
     planes[i] = dest + plane_offset;
-    plane_offset += mPlaneHStride[i] * mPlaneVStride[i];
+    plane_offset += static_cast<size_t>(mPlaneHStride[i]) * mPlaneVStride[i];
     alignedPlaneWidth[i] = ALIGNM(mPlaneHStride[i], DCTSIZE);
     if (mPlaneHStride[i] != alignedPlaneWidth[i]) {
       mPlanesMCURow[i] = std::make_unique<uint8_t[]>(alignedPlaneWidth[i] * DCTSIZE *

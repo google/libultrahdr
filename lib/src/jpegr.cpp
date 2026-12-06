@@ -1728,20 +1728,32 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
 
   float map_scale_factor = (float)sdr_intent->w / gainmap_img->w;
   int map_scale_factor_rnd = (std::max)(1, (int)std::roundf(map_scale_factor));
-
-  // Table will only be used when map scale factor is integer.
-  ShepardsIDW idwTable(map_scale_factor_rnd);
+  // Bound the precomputed Shepard's IDW LUT to avoid excessive or overflowing allocations on
+  // extreme primary-to-gainmap aspect/dimension ratios; larger factors use O(1)-memory sampling.
+  constexpr int kMaxIdwTableScaleFactor = 256;
+  const bool use_idw_table = map_scale_factor == floorf(map_scale_factor) &&
+                             map_scale_factor_rnd >= 1 &&
+                             map_scale_factor_rnd <= kMaxIdwTableScaleFactor;
+  std::unique_ptr<ShepardsIDW> idwTable =
+      use_idw_table ? std::make_unique<ShepardsIDW>(map_scale_factor_rnd) : nullptr;
   float display_boost = (std::min)(max_display_boost, gainmap_metadata->hdr_capacity_max);
 
   float gainmap_weight;
-  if (display_boost != gainmap_metadata->hdr_capacity_max) {
-    gainmap_weight =
-        (log2(display_boost) - log2(gainmap_metadata->hdr_capacity_min)) /
-        (log2(gainmap_metadata->hdr_capacity_max) - log2(gainmap_metadata->hdr_capacity_min));
-    // avoid extrapolating the gain map to fill the displayable range
-    gainmap_weight = CLIP3(gainmap_weight, 0.0f, 1.0f);
-  } else {
+  if (display_boost >= gainmap_metadata->hdr_capacity_max) {
     gainmap_weight = 1.0f;
+  } else if (display_boost <= gainmap_metadata->hdr_capacity_min ||
+             gainmap_metadata->hdr_capacity_max <= gainmap_metadata->hdr_capacity_min) {
+    gainmap_weight = 0.0f;
+  } else {
+    const float log2_min = log2(gainmap_metadata->hdr_capacity_min);
+    const float denom = log2(gainmap_metadata->hdr_capacity_max) - log2_min;
+    if (denom > 0.0f) {
+      gainmap_weight = (log2(display_boost) - log2_min) / denom;
+      // avoid extrapolating the gain map to fill the displayable range
+      gainmap_weight = std::isfinite(gainmap_weight) ? CLIP3(gainmap_weight, 0.0f, 1.0f) : 0.0f;
+    } else {
+      gainmap_weight = 0.0f;
+    }
   }
   GainLUT gainLUT(gainmap_metadata, gainmap_weight);
 
@@ -1756,9 +1768,9 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
   }
 
   JobQueue jobQueue;
-  std::function<void()> applyRecMap = [sdr_intent, gainmap_img, dest, &jobQueue, &idwTable,
-                                       output_ct, &gainLUT, gainmap_metadata, hdrGamutConversionFn,
-                                       sdrGamutConversionFn,
+  std::function<void()> applyRecMap = [sdr_intent, gainmap_img, dest, &jobQueue,
+                                       idwTablePtr = idwTable.get(), output_ct, &gainLUT,
+                                       gainmap_metadata, hdrGamutConversionFn, sdrGamutConversionFn,
 #if !USE_APPLY_GAIN_LUT
                                        gainmap_weight,
 #endif
@@ -1789,10 +1801,10 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
           if (gainmap_img->fmt == UHDR_IMG_FMT_8bppYCbCr400) {
             float gain;
 
-            if (map_scale_factor != floorf(map_scale_factor)) {
+            if (idwTablePtr == nullptr) {
               gain = sampleMap(gainmap_img, map_scale_factor, x, y);
             } else {
-              gain = sampleMap(gainmap_img, map_scale_factor, x, y, idwTable);
+              gain = sampleMap(gainmap_img, map_scale_factor, x, y, *idwTablePtr);
             }
 
 #if USE_APPLY_GAIN_LUT
@@ -1803,11 +1815,11 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
           } else {
             Color gain;
 
-            if (map_scale_factor != floorf(map_scale_factor)) {
+            if (idwTablePtr == nullptr) {
               gain = sampleMap3Channel(gainmap_img, map_scale_factor, x, y,
                                        gainmap_img->fmt == UHDR_IMG_FMT_32bppRGBA8888);
             } else {
-              gain = sampleMap3Channel(gainmap_img, map_scale_factor, x, y, idwTable,
+              gain = sampleMap3Channel(gainmap_img, map_scale_factor, x, y, *idwTablePtr,
                                        gainmap_img->fmt == UHDR_IMG_FMT_32bppRGBA8888);
             }
 
@@ -2693,7 +2705,7 @@ status_t JpegR::encodeJPEGR(jr_uncompressed_ptr p010_image_ptr,
   sdrRawImg.planes[UHDR_PLANE_U] = yuv420_image.chroma_data;
   sdrRawImg.stride[UHDR_PLANE_U] = yuv420_image.chroma_stride;
   uint8_t* data = reinterpret_cast<uint8_t*>(yuv420_image.chroma_data);
-  data += (yuv420_image.height * yuv420_image.chroma_stride) / 2;
+  data += (static_cast<size_t>(yuv420_image.height) * yuv420_image.chroma_stride) / 2;
   sdrRawImg.planes[UHDR_PLANE_V] = data;
   sdrRawImg.stride[UHDR_PLANE_V] = yuv420_image.chroma_stride;
   auto sdr_intent = convert_raw_input_to_ycbcr(&sdrRawImg);
@@ -2779,7 +2791,7 @@ status_t JpegR::encodeJPEGR(jr_uncompressed_ptr p010_image_ptr,
   sdrRawImg.planes[UHDR_PLANE_U] = yuv420_image.chroma_data;
   sdrRawImg.stride[UHDR_PLANE_U] = yuv420_image.chroma_stride;
   uint8_t* data = reinterpret_cast<uint8_t*>(yuv420_image.chroma_data);
-  data += (yuv420_image.height * yuv420_image.chroma_stride) / 2;
+  data += (static_cast<size_t>(yuv420_image.height) * yuv420_image.chroma_stride) / 2;
   sdrRawImg.planes[UHDR_PLANE_V] = data;
   sdrRawImg.stride[UHDR_PLANE_V] = yuv420_image.chroma_stride;
   auto sdr_intent = convert_raw_input_to_ycbcr(&sdrRawImg);

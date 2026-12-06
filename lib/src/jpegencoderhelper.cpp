@@ -211,8 +211,8 @@ uhdr_error_info_t JpegEncoderHelper::encode(const uint8_t* planes[3], const unsi
     }
     if (format == UHDR_IMG_FMT_24bppRGB888) {
       while (cinfo.next_scanline < cinfo.image_height) {
-        JSAMPROW row_pointer[]{
-            const_cast<JSAMPROW>(&planes[0][cinfo.next_scanline * strides[0] * 3])};
+        JSAMPROW row_pointer[]{const_cast<JSAMPROW>(
+            &planes[0][static_cast<size_t>(cinfo.next_scanline) * strides[0] * 3])};
         JDIMENSION processed = jpeg_write_scanlines(&cinfo, row_pointer, 1);
         if (1 != processed) {
           status.error_code = UHDR_CODEC_ERROR;

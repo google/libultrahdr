@@ -13,6 +13,7 @@
 
 #include <array>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 #include "ultrahdr/gainmapmath.h"
@@ -2143,6 +2144,26 @@ TEST_F(GainMapMathTest, AffineMapGainClampsBeforeGamma) {
   EXPECT_EQ(affineMapGain(mid_boost, min_boost, max_boost, 0.5f), 180);
   EXPECT_EQ(affineMapGain(mid_boost, min_boost, max_boost, 1.0f), 128);
   EXPECT_EQ(affineMapGain(mid_boost, min_boost, max_boost, 2.0f), 64);
+}
+
+TEST_F(GainMapMathTest, ShepardsIDWClampsInvalidScaleAndSupportsSafeCopy) {
+  // Zero and negative scale factors must clamp safely without zero/negative allocations.
+  ShepardsIDW idw_zero(0);
+  EXPECT_EQ(idw_zero.mMapScaleFactor, 1);
+  EXPECT_FLOAT_EQ(idw_zero.mWeights[0], 1.0f);
+
+  ShepardsIDW idw_neg(-4);
+  EXPECT_EQ(idw_neg.mMapScaleFactor, 1);
+  EXPECT_FLOAT_EQ(idw_neg.mWeights[0], 1.0f);
+
+  // Rule-of-Zero copy and move ownership must be safe under ASan (no double-free).
+  ShepardsIDW idw_copy(idw_zero);
+  EXPECT_EQ(idw_copy.mMapScaleFactor, 1);
+  EXPECT_FLOAT_EQ(idw_copy.mWeights[0], 1.0f);
+
+  ShepardsIDW idw_move(std::move(idw_copy));
+  EXPECT_EQ(idw_move.mMapScaleFactor, 1);
+  EXPECT_FLOAT_EQ(idw_move.mWeights[0], 1.0f);
 }
 
 }  // namespace ultrahdr
