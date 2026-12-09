@@ -1200,7 +1200,8 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
   // Check if EXIF package presents in the JPEG input.
   // If so, extract and remove the EXIF package.
   JpegDecoderHelper decoder;
-  UHDR_ERR_CHECK(decoder.parseImage(sdr_intent_compressed->data, sdr_intent_compressed->data_sz));
+  UHDR_ERR_CHECK(decoder.parseImage(sdr_intent_compressed->data, sdr_intent_compressed->data_sz,
+                                    /*primary_xmp=*/pXmp == nullptr));
 
   uhdr_mem_block_t exif_from_jpg;
   exif_from_jpg.data = nullptr;
@@ -1595,7 +1596,8 @@ uhdr_error_info_t JpegR::getJPEGRInfo(uhdr_compressed_image_t* uhdr_compressed_i
                                                require_mpf_association))
 
   UHDR_ERR_CHECK(parseJpegInfo(&primary_image, uhdr_image_info->primaryImgInfo,
-                               &uhdr_image_info->width, &uhdr_image_info->height, copy_image_data))
+                               &uhdr_image_info->width, &uhdr_image_info->height, copy_image_data,
+                               /*primary_xmp=*/true))
   if (uhdr_image_info->gainmapImgInfo != nullptr) {
     UHDR_ERR_CHECK(
         parseJpegInfo(&gainmap, uhdr_image_info->gainmapImgInfo, nullptr, nullptr, copy_image_data))
@@ -2222,9 +2224,9 @@ uhdr_error_info_t JpegR::extractPrimaryImageAndGainMap(uhdr_compressed_image_t* 
 
 uhdr_error_info_t JpegR::parseJpegInfo(uhdr_compressed_image_t* jpeg_image, j_info_ptr image_info,
                                        unsigned int* img_width, unsigned int* img_height,
-                                       bool copy_image_data) {
+                                       bool copy_image_data, bool primary_xmp) {
   JpegDecoderHelper jpeg_dec_obj;
-  UHDR_ERR_CHECK(jpeg_dec_obj.parseImage(jpeg_image->data, jpeg_image->data_sz))
+  UHDR_ERR_CHECK(jpeg_dec_obj.parseImage(jpeg_image->data, jpeg_image->data_sz, primary_xmp))
   unsigned int imgWidth, imgHeight, numComponents;
   imgWidth = jpeg_dec_obj.getDecompressedImageWidth();
   imgHeight = jpeg_dec_obj.getDecompressedImageHeight();

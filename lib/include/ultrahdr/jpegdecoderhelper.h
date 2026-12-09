@@ -36,6 +36,7 @@ namespace ultrahdr {
 /*!\brief List of supported operations */
 typedef enum {
   PARSE_STREAM = (1 << 0),   /**< Parse jpeg header, APPn markers (Exif, Icc, Xmp, Iso) */
+  PARSE_PRIMARY = (1 << 1),  /**< Parse a primary JPEG, combining complementary XMP packets */
   DECODE_STREAM = (1 << 16), /**< Single channel images are decoded to Grayscale format and multi
                                 channel images are decoded to RGB format */
   DECODE_TO_YCBCR_CS = (1 << 17), /**< Decode image to YCbCr Color Space  */
@@ -69,8 +70,8 @@ class JpegDecoderHelper {
    *
    * \return uhdr_error_info_t #UHDR_CODEC_OK if operation succeeds, uhdr_codec_err_t otherwise.
    */
-  uhdr_error_info_t parseImage(const void* image, size_t length) {
-    return decompressImage(image, length, PARSE_STREAM);
+  uhdr_error_info_t parseImage(const void* image, size_t length, bool primary_xmp = false) {
+    return decompressImage(image, length, primary_xmp ? PARSE_PRIMARY : PARSE_STREAM);
   }
 
   /*! Below public methods are only effective if a call to decompressImage() is made and it returned

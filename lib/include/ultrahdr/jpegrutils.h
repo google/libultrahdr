@@ -187,6 +187,12 @@ bool getExtendedXmpGuidFromXmp(const std::string& xmp_data, std::string* guid);
 bool replaceExtendedXmpGuidInXmp(const std::string& xmp_data, const std::string& new_guid,
                                  std::string* rewritten_xmp);
 
+// A linked descriptive packet must contain only RDF descriptions that the merger can move.
+bool resolveLinkedPrimaryXmp(const std::string& standard, const std::string& extension,
+                             std::string* resolved);
+// Combine one structural and one descriptive primary packet, preserving both on read.
+bool mergePrimaryXmpPair(const std::string& first, const std::string& second, std::string* output);
+
 /* Merges user RDF descriptions from a standard XMP packet (removing xmpNote:HasExtendedXMP and
  * encoder-generated gain-map properties) into a linked Extended XMP packet so user properties
  * split across Standard and Extended XMP packets are both preserved. */

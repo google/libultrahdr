@@ -2215,6 +2215,72 @@ TEST_F(UltraHdrApiTest, ExtendedXmpElementLinkIsUpdatedAndRemovedByNamespace) {
   EXPECT_NE(removed.find("dc:title=\"Keep this title\""), std::string::npos);
 }
 
+TEST_F(UltraHdrApiTest, PhotoshopPrimaryXmpSurvivesProbeAndApi4InBothOrders) {
+  const std::string open =
+      R"(<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" )";
+  const std::string close = "/></rdf:RDF></x:xmpmeta>";
+  const std::string rights = R"(dc:rights="Synthetic rights")";
+  const std::string version = R"(gm:Version="1.0")";
+  const std::string descriptive =
+      open + R"(xmlns:dc="http://purl.org/dc/elements/1.1/" )" + rights + close;
+  const std::string structural =
+      open + R"(xmlns:gm="http://ns.adobe.com/hdr-gain-map/1.0/" )" + version + close;
+  const std::string signature = "http://ns.adobe.com/xap/1.0/";
+  // Reserve enough space to replace the primary XMP without moving either MPF image.
+  std::string seed_xml = descriptive;
+  seed_xml.insert(seed_xml.find("Synthetic rights"), 2048, 'x');
+  uhdr_mem_block_t seed_block{seed_xml.data(), seed_xml.size(), seed_xml.size()};
+  auto metadata = makeTestGainmapMetadata();
+  JpegXmpRoundTrip seed;
+  ASSERT_TRUE(
+      encodeAndProbeJpegXmp(&mSdrCompressed, &mSdrCompressed, &metadata, &seed_block, seed));
+  auto* stream = uhdr_get_encoded_stream(seed.encoder.get());
+  const auto* bytes = static_cast<const uint8_t*>(stream->data);
+  const std::vector<uint8_t> original(bytes, bytes + stream->data_sz);
+  const auto segments = findApp1Segments(original, signature);
+  ASSERT_EQ(segments.size(), 1u);
+  const auto& segment = segments.front();
+  const size_t overhead = 4 + signature.size() + 1;
+  ASSERT_GE(segment.end - segment.begin, 2 * overhead + descriptive.size() + structural.size());
+
+  auto app1 = [&](const std::string& xml, size_t size) {
+    std::string marker{char(0xff), char(0xe1), char((size - 2) >> 8), char(size - 2)};
+    marker.append(signature.c_str(), signature.size() + 1);
+    marker.append(xml);
+    marker.resize(size, ' ');
+    return marker;
+  };
+  const auto structure = app1(structural, overhead + structural.size());
+  const auto description = app1(descriptive, segment.end - segment.begin - structure.size());
+  for (bool structural_first : {true, false}) {
+    SCOPED_TRACE(structural_first);
+    auto jpeg = original;
+    const auto pair = structural_first ? structure + description : description + structure;
+    std::copy(pair.begin(), pair.end(), jpeg.begin() + segment.begin);
+
+    uhdr_compressed_image_t input = *stream;
+    input.data = jpeg.data();
+    auto decoder = makeDecoder();
+    ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_probe(decoder.get()).error_code, UHDR_CODEC_OK);
+    const auto packet = getXmpPacket(uhdr_dec_get_xmp(decoder.get()));
+    EXPECT_NE(packet.find(rights), std::string::npos);
+    EXPECT_NE(packet.find(version), std::string::npos);
+
+    const auto* base = uhdr_dec_get_base_image(decoder.get());
+    const auto* map = uhdr_dec_get_gainmap_image(decoder.get());
+    ASSERT_NE(base, nullptr);
+    ASSERT_NE(map, nullptr);
+    uhdr_compressed_image_t base_image{base->data, base->data_sz, base->capacity,
+                                       UHDR_CG_BT_709, UHDR_CT_SRGB, UHDR_CR_FULL_RANGE};
+    uhdr_compressed_image_t map_image{map->data, map->data_sz, map->capacity, UHDR_CG_UNSPECIFIED,
+                                      UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
+    JpegXmpRoundTrip output;
+    ASSERT_TRUE(encodeAndProbeJpegXmp(&base_image, &map_image, &metadata, nullptr, output));
+    EXPECT_NE(getXmpPacket(uhdr_dec_get_xmp(output.decoder.get())).find(rights), std::string::npos);
+  }
+}
+
 TEST_F(UltraHdrApiTest, SplitStandardAndExtendedXmpPreservesBothOnProbeAndApi4Reencode) {
   const std::string std_title = "Standard title payload " + std::string(40000, 'S');
   const std::string ext_desc = "Extended description payload " + std::string(40000, 'E');

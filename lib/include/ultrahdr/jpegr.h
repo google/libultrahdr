@@ -354,7 +354,8 @@ class JpegR : public UltraHdr {
    */
   uhdr_error_info_t parseJpegInfo(uhdr_compressed_image_t* jpeg_image, j_info_ptr image_info,
                                   unsigned int* img_width = nullptr,
-                                  unsigned int* img_height = nullptr, bool copy_image_data = true);
+                                  unsigned int* img_height = nullptr, bool copy_image_data = true,
+                                  bool primary_xmp = false);
 
   /*!\brief This method takes compressed sdr intent, compressed gainmap coefficient, gainmap
    * metadata and creates a ultrahdr image. This is done by first generating XMP packet from gainmap
