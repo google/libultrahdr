@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "ultrahdr_api.h"
+#include "ultrahdr/agtm.h"
 #include "ultrahdr/ultrahdrcommon.h"
 #include "ultrahdr/gainmapmath.h"
 #include "ultrahdr/editorhelper.h"
@@ -1501,6 +1502,48 @@ uhdr_error_info_t uhdr_enc_set_output_format(uhdr_codec_private_t* enc, uhdr_cod
   handle->m_output_format = media_type;
 
   return status;
+}
+
+uhdr_error_info_t uhdr_create_icc_with_hagc(uhdr_color_transfer_t ct, uhdr_color_gamut_t cg,
+                                            const uhdr_mem_block_t* hagc,
+                                            uhdr_mem_block_t* out_icc) {
+  uhdr_error_info_t status = g_no_error;
+  if (hagc == nullptr || hagc->data == nullptr || hagc->capacity < hagc->data_sz) {
+    return ultrahdr::validateHagcMemBlock(hagc);
+  }
+  if (out_icc == nullptr) {
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail, "received nullptr for out_icc descriptor");
+    return status;
+  }
+  if (out_icc->data == nullptr && out_icc->capacity != 0) {
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "out_icc->capacity (%zu) must be 0 when out_icc->data is nullptr", out_icc->capacity);
+    return status;
+  }
+
+  std::vector<uint8_t> raw_icc;
+  status = ultrahdr::encodeRawIccProfileWithEncodedHagc(ct, cg, hagc->data, hagc->data_sz, raw_icc);
+  if (status.error_code != UHDR_CODEC_OK) return status;
+
+  out_icc->data_sz = raw_icc.size();
+  if (out_icc->data == nullptr) {
+    return g_no_error;
+  }
+  if (out_icc->capacity < raw_icc.size()) {
+    status.error_code = UHDR_CODEC_MEM_ERROR;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "out_icc buffer capacity %zu is smaller than required ICC profile size %zu",
+             out_icc->capacity, raw_icc.size());
+    return status;
+  }
+
+  memcpy(out_icc->data, raw_icc.data(), raw_icc.size());
+  return g_no_error;
 }
 
 uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
