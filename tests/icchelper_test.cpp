@@ -10,6 +10,8 @@
 
 #include <gtest/gtest.h>
 
+#include <map>
+
 #include "ultrahdr/icc.h"
 
 namespace ultrahdr {
@@ -49,6 +51,70 @@ TEST_F(IccHelperTest, iccWriteThenRead) {
   ASSERT_NE(iccBt2100->getData(), nullptr);
   EXPECT_EQ(IccHelper::readIccColorGamut(iccBt2100->getData(), iccBt2100->getLength()),
             UHDR_CG_BT_2100);
+}
+
+TEST_F(IccHelperTest, displayP3NeedsP3PrimariesAndSrgbCurves) {
+  auto recognizes = [](uhdr_color_transfer_t transfer, uhdr_color_gamut_t gamut) {
+    auto icc = IccHelper::writeIccProfile(transfer, gamut);
+    const auto* raw = static_cast<const uint8_t*>(icc->getData()) + kICCIdentifierSize;
+    return IccHelper::isDisplayP3Profile(raw, icc->getLength() - kICCIdentifierSize);
+  };
+  EXPECT_TRUE(recognizes(UHDR_CT_SRGB, UHDR_CG_DISPLAY_P3));
+  EXPECT_FALSE(recognizes(UHDR_CT_LINEAR, UHDR_CG_DISPLAY_P3));
+  EXPECT_FALSE(recognizes(UHDR_CT_SRGB, UHDR_CG_BT_709));
+}
+
+TEST_F(IccHelperTest, displayP3WithSharedType3Curve) {
+  auto icc = IccHelper::writeIccProfile(UHDR_CT_SRGB, UHDR_CG_DISPLAY_P3);
+  auto* raw = static_cast<uint8_t*>(icc->getData()) + kICCIdentifierSize;
+  const size_t size = icc->getLength() - kICCIdentifierSize;
+  auto read32 = [](const uint8_t* p) {
+    uint32_t value;
+    memcpy(&value, p, sizeof(value));
+    return Endian_SwapBE32(value);
+  };
+  auto write32 = [](uint8_t* p, uint32_t value) {
+    value = Endian_SwapBE32(value);
+    memcpy(p, &value, sizeof(value));
+  };
+  // Append a type 3 curve for all three channels, keeping the writer's original
+  // green curve available for the single-channel mismatch below.
+  std::vector<uint8_t> profile(raw, raw + size);
+  profile.resize(size + 32);
+  write32(profile.data(), profile.size());
+  ASSERT_GE(size, kICCHeaderSize);
+  const uint32_t count = read32(raw + 128);
+  ASSERT_LE(count, (size - kICCHeaderSize) / kICCTagTableEntrySize);
+  std::map<uint32_t, uint8_t*> tags;
+  for (uint32_t i = 0; i < count; ++i) {
+    auto* entry = profile.data() + kICCHeaderSize + i * kICCTagTableEntrySize;
+    tags.emplace(read32(entry), entry);
+  }
+  for (auto tag : {kTAG_rTRC, kTAG_gTRC, kTAG_bTRC, kTAG_desc}) ASSERT_TRUE(tags.count(tag));
+  auto* green = tags.at(kTAG_gTRC);
+  const uint32_t originalGreen = read32(green + 4);
+  ASSERT_EQ(read32(green + 8), 40u);
+  ASSERT_LE(originalGreen, size - 40);
+  memcpy(profile.data() + size, raw + originalGreen, 32);
+  write32(profile.data() + size + 8, 0x30000);
+  for (auto tag : {kTAG_rTRC, kTAG_gTRC, kTAG_bTRC}) {
+    write32(tags.at(tag) + 4, size);
+    write32(tags.at(tag) + 8, 32);
+  }
+  auto recognizes = [&] { return IccHelper::isDisplayP3Profile(profile.data(), profile.size()); };
+  EXPECT_TRUE(recognizes());
+  EXPECT_FALSE(IccHelper::isDisplayP3Profile(profile.data(), profile.size() - 1));
+
+  write32(tags.at(kTAG_desc), kTAG_A2B0);
+  EXPECT_FALSE(recognizes());
+  write32(tags.at(kTAG_desc), kTAG_desc);
+
+  write32(green + 4, profile.size());
+  EXPECT_FALSE(recognizes());
+  write32(green + 4, originalGreen);
+  write32(green + 8, 40);
+  write32(profile.data() + originalGreen + 12, float_round_to_fixed(2.2f));
+  EXPECT_FALSE(recognizes());
 }
 
 TEST_F(IccHelperTest, iccEndianness) {

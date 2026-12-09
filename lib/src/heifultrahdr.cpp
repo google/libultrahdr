@@ -733,6 +733,7 @@ uhdr_error_info_t HeifUltraHdr::decodeHeicUltraHdr(uhdr_compressed_image_t* uhdr
   std::unique_ptr<uhdr_raw_image_ext_t> sdr_intent, gainmap;
   heif_context* ctx = nullptr;
   heif_error nclx_err;
+  bool has_p3_icc = false;
   uhdr_color_gamut_t sdr_cg = UHDR_CG_BT_709;
   uhdr_color_transfer_t sdr_ct = UHDR_CT_SRGB;
   uhdr_color_range_t sdr_range = UHDR_CR_FULL_RANGE;
@@ -760,6 +761,14 @@ uhdr_error_info_t HeifUltraHdr::decodeHeicUltraHdr(uhdr_compressed_image_t* uhdr
       heif_decode_image(base_handle, &sdr_image, out_colorspace, out_chroma, decoding_options))
   nclx_err = heif_image_handle_get_nclx_color_profile(base_handle, &nclx);
   if (nclx_err.code != heif_error_Ok) {
+    // Decoded-image NCLX can contain codec defaults even for an ICC-tagged primary.
+    const size_t size = heif_image_handle_get_raw_color_profile_size(base_handle);
+    if (size > 0 && size <= 64 * 1024) {
+      std::vector<uint8_t> profile(size);
+      has_p3_icc = heif_image_handle_get_raw_color_profile(base_handle, profile.data()).code ==
+                       heif_error_Ok &&
+                   IccHelper::isDisplayP3Profile(profile.data(), size);
+    }
     nclx_err = heif_image_get_nclx_color_profile(sdr_image, &nclx);
   }
   HEIF_ERR_CHECK(map_heif_chroma_vars_to_fmt(out_colorspace, out_chroma, fmt))
@@ -772,6 +781,10 @@ uhdr_error_info_t HeifUltraHdr::decodeHeicUltraHdr(uhdr_compressed_image_t* uhdr
   sdr_range = (nclx_err.code == heif_error_Ok && nclx != nullptr)
                   ? (nclx->full_range_flag ? UHDR_CR_FULL_RANGE : UHDR_CR_LIMITED_RANGE)
                   : UHDR_CR_FULL_RANGE;
+  if (has_p3_icc) {
+    sdr_cg = UHDR_CG_DISPLAY_P3;
+    sdr_ct = UHDR_CT_SRGB;
+  }
   sdr_intent = std::make_unique<uhdr_raw_image_ext_t>(
       fmt, sdr_cg, sdr_ct, sdr_range, sdr_width, sdr_height, 64);
   if (nclx) {
