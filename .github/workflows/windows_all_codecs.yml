@@ -1,0 +1,186 @@
+name: Windows all image codecs
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/windows_all_codecs.yml"
+      - "vcpkg.json"
+      - "cmake/vcpkg-overlays/libheif/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}\vcpkg
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}\vcpkg-cache,readwrite
+      VCPKG_OVERLAY_PORTS: ${{ github.workspace }}\cmake\vcpkg-overlays
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Restore vcpkg
+        id: vcpkg-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            vcpkg
+            vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-overlays/libheif/**') }}
+
+      - name: Bootstrap pinned vcpkg
+        shell: pwsh
+        run: |
+          git config --global --add safe.directory "$(Resolve-Path .\vcpkg -ErrorAction SilentlyContinue)"
+          if (Test-Path "vcpkg\.git") {
+            git -C vcpkg fetch --depth 1 origin c36b16e186507d561b18f6034d98639ec123cfda
+            git -C vcpkg checkout --detach FETCH_HEAD
+          } else {
+            if (Test-Path "vcpkg") { Remove-Item "vcpkg" -Recurse -Force }
+            git init vcpkg
+            git -C vcpkg remote add origin https://github.com/microsoft/vcpkg.git
+            git -C vcpkg fetch --depth 1 origin c36b16e186507d561b18f6034d98639ec123cfda
+            git -C vcpkg checkout --detach FETCH_HEAD
+          }
+          .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+
+      - name: Install codec dependencies
+        shell: pwsh
+        run: |
+          if (Test-Path "vcpkg_installed") { Remove-Item "vcpkg_installed" -Recurse -Force }
+          .\vcpkg\vcpkg.exe install `
+            --triplet x64-windows `
+            --x-install-root="$PWD\vcpkg_installed"
+
+      - name: Configure libultrahdr
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DVCPKG_MANIFEST_INSTALL=OFF `
+            -DVCPKG_INSTALLED_DIR="$PWD\vcpkg_installed" `
+            -DBUILD_SHARED_LIBS=ON `
+            -DUHDR_BUILD_DEPS=OFF `
+            -DUHDR_ENABLE_HEIF=ON `
+            -DUHDR_BUILD_EXAMPLES=ON `
+            -DUHDR_BUILD_TESTS=OFF `
+            -DUHDR_ENABLE_INSTALL=ON
+
+      - name: Build Release
+        shell: pwsh
+        run: cmake --build build --config Release --parallel
+
+      - name: Verify linked codecs
+        shell: pwsh
+        run: |
+          $cacheFile = Get-ChildItem build -Filter CMakeCache.txt -Recurse | Select-Object -First 1
+          if (-not $cacheFile) {
+            throw "CMake configure output was not found."
+          }
+          $cache = Get-Content $cacheFile.FullName -Raw
+          if ($cache -notmatch "LIBHEIF_HAS_GAIN_MAP:INTERNAL=1") {
+            throw "libheif was found without the required ISO 21496-1 gain map API."
+          }
+          $buildLogs = Get-ChildItem vcpkg -Filter "*.log" -Recurse | Where-Object { $_.FullName -match "libheif" }
+          $configText = ($buildLogs | ForEach-Object { Get-Content $_.FullName -Raw }) -join "`n"
+          foreach ($codec in @("JPEG decoder", "JPEG encoder", "libde265 HEVC decoder", "x265 HEVC encoder", "AOM AV1 decoder", "AOM AV1 encoder", "Dav1d AV1 decoder")) {
+            if ($configText -notmatch [regex]::Escape("$codec") + ".*\:\s*\+\s*built-in") {
+              throw "Required codec is not built into libheif: $codec"
+            }
+          }
+
+      - name: Smoke test JPEG, HEIC, and AVIF
+        shell: pwsh
+        run: |
+          $app = "build\Release\ultrahdr_app.exe"
+          if (-not (Test-Path $app)) {
+            throw "ultrahdr_app.exe was not built."
+          }
+          New-Item -ItemType Directory -Force smoke | Out-Null
+          $common = @("-m", "0", "-p", "tests\data\raw_p010_image.p010", "-w", "1280", "-h", "720", "-a", "0")
+          & $app @common -z smoke\smoke.jpeg
+          if ($LASTEXITCODE -ne 0) { throw "JPEG encode failed." }
+          & $app @common -z smoke\smoke.heic
+          if ($LASTEXITCODE -ne 0) { throw "HEIC encode failed." }
+          & $app @common -z smoke\smoke.avif
+          if ($LASTEXITCODE -ne 0) { throw "AVIF encode failed." }
+          & $app -m 1 -j smoke\smoke.jpeg -z smoke\decoded_jpeg.raw
+          if ($LASTEXITCODE -ne 0) { throw "JPEG decode failed." }
+          & $app -m 1 -j smoke\smoke.heic -z smoke\decoded_heic.raw
+          if ($LASTEXITCODE -ne 0) { throw "HEIC decode failed." }
+          & $app -m 1 -j smoke\smoke.avif -z smoke\decoded_avif.raw
+          if ($LASTEXITCODE -ne 0) { throw "AVIF decode failed." }
+          Get-ChildItem smoke -File | ForEach-Object {
+            if ($_.Length -le 0) { throw "Smoke test output is empty: $($_.Name)" }
+          }
+
+      - name: Package runtime
+        shell: pwsh
+        run: |
+          $package = Join-Path $PWD "libultrahdr-windows-x64-all-codecs"
+          New-Item -ItemType Directory -Force "$package\bin", "$package\include", "$package\lib", "$package\licenses", "$package\smoke" | Out-Null
+          Copy-Item "build\Release\ultrahdr_app.exe", "build\Release\uhdr.dll" "$package\bin"
+          Copy-Item "build\Release\uhdr.lib" "$package\lib" -ErrorAction SilentlyContinue
+          Copy-Item "lib\include\ultrahdr" "$package\include" -Recurse
+          Copy-Item "ultrahdr_api.h" "$package\include"
+          Copy-Item "smoke\*" "$package\smoke"
+          Copy-Item "LICENSE" "$package\licenses\libultrahdr-LICENSE"
+          Get-ChildItem "vcpkg_installed\x64-windows\bin" -Filter *.dll | Copy-Item -Destination "$package\bin"
+          Get-ChildItem "vcpkg_installed\x64-windows\share" -Directory | ForEach-Object {
+            $copyright = Join-Path $_.FullName "copyright"
+            if (Test-Path $copyright) {
+              Copy-Item $copyright "$package\licenses\$($_.Name)-copyright.txt"
+            }
+          }
+          Copy-Item "vcpkg_installed\x64-windows\share\libheif" "$package\licenses\libheif" -Recurse
+          $dlls = (Get-ChildItem "$package\bin" -Filter *.dll).Name
+          foreach ($required in @("heif.dll", "jpeg*.dll", "x265*.dll", "libde265*.dll", "aom*.dll", "dav1d*.dll")) {
+            if (-not ($dlls -like $required)) {
+              throw "Required runtime DLL is missing: $required"
+            }
+          }
+          @"
+          libultrahdr $((git rev-parse --short HEAD)) Windows x64, Release, dynamic CRT
+          Codecs: JPEG, HEIC/HEIF (HEVC), AVIF (AV1)
+          libheif: 1.19.8 with ISO 21496-1 gain map patch
+          JPEG: libjpeg-turbo
+          HEVC decode: libde265
+          HEVC encode: x265
+          AV1 decode/encode: aom, with dav1d also included
+
+          Keep the DLL files beside ultrahdr_app.exe. See smoke\ for actual encoded
+          JPEG, HEIC, and AVIF outputs and their decoded raw files.
+          "@ | Set-Content "$package\BUILD-INFO.txt"
+          Compress-Archive "$package" "libultrahdr-windows-x64-all-codecs.zip"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libultrahdr-windows-x64-all-codecs
+          path: libultrahdr-windows-x64-all-codecs.zip
+          if-no-files-found: error
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-all-codecs-failure-logs
+          path: |
+            build/**/*.log
+            vcpkg/buildtrees/**/*.log
+            vcpkg_installed\vcpkg\issue_body.md
+          if-no-files-found: ignore
