@@ -90,15 +90,23 @@ static struct heif_error writer_write([[maybe_unused]] struct heif_context* ctx,
 
 static struct heif_error fill_img_plane(heif_image* img, heif_channel channel, void* srcBuffer,
                                         int width, int height, int srcRowStride) {
+  if (img == nullptr || srcBuffer == nullptr || width <= 0 || height <= 0 || srcRowStride < width) {
+    return {heif_error_Usage_error, heif_suberror_Null_pointer_argument,
+            "invalid source buffer or plane dimensions"};
+  }
   heif_error err = heif_image_add_plane(img, channel, width, height, 8 /*bitDepth */);
   if (err.code != heif_error_Ok) return err;
 
   int dstStride;
   uint8_t* dstBuffer = heif_image_get_plane(img, channel, &dstStride);
+  if (dstBuffer == nullptr || dstStride < width) {
+    return {heif_error_Memory_allocation_error, heif_suberror_Unspecified,
+            "invalid destination plane stride or buffer"};
+  }
   uint8_t* srcRow = static_cast<uint8_t*>(srcBuffer);
 
   for (int y = 0; y < height; y++) {
-    memcpy(dstBuffer, srcRow, width);
+    memcpy(dstBuffer, srcRow, static_cast<size_t>(width));
     srcRow += srcRowStride;
     dstBuffer += dstStride;
   }
@@ -178,6 +186,12 @@ static struct heif_error copy_img_plane(heif_image* img, heif_channel channel, v
     return {heif_error_Invalid_input, heif_suberror_Nonexisting_image_channel_referenced,
             "supports copying only heif_channel_interleaved"};
   }
+  if (img == nullptr || dstBuffer == nullptr || width <= 0 || height <= 0 || bpp <= 0 ||
+      static_cast<size_t>(width) > std::numeric_limits<size_t>::max() / static_cast<size_t>(bpp)) {
+    return {heif_error_Invalid_input, heif_suberror_Invalid_image_size,
+            "invalid plane copy geometry or null destination buffer"};
+  }
+  const size_t row_bytes = static_cast<size_t>(width) * static_cast<size_t>(bpp);
 
   // width and height come from the image handle ('ispe'/'clap'), which need not match the coded
   // image. Never copy more than the decoded plane holds; a missing plane has width -1.
@@ -188,11 +202,16 @@ static struct heif_error copy_img_plane(heif_image* img, heif_channel channel, v
 
   int srcStride;
   uint8_t* srcBuffer = heif_image_get_plane(img, channel, &srcStride);
+  if (srcBuffer == nullptr || srcStride < 0 || static_cast<size_t>(srcStride) < row_bytes ||
+      dstRowStride < 0 || static_cast<size_t>(dstRowStride) < row_bytes) {
+    return {heif_error_Invalid_input, heif_suberror_Invalid_image_size,
+            "invalid source or destination plane stride"};
+  }
   uint8_t* srcRow = static_cast<uint8_t*>(srcBuffer);
   uint8_t* dstRow = static_cast<uint8_t*>(dstBuffer);
 
   for (int y = 0; y < height; y++) {
-    memcpy(dstRow, srcRow, width * bpp);
+    memcpy(dstRow, srcRow, row_bytes);
     srcRow += srcStride;
     dstRow += dstRowStride;
   }
