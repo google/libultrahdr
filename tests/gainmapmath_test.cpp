@@ -1,23 +1,24 @@
 /*
  * Copyright 2022 The Android Open Source Project
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+ * https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+ * <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+ * option. This file may not be copied, modified, or distributed
+ * except according to those terms.
  */
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <array>
+#include <cmath>
+#include <vector>
+
 #include "ultrahdr/gainmapmath.h"
+#ifdef UHDR_ENABLE_SMPTE2094_50
+#include "smpte2094_50/smpte2094_50.h"
+#endif
 
 namespace ultrahdr {
 
@@ -537,6 +538,222 @@ TEST_F(GainMapMathTest, ColorDivideFloat) {
   EXPECT_FLOAT_EQ(e2.b, e1.b / 4.0f);
 }
 
+TEST_F(GainMapMathTest, PutRgb888PixelWritesGreenChannel) {
+  uint8_t data[3] = {};
+  uhdr_raw_image_t image{};
+  image.fmt = UHDR_IMG_FMT_24bppRGB888;
+  image.w = 1;
+  image.h = 1;
+  image.planes[UHDR_PLANE_PACKED] = data;
+  image.stride[UHDR_PLANE_PACKED] = 1;
+
+  Color pixel = {{{0.1f, 0.5f, 0.9f}}};
+  putRgb888Pixel(&image, 0, 0, pixel);
+
+  EXPECT_EQ(26, data[0]);
+  EXPECT_EQ(128, data[1]);
+  EXPECT_EQ(230, data[2]);
+}
+
+TEST_F(GainMapMathTest, ConvertRgbInputsToYuv420HandleEveryPartialBlockShape) {
+  constexpr uhdr_img_fmt_t formats[] = {
+      UHDR_IMG_FMT_24bppRGB888,
+      UHDR_IMG_FMT_32bppRGBA8888,
+  };
+  constexpr unsigned geometries[][2] = {
+      {4, 4}, {1, 1}, {1, 3}, {3, 1}, {3, 2}, {2, 3}, {3, 3},
+  };
+  for (const uhdr_img_fmt_t format : formats) {
+    const size_t bytes_per_pixel = format == UHDR_IMG_FMT_24bppRGB888 ? 3 : 4;
+    GetPixelFn get_pixel = getPixelFn(format);
+    ASSERT_NE(get_pixel, nullptr);
+    for (const auto& geometry : geometries) {
+      const unsigned width = geometry[0];
+      const unsigned height = geometry[1];
+      SCOPED_TRACE(testing::Message()
+                   << "format=" << format << ", geometry=" << width << "x" << height);
+      std::vector<uint8_t> source_data(static_cast<size_t>(width) * height * bytes_per_pixel);
+      uhdr_raw_image_t source{};
+      source.fmt = format;
+      source.cg = UHDR_CG_BT_709;
+      source.ct = UHDR_CT_SRGB;
+      source.range = UHDR_CR_FULL_RANGE;
+      source.w = width;
+      source.h = height;
+      source.planes[UHDR_PLANE_PACKED] = source_data.data();
+      source.stride[UHDR_PLANE_PACKED] = width;
+      for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+          const size_t offset =
+              (static_cast<size_t>(y) * source.stride[UHDR_PLANE_PACKED] + x) * bytes_per_pixel;
+          source_data[offset] = static_cast<uint8_t>(31 + x * 37 + y * 3);
+          source_data[offset + 1] = static_cast<uint8_t>(47 + x * 11 + y * 29);
+          source_data[offset + 2] = static_cast<uint8_t>(59 + x * 19 + y * 7);
+          if (bytes_per_pixel == 4) source_data[offset + 3] = 255;
+        }
+      }
+
+      auto converted = convert_raw_input_to_ycbcr(&source, true);
+      ASSERT_NE(converted, nullptr);
+      EXPECT_GE(converted->stride[UHDR_PLANE_U], (width + 1) / 2);
+      EXPECT_GE(converted->stride[UHDR_PLANE_V], (width + 1) / 2);
+
+      for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+          Color expected = srgbRgbToYuv(get_pixel(&source, x, y));
+          expected.y = static_cast<float>(
+                           static_cast<uint8_t>(CLIP3(expected.y * 255.0f + 0.5f, 0.0f, 255.0f))) /
+                       255.0f;
+          EXPECT_NEAR(expected.y, getYuv420Pixel(converted.get(), x, y).y, YuvConversionEpsilon());
+        }
+      }
+
+      for (unsigned y = 0; y < height; y += 2) {
+        for (unsigned x = 0; x < width; x += 2) {
+          const unsigned next_x = (std::min)(x + 1, width - 1);
+          const unsigned next_y = (std::min)(y + 1, height - 1);
+          Color samples[] = {
+              srgbRgbToYuv(get_pixel(&source, x, y)),
+              srgbRgbToYuv(get_pixel(&source, next_x, y)),
+              srgbRgbToYuv(get_pixel(&source, x, next_y)),
+              srgbRgbToYuv(get_pixel(&source, next_x, next_y)),
+          };
+          const float average_u =
+              (samples[0].u + samples[1].u + samples[2].u + samples[3].u) / 4.0f;
+          const float average_v =
+              (samples[0].v + samples[1].v + samples[2].v + samples[3].v) / 4.0f;
+          const float expected_u = static_cast<float>(static_cast<uint8_t>(
+                                       CLIP3(average_u * 255.0f + 128.0f + 0.5f, 0.0f, 255.0f))) /
+                                       255.0f -
+                                   128.0f / 255.0f;
+          const float expected_v = static_cast<float>(static_cast<uint8_t>(
+                                       CLIP3(average_v * 255.0f + 128.0f + 0.5f, 0.0f, 255.0f))) /
+                                       255.0f -
+                                   128.0f / 255.0f;
+          const Color actual = getYuv420Pixel(converted.get(), x, y);
+          EXPECT_NEAR(expected_u, actual.u, YuvConversionEpsilon());
+          EXPECT_NEAR(expected_v, actual.v, YuvConversionEpsilon());
+        }
+      }
+    }
+  }
+}
+
+TEST_F(GainMapMathTest, ConvertRgba1010102ToP010HandlesEveryPartialBlockShape) {
+  constexpr unsigned geometries[][2] = {
+      {4, 4}, {1, 1}, {1, 3}, {3, 1}, {3, 2}, {2, 3}, {3, 3},
+  };
+  for (const auto& geometry : geometries) {
+    const unsigned width = geometry[0];
+    const unsigned height = geometry[1];
+    SCOPED_TRACE(testing::Message() << "geometry=" << width << "x" << height);
+    uhdr_raw_image_ext_t source(UHDR_IMG_FMT_32bppRGBA1010102, UHDR_CG_BT_709, UHDR_CT_HLG,
+                                UHDR_CR_FULL_RANGE, width, height, 64);
+    auto* source_data = static_cast<uint32_t*>(source.planes[UHDR_PLANE_PACKED]);
+    for (unsigned y = 0; y < height; ++y) {
+      for (unsigned x = 0; x < width; ++x) {
+        const float r = static_cast<float>(x + 1) / static_cast<float>(width + 1);
+        const float g = static_cast<float>(y + 1) / static_cast<float>(height + 1);
+        const float b = static_cast<float>(x + y + 1) / static_cast<float>(width + height);
+        source_data[static_cast<size_t>(y) * source.stride[UHDR_PLANE_PACKED] + x] =
+            colorToRgba1010102({{{r, g, b}}});
+      }
+    }
+
+    auto converted = convert_raw_input_to_ycbcr(&source, true);
+    ASSERT_NE(converted, nullptr);
+    EXPECT_EQ(UHDR_IMG_FMT_24bppYCbCrP010, converted->fmt);
+    EXPECT_EQ(width, converted->w);
+    EXPECT_EQ(height, converted->h);
+    EXPECT_GE(converted->stride[UHDR_PLANE_UV], 2 * ((width + 1) / 2));
+
+    for (unsigned y = 0; y < height; ++y) {
+      for (unsigned x = 0; x < width; ++x) {
+        const Color expected = srgbRgbToYuv(getRgba1010102Pixel(&source, x, y));
+        EXPECT_NEAR(expected.y, getP010Pixel(converted.get(), x, y).y, YuvConversionEpsilon());
+      }
+    }
+
+    for (unsigned y = 0; y < height; y += 2) {
+      for (unsigned x = 0; x < width; x += 2) {
+        const unsigned next_x = (std::min)(x + 1, width - 1);
+        const unsigned next_y = (std::min)(y + 1, height - 1);
+        Color samples[] = {
+            srgbRgbToYuv(getRgba1010102Pixel(&source, x, y)),
+            srgbRgbToYuv(getRgba1010102Pixel(&source, next_x, y)),
+            srgbRgbToYuv(getRgba1010102Pixel(&source, x, next_y)),
+            srgbRgbToYuv(getRgba1010102Pixel(&source, next_x, next_y)),
+        };
+        const float expected_u = (samples[0].u + samples[1].u + samples[2].u + samples[3].u) / 4.0f;
+        const float expected_v = (samples[0].v + samples[1].v + samples[2].v + samples[3].v) / 4.0f;
+        const Color actual = getP010Pixel(converted.get(), x, y);
+        EXPECT_NEAR(expected_u, actual.u, YuvConversionEpsilon());
+        EXPECT_NEAR(expected_v, actual.v, YuvConversionEpsilon());
+      }
+    }
+  }
+}
+
+TEST_F(GainMapMathTest, CopyRawImagePreservesOddYuv420ChromaGeometry) {
+  constexpr unsigned width = 3;
+  constexpr unsigned height = 3;
+  uhdr_raw_image_ext_t source(UHDR_IMG_FMT_12bppYCbCr420, UHDR_CG_BT_709, UHDR_CT_SRGB,
+                              UHDR_CR_FULL_RANGE, width, height, 1);
+  auto* source_u = static_cast<uint8_t*>(source.planes[UHDR_PLANE_U]);
+  auto* source_v = static_cast<uint8_t*>(source.planes[UHDR_PLANE_V]);
+  for (size_t y = 0; y < 2; ++y) {
+    for (size_t x = 0; x < 2; ++x) {
+      source_u[y * source.stride[UHDR_PLANE_U] + x] = static_cast<uint8_t>(31 + y * 7 + x);
+      source_v[y * source.stride[UHDR_PLANE_V] + x] = static_cast<uint8_t>(61 + y * 7 + x);
+    }
+  }
+
+  auto copy = copy_raw_image(&source);
+  ASSERT_NE(copy, nullptr);
+  const auto* copied_u = static_cast<const uint8_t*>(copy->planes[UHDR_PLANE_U]);
+  const auto* copied_v = static_cast<const uint8_t*>(copy->planes[UHDR_PLANE_V]);
+  for (size_t y = 0; y < 2; ++y) {
+    for (size_t x = 0; x < 2; ++x) {
+      EXPECT_EQ(source_u[y * source.stride[UHDR_PLANE_U] + x],
+                copied_u[y * copy->stride[UHDR_PLANE_U] + x]);
+      EXPECT_EQ(source_v[y * source.stride[UHDR_PLANE_V] + x],
+                copied_v[y * copy->stride[UHDR_PLANE_V] + x]);
+    }
+  }
+
+  uhdr_raw_image_t malformed = source;
+  malformed.stride[UHDR_PLANE_U] = 1;
+  EXPECT_EQ(copy_raw_image(&malformed, copy.get()).error_code, UHDR_CODEC_INVALID_PARAM);
+}
+
+TEST_F(GainMapMathTest, CopyRawImagePreservesOddP010ChromaGeometry) {
+  constexpr unsigned width = 3;
+  constexpr unsigned height = 3;
+  uhdr_raw_image_ext_t source(UHDR_IMG_FMT_24bppYCbCrP010, UHDR_CG_BT_2100, UHDR_CT_HLG,
+                              UHDR_CR_FULL_RANGE, width, height, 1);
+  auto* source_uv = static_cast<uint16_t*>(source.planes[UHDR_PLANE_UV]);
+  for (size_t y = 0; y < 2; ++y) {
+    for (size_t x = 0; x < 4; ++x) {
+      source_uv[y * source.stride[UHDR_PLANE_UV] + x] =
+          static_cast<uint16_t>((101 + y * 11 + x) << 6);
+    }
+  }
+
+  auto copy = copy_raw_image(&source);
+  ASSERT_NE(copy, nullptr);
+  const auto* copied_uv = static_cast<const uint16_t*>(copy->planes[UHDR_PLANE_UV]);
+  for (size_t y = 0; y < 2; ++y) {
+    for (size_t x = 0; x < 4; ++x) {
+      EXPECT_EQ(source_uv[y * source.stride[UHDR_PLANE_UV] + x],
+                copied_uv[y * copy->stride[UHDR_PLANE_UV] + x]);
+    }
+  }
+
+  uhdr_raw_image_t malformed = source;
+  malformed.stride[UHDR_PLANE_UV] = 3;
+  EXPECT_EQ(copy_raw_image(&malformed, copy.get()).error_code, UHDR_CODEC_INVALID_PARAM);
+}
+
 TEST_F(GainMapMathTest, SrgbLuminance) {
   EXPECT_FLOAT_EQ(srgbLuminance(RgbBlack()), 0.0f);
   EXPECT_FLOAT_EQ(srgbLuminance(RgbWhite()), 1.0f);
@@ -878,6 +1095,49 @@ TEST_F(GainMapMathTest, YuvConversionNeon) {
     EXPECT_NEAR(result7.v, expected_values.v.at(7), 1);
   }
 }
+
+TEST_F(GainMapMathTest, Rgba8888ToYuv444NeonMatchesScalarForWideGamuts) {
+  constexpr size_t kWidth = 16;
+  constexpr size_t kHeight = 1;
+  const std::array<std::array<uint8_t, 4>, 4> colors{{
+      {{255, 0, 0, 255}},
+      {{0, 255, 0, 255}},
+      {{0, 0, 255, 255}},
+      {{37, 149, 233, 255}},
+  }};
+
+  std::vector<uint8_t> rgba(kWidth * kHeight * 4);
+  for (size_t x = 0; x < kWidth; ++x) {
+    std::copy(colors[x % colors.size()].begin(), colors[x % colors.size()].end(),
+              rgba.begin() + x * 4);
+  }
+
+  for (uhdr_color_gamut_t gamut : {UHDR_CG_DISPLAY_P3, UHDR_CG_BT_2100}) {
+    uhdr_raw_image_t source{};
+    source.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+    source.cg = gamut;
+    source.ct = UHDR_CT_SRGB;
+    source.range = UHDR_CR_FULL_RANGE;
+    source.w = kWidth;
+    source.h = kHeight;
+    source.planes[UHDR_PLANE_PACKED] = rgba.data();
+    source.stride[UHDR_PLANE_PACKED] = kWidth;
+
+    auto scalar = convert_raw_input_to_ycbcr(&source);
+    auto neon = convert_raw_input_to_ycbcr_neon(&source);
+    ASSERT_NE(scalar, nullptr);
+    ASSERT_NE(neon, nullptr);
+
+    for (auto plane : {UHDR_PLANE_Y, UHDR_PLANE_U, UHDR_PLANE_V}) {
+      const auto* scalar_data = static_cast<const uint8_t*>(scalar->planes[plane]);
+      const auto* neon_data = static_cast<const uint8_t*>(neon->planes[plane]);
+      for (size_t x = 0; x < kWidth; ++x) {
+        EXPECT_NEAR(scalar_data[x], neon_data[x], 1)
+            << "gamut=" << gamut << ", plane=" << plane << ", x=" << x;
+      }
+    }
+  }
+}
 #endif
 
 TEST_F(GainMapMathTest, TransformYuv420) {
@@ -1125,6 +1385,46 @@ TEST_F(GainMapMathTest, srgbInvOetfLUT) {
   }
 }
 
+TEST_F(GainMapMathTest, SrgbInvOetfLutRgbPreservesScalarIndexing) {
+  constexpr int32_t kLast = kSrgbInvOETFNumEntries - 1;
+  const auto expected = [=](float value) {
+    int32_t index = static_cast<int32_t>(value * kLast + 0.5);
+    index = CLIP3(index, 0, kLast);
+    return srgbInvOetf(static_cast<float>(index) / static_cast<float>(kLast));
+  };
+  const std::array<std::array<int, 3>, 6> permutations = {{
+      {{0, 1, 2}}, {{0, 2, 1}}, {{1, 0, 2}},
+      {{1, 2, 0}}, {{2, 0, 1}}, {{2, 1, 0}},
+  }};
+  const auto check = [&](float value) {
+    const std::array<float, 3> source = {value, 0.123f, 0.876f};
+    for (const auto& permutation : permutations) {
+      const std::array<float, 3> input = {
+          source[permutation[0]], source[permutation[1]], source[permutation[2]]};
+      const Color actual = srgbInvOetfLUT({{{input[0], input[1], input[2]}}});
+      const std::array<float, 3> output = {actual.r, actual.g, actual.b};
+      for (size_t channel = 0; channel < output.size(); ++channel) {
+        const float scalar = srgbInvOetfLUT(input[channel]);
+        EXPECT_EQ(output[channel], scalar);
+        EXPECT_EQ(scalar, expected(input[channel]));
+      }
+    }
+  };
+
+  for (int32_t index = 0; index <= kLast; ++index) {
+    check(static_cast<float>(index) / static_cast<float>(kLast));
+  }
+  for (int32_t index = 0; index < kLast; ++index) {
+    const float boundary = static_cast<float>((static_cast<double>(index) + 0.5) / kLast);
+    check(std::nextafter(boundary, -1.0f));
+    check(boundary);
+    check(std::nextafter(boundary, 2.0f));
+  }
+  for (const float value : {-1000.0f, -1.0f, -0.0f, 0.0f, 1.0f, 2.0f, 1000.0f}) {
+    check(value);
+  }
+}
+
 TEST_F(GainMapMathTest, applyGainLUT) {
   for (float boost = 1.5; boost <= 12; boost++) {
     uhdr_gainmap_metadata_ext_t metadata(kJpegrVersion);
@@ -1290,9 +1590,9 @@ TEST_F(GainMapMathTest, EncodeGain) {
   EXPECT_EQ(affineMapGain(computeGain(0.5f, 0.0f), min_boost, max_boost, 1.0f), 0);
   EXPECT_EQ(affineMapGain(computeGain(1.0f, 1.0), min_boost, max_boost, 1.0f), 128);
 
-  EXPECT_EQ(affineMapGain(computeGain(1.0f, 4.0f), min_boost, max_boost, 1.0f), 255);
+  EXPECT_EQ(affineMapGain(computeGain(1.0f, 4.0f), min_boost, max_boost, 1.0f), 254);
   EXPECT_EQ(affineMapGain(computeGain(1.0f, 5.0f), min_boost, max_boost, 1.0f), 255);
-  EXPECT_EQ(affineMapGain(computeGain(4.0f, 1.0f), min_boost, max_boost, 1.0f), 0);
+  EXPECT_EQ(affineMapGain(computeGain(4.0f, 1.0f), min_boost, max_boost, 1.0f), 1);
   EXPECT_EQ(affineMapGain(computeGain(4.0f, 0.5f), min_boost, max_boost, 1.0f), 0);
   EXPECT_EQ(affineMapGain(computeGain(1.0f, 2.0f), min_boost, max_boost, 1.0f), 191);
   EXPECT_EQ(affineMapGain(computeGain(2.0f, 1.0f), min_boost, max_boost, 1.0f), 64);
@@ -1300,16 +1600,16 @@ TEST_F(GainMapMathTest, EncodeGain) {
   min_boost = log2(1.0f / 2.0f);
   max_boost = log2(2.0f);
 
-  EXPECT_EQ(affineMapGain(computeGain(1.0f, 2.0f), min_boost, max_boost, 1.0f), 255);
-  EXPECT_EQ(affineMapGain(computeGain(2.0f, 1.0f), min_boost, max_boost, 1.0f), 0);
-  EXPECT_EQ(affineMapGain(computeGain(1.0f, 1.41421f), min_boost, max_boost, 1.0f), 191);
-  EXPECT_EQ(affineMapGain(computeGain(1.41421f, 1.0f), min_boost, max_boost, 1.0f), 64);
+  EXPECT_EQ(affineMapGain(computeGain(1.0f, 2.0f), min_boost, max_boost, 1.0f), 254);
+  EXPECT_EQ(affineMapGain(computeGain(2.0f, 1.0f), min_boost, max_boost, 1.0f), 1);
+  EXPECT_EQ(affineMapGain(computeGain(1.0f, 1.41421f), min_boost, max_boost, 1.0f), 190);
+  EXPECT_EQ(affineMapGain(computeGain(1.41421f, 1.0f), min_boost, max_boost, 1.0f), 65);
 
   min_boost = log2(1.0f / 8.0f);
   max_boost = log2(8.0f);
 
-  EXPECT_EQ(affineMapGain(computeGain(1.0f, 8.0f), min_boost, max_boost, 1.0f), 255);
-  EXPECT_EQ(affineMapGain(computeGain(8.0f, 1.0f), min_boost, max_boost, 1.0f), 0);
+  EXPECT_EQ(affineMapGain(computeGain(1.0f, 8.0f), min_boost, max_boost, 1.0f), 254);
+  EXPECT_EQ(affineMapGain(computeGain(8.0f, 1.0f), min_boost, max_boost, 1.0f), 1);
   EXPECT_EQ(affineMapGain(computeGain(1.0f, 2.82843f), min_boost, max_boost, 1.0f), 191);
   EXPECT_EQ(affineMapGain(computeGain(2.82843f, 1.0f), min_boost, max_boost, 1.0f), 64);
 
@@ -1319,9 +1619,9 @@ TEST_F(GainMapMathTest, EncodeGain) {
   EXPECT_EQ(affineMapGain(computeGain(0.0f, 0.0f), min_boost, max_boost, 1.0f), 0);
   EXPECT_EQ(affineMapGain(computeGain(1.0f, 0.0f), min_boost, max_boost, 1.0f), 0);
   EXPECT_EQ(affineMapGain(computeGain(1.0f, 1.0f), min_boost, max_boost, 1.0f), 0);
-  EXPECT_EQ(affineMapGain(computeGain(1.0f, 8.0f), min_boost, max_boost, 1.0f), 255);
-  EXPECT_EQ(affineMapGain(computeGain(1.0f, 4.0f), min_boost, max_boost, 1.0f), 170);
-  EXPECT_EQ(affineMapGain(computeGain(1.0f, 2.0f), min_boost, max_boost, 1.0f), 85);
+  EXPECT_EQ(affineMapGain(computeGain(1.0f, 8.0f), min_boost, max_boost, 1.0f), 253);
+  EXPECT_EQ(affineMapGain(computeGain(1.0f, 4.0f), min_boost, max_boost, 1.0f), 169);
+  EXPECT_EQ(affineMapGain(computeGain(1.0f, 2.0f), min_boost, max_boost, 1.0f), 84);
 
   min_boost = log2(1.0f / 2.0f);
   max_boost = log2(8.0f);
@@ -1329,11 +1629,11 @@ TEST_F(GainMapMathTest, EncodeGain) {
   EXPECT_EQ(affineMapGain(computeGain(0.0f, 0.0f), min_boost, max_boost, 1.0f), 64);
   EXPECT_EQ(affineMapGain(computeGain(1.0f, 0.0f), min_boost, max_boost, 1.0f), 0);
   EXPECT_EQ(affineMapGain(computeGain(1.0f, 1.0f), min_boost, max_boost, 1.0f), 64);
-  EXPECT_EQ(affineMapGain(computeGain(1.0f, 8.0f), min_boost, max_boost, 1.0f), 255);
-  EXPECT_EQ(affineMapGain(computeGain(1.0f, 4.0f), min_boost, max_boost, 1.0f), 191);
+  EXPECT_EQ(affineMapGain(computeGain(1.0f, 8.0f), min_boost, max_boost, 1.0f), 254);
+  EXPECT_EQ(affineMapGain(computeGain(1.0f, 4.0f), min_boost, max_boost, 1.0f), 190);
   EXPECT_EQ(affineMapGain(computeGain(1.0f, 2.0f), min_boost, max_boost, 1.0f), 127);
   EXPECT_EQ(affineMapGain(computeGain(1.0f, 0.7071f), min_boost, max_boost, 1.0f), 32);
-  EXPECT_EQ(affineMapGain(computeGain(1.0f, 0.5f), min_boost, max_boost, 1.0f), 0);
+  EXPECT_EQ(affineMapGain(computeGain(1.0f, 0.5f), min_boost, max_boost, 1.0f), 1);
 }
 
 TEST_F(GainMapMathTest, ApplyGain) {
@@ -1436,6 +1736,37 @@ TEST_F(GainMapMathTest, GetP010Pixel) {
   }
 }
 
+TEST_F(GainMapMathTest, GetP010PixelOddWidth) {
+  auto image = P010Image();
+  Color(*colors)[4] = P010Colors();
+  image.w = 3;
+  for (size_t y = 0; y < 4; ++y) {
+    for (size_t x = 0; x < 3; ++x) {
+      EXPECT_YUV_NEAR(getP010Pixel(&image, x, y), colors[y][x]);
+    }
+  }
+}
+
+TEST_F(GainMapMathTest, GetP010PixelOddWidthClampsToCompleteAvailablePair) {
+  auto image = P010Image();
+  Color(*colors)[4] = P010Colors();
+  image.w = 3;
+  image.stride[UHDR_PLANE_UV] = 3;
+
+  // A three-sample row cannot contain the second complete interleaved UV pair. Reuse the last
+  // complete pair instead of reading its missing V sample.
+  Color expected = colors[0][2];
+  expected.u = colors[0][0].u;
+  expected.v = colors[0][0].v;
+  EXPECT_YUV_NEAR(getP010Pixel(&image, 2, 0), expected);
+
+  image.w = 1;
+  image.stride[UHDR_PLANE_UV] = 1;
+  Color single_sample_row = getP010Pixel(&image, 0, 0);
+  EXPECT_NEAR(single_sample_row.u, 0.0f, YuvConversionEpsilon());
+  EXPECT_NEAR(single_sample_row.v, 0.0f, YuvConversionEpsilon());
+}
+
 TEST_F(GainMapMathTest, SampleYuv420) {
   auto image = Yuv420Image();
   Color(*colors)[4] = Yuv420Colors();
@@ -1524,6 +1855,105 @@ TEST_F(GainMapMathTest, SampleMap) {
                   testing::AllOf(testing::Ge(min), testing::Le(max)));
       EXPECT_EQ(sampleMap(&image, kMapScaleFactor, x, y, idwTable),
                 sampleMap(&image, kMapScaleFactor, x, y));
+    }
+  }
+}
+
+TEST_F(GainMapMathTest, SampleMapScaleOneGrayUsesPaddedStrideAndClamps) {
+  constexpr size_t kWidth = 3;
+  constexpr size_t kHeight = 2;
+  constexpr size_t kStride = 5;
+  constexpr uint8_t kPadding = 0xa5;
+  const uint8_t values[] = {0, 1, 127, 128, 254, 255};
+  std::vector<uint8_t> storage(kStride * kHeight, kPadding);
+  for (size_t y = 0; y < kHeight; ++y) {
+    for (size_t x = 0; x < kWidth; ++x) {
+      storage[x + y * kStride] = values[x + y * kWidth];
+    }
+  }
+
+  uhdr_raw_image_t image{};
+  image.fmt = UHDR_IMG_FMT_8bppYCbCr400;
+  image.w = kWidth;
+  image.h = kHeight;
+  image.planes[UHDR_PLANE_Y] = storage.data();
+  image.stride[UHDR_PLANE_Y] = kStride;
+  ShepardsIDW weights(1);
+
+  const size_t coordinates[][4] = {
+      {0, 0, 0, 0}, {2, 0, 2, 0}, {0, 1, 0, 1},
+      {2, 1, 2, 1}, {3, 0, 2, 0}, {0, 2, 0, 1}, {3, 2, 2, 1},
+  };
+  for (const auto& coordinate : coordinates) {
+    const size_t x = coordinate[0];
+    const size_t y = coordinate[1];
+    const size_t expected_x = coordinate[2];
+    const size_t expected_y = coordinate[3];
+    const float expected = static_cast<float>(storage[expected_x + expected_y * kStride]) / 255.0f;
+    EXPECT_EQ(sampleMap(&image, size_t{1}, x, y, weights), expected);
+  }
+}
+
+TEST_F(GainMapMathTest, SampleMapScaleOneGrayPreservesEveryByteValue) {
+  constexpr size_t kWidth = 256;
+  constexpr size_t kStride = 260;
+  std::vector<uint8_t> storage(kStride, 0xa5);
+  for (size_t x = 0; x < kWidth; ++x) storage[x] = static_cast<uint8_t>(x);
+
+  uhdr_raw_image_t image{};
+  image.fmt = UHDR_IMG_FMT_8bppYCbCr400;
+  image.w = kWidth;
+  image.h = 1;
+  image.planes[UHDR_PLANE_Y] = storage.data();
+  image.stride[UHDR_PLANE_Y] = kStride;
+  ShepardsIDW weights(1);
+  for (size_t x = 0; x < kWidth; ++x) {
+    EXPECT_EQ(sampleMap(&image, size_t{1}, x, 0, weights),
+              static_cast<float>(x) / 255.0f);
+  }
+}
+
+TEST_F(GainMapMathTest, SampleMap3ChannelScaleOneUsesPaddedRgbAndRgbaStrides) {
+  constexpr size_t kWidth = 3;
+  constexpr size_t kHeight = 2;
+  constexpr size_t kStride = 5;
+  constexpr uint8_t kPadding = 0xa5;
+  const uint8_t values[] = {0, 1, 127, 128, 254, 255};
+  const bool alpha_modes[] = {false, true};
+  const size_t coordinates[][4] = {
+      {0, 0, 0, 0}, {2, 1, 2, 1}, {3, 0, 2, 0}, {0, 2, 0, 1}, {3, 2, 2, 1},
+  };
+
+  for (const bool has_alpha : alpha_modes) {
+    const size_t bytes_per_pixel = has_alpha ? 4 : 3;
+    std::vector<uint8_t> storage(kStride * kHeight * bytes_per_pixel, kPadding);
+    for (size_t y = 0; y < kHeight; ++y) {
+      for (size_t x = 0; x < kWidth; ++x) {
+        const size_t offset = (x + y * kStride) * bytes_per_pixel;
+        for (size_t channel = 0; channel < bytes_per_pixel; ++channel) {
+          storage[offset + channel] = channel == 3
+                                          ? 0xe7
+                                          : values[(x + y * kWidth + channel) % 6];
+        }
+      }
+    }
+
+    uhdr_raw_image_t image{};
+    image.fmt = has_alpha ? UHDR_IMG_FMT_32bppRGBA8888 : UHDR_IMG_FMT_24bppRGB888;
+    image.w = kWidth;
+    image.h = kHeight;
+    image.planes[UHDR_PLANE_PACKED] = storage.data();
+    image.stride[UHDR_PLANE_PACKED] = kStride;
+    ShepardsIDW weights(1);
+
+    for (const auto& coordinate : coordinates) {
+      const size_t expected_offset =
+          (coordinate[2] + coordinate[3] * kStride) * bytes_per_pixel;
+      const Color actual =
+          sampleMap3Channel(&image, size_t{1}, coordinate[0], coordinate[1], weights, has_alpha);
+      EXPECT_EQ(actual.r, static_cast<float>(storage[expected_offset]) / 255.0f);
+      EXPECT_EQ(actual.g, static_cast<float>(storage[expected_offset + 1]) / 255.0f);
+      EXPECT_EQ(actual.b, static_cast<float>(storage[expected_offset + 2]) / 255.0f);
     }
   }
 }
@@ -1687,6 +2117,32 @@ TEST_F(GainMapMathTest, ApplyMap) {
   EXPECT_RGB_EQ(Recover(YuvWhite(), 0.5f, &metadata), RgbWhite() * 2.0f);
   EXPECT_RGB_EQ(Recover(YuvWhite(), 0.25f, &metadata), RgbWhite());
   EXPECT_RGB_EQ(Recover(YuvWhite(), 0.0f, &metadata), RgbWhite() / 2.0f);
+}
+
+TEST_F(GainMapMathTest, AffineMapGainClampsBeforeGamma) {
+  const float min_boost = 1.0f;  // log2(2.0f)
+  const float max_boost = 3.0f;  // log2(8.0f)
+  const float mid_boost = 2.0f;  // log2(4.0f), exact normalized 0.5
+
+  // Gains below mingainlog2 must clamp to 0 before applying gamma (avoiding NaN on fractional
+  // gamma and positive sign-inversion on even integer gamma).
+  for (float gamma : {0.5f, 1.0f, 2.0f, 2.2f}) {
+    EXPECT_EQ(affineMapGain(0.0f, min_boost, max_boost, gamma), 0) << "gamma=" << gamma;
+    EXPECT_EQ(affineMapGain(-2.0f, min_boost, max_boost, gamma), 0) << "gamma=" << gamma;
+    EXPECT_EQ(affineMapGain(min_boost, min_boost, max_boost, gamma), 0) << "gamma=" << gamma;
+
+    // Gains above maxgainlog2 must clamp to 255 before applying gamma.
+    EXPECT_EQ(affineMapGain(max_boost, min_boost, max_boost, gamma), 255) << "gamma=" << gamma;
+    EXPECT_EQ(affineMapGain(4.0f, min_boost, max_boost, gamma), 255) << "gamma=" << gamma;
+
+    // Degenerate non-positive range returns 0 safely without 0/0 NaN conversion.
+    EXPECT_EQ(affineMapGain(min_boost, min_boost, min_boost, gamma), 0) << "gamma=" << gamma;
+  }
+
+  // Interior midpoint still applies gamma normally: 0.5^0.5 * 255 = 180.31, 0.5^2.0 * 255 = 63.75.
+  EXPECT_EQ(affineMapGain(mid_boost, min_boost, max_boost, 0.5f), 180);
+  EXPECT_EQ(affineMapGain(mid_boost, min_boost, max_boost, 1.0f), 128);
+  EXPECT_EQ(affineMapGain(mid_boost, min_boost, max_boost, 2.0f), 64);
 }
 
 }  // namespace ultrahdr

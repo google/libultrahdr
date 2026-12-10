@@ -1,24 +1,20 @@
 /*
  * Copyright 2024 The Android Open Source Project
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+ * https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+ * <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+ * option. This file may not be copied, modified, or distributed
+ * except according to those terms.
  */
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 #include "ultrahdr/gainmapmath.h"
 #include "ultrahdr/gainmapmetadata.h"
+#include "ultrahdr/ultrahdrcommon.h"
 
 namespace ultrahdr {
 
@@ -58,7 +54,7 @@ uhdr_error_info_t streamReadU8(const std::vector<uint8_t> &data, uint8_t &value,
 }
 
 uhdr_error_info_t streamReadU16(const std::vector<uint8_t> &data, uint16_t &value, size_t &pos) {
-  if (pos + 1 >= data.size()) {
+  if (pos > data.size() || data.size() - pos < 2) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_MEM_ERROR;
     status.has_detail = 1;
@@ -73,7 +69,7 @@ uhdr_error_info_t streamReadU16(const std::vector<uint8_t> &data, uint16_t &valu
 }
 
 uhdr_error_info_t streamReadU32(const std::vector<uint8_t> &data, uint32_t &value, size_t &pos) {
-  if (pos + 3 >= data.size()) {
+  if (pos > data.size() || data.size() - pos < 4) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_MEM_ERROR;
     status.has_detail = 1;
@@ -88,7 +84,7 @@ uhdr_error_info_t streamReadU32(const std::vector<uint8_t> &data, uint32_t &valu
 }
 
 uhdr_error_info_t streamReadS32(const std::vector<uint8_t> &data, int32_t &value, size_t &pos) {
-  if (pos + 3 >= data.size()) {
+  if (pos > data.size() || data.size() - pos < 4) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_MEM_ERROR;
     status.has_detail = 1;
@@ -126,15 +122,16 @@ uhdr_error_info_t uhdr_gainmap_metadata_frac::encodeGainmapMetadata(
     return status;
   }
 
-  const uint16_t min_version = 0, writer_version = 0;
-  streamWriteU16(out_data, min_version);
-  streamWriteU16(out_data, writer_version);
+  if (in_metadata->backwardDirection) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail, "backward direction is not supported");
+    return status;
+  }
 
   uint8_t flags = 0u;
-  // Always write three channels for now for simplicity.
-  // TODO(maryla): the draft says that this specifies the count of channels of the
-  // gain map. But tone mapping is done in RGB space so there are always three
-  // channels, even if the gain map is grayscale. Should this be revised?
+  // Version 0 defines only the channel-count and base-color-space flags.
   const uint8_t channelCount = in_metadata->allChannelsIdentical() ? 1u : 3u;
 
   if (channelCount == 3) {
@@ -143,55 +140,54 @@ uhdr_error_info_t uhdr_gainmap_metadata_frac::encodeGainmapMetadata(
   if (in_metadata->useBaseColorSpace) {
     flags |= kUseBaseColorSpaceMask;
   }
-  if (in_metadata->backwardDirection) {
-    flags |= 4;
-  }
 
-  const uint32_t denom = in_metadata->baseHdrHeadroomD;
-  bool useCommonDenominator = true;
-  if (in_metadata->baseHdrHeadroomD != denom || in_metadata->alternateHdrHeadroomD != denom) {
-    useCommonDenominator = false;
+  // Validate that no denominator is zero before serialization
+  if (in_metadata->baseHdrHeadroomD == 0 || in_metadata->alternateHdrHeadroomD == 0) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "gain map metadata headroom denominator cannot be 0");
+    return status;
   }
   for (int c = 0; c < channelCount; ++c) {
-    if (in_metadata->gainMapMinD[c] != denom || in_metadata->gainMapMaxD[c] != denom ||
-        in_metadata->gainMapGammaD[c] != denom || in_metadata->baseOffsetD[c] != denom ||
-        in_metadata->alternateOffsetD[c] != denom) {
-      useCommonDenominator = false;
+    if (in_metadata->gainMapMinD[c] == 0 || in_metadata->gainMapMaxD[c] == 0 ||
+        in_metadata->gainMapGammaD[c] == 0 || in_metadata->baseOffsetD[c] == 0 ||
+        in_metadata->alternateOffsetD[c] == 0) {
+      uhdr_error_info_t status;
+      status.error_code = UHDR_CODEC_INVALID_PARAM;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "gain map metadata channel %d denominator cannot be 0", c);
+      return status;
     }
   }
-  if (useCommonDenominator) {
-    flags |= 8;
-  }
+
+  // Nothing is appended to out_data until every field has been validated, so a
+  // rejected descriptor leaves the caller's buffer untouched.
+  const uint16_t min_version = 0, writer_version = 0;
+  streamWriteU16(out_data, min_version);
+  streamWriteU16(out_data, writer_version);
+
+  // Per ISO/IEC 21496-1, the common-denominator bit is reserved and MUST be 0.
+  // Always emit independent rational fraction pairs (N, D).
   streamWriteU8(out_data, flags);
 
-  if (useCommonDenominator) {
-    streamWriteU32(out_data, denom);
-    streamWriteU32(out_data, in_metadata->baseHdrHeadroomN);
-    streamWriteU32(out_data, in_metadata->alternateHdrHeadroomN);
-    for (int c = 0; c < channelCount; ++c) {
-      streamWriteS32(out_data, in_metadata->gainMapMinN[c]);
-      streamWriteS32(out_data, in_metadata->gainMapMaxN[c]);
-      streamWriteU32(out_data, in_metadata->gainMapGammaN[c]);
-      streamWriteS32(out_data, in_metadata->baseOffsetN[c]);
-      streamWriteS32(out_data, in_metadata->alternateOffsetN[c]);
-    }
-  } else {
-    streamWriteU32(out_data, in_metadata->baseHdrHeadroomN);
-    streamWriteU32(out_data, in_metadata->baseHdrHeadroomD);
-    streamWriteU32(out_data, in_metadata->alternateHdrHeadroomN);
-    streamWriteU32(out_data, in_metadata->alternateHdrHeadroomD);
-    for (int c = 0; c < channelCount; ++c) {
-      streamWriteS32(out_data, in_metadata->gainMapMinN[c]);
-      streamWriteU32(out_data, in_metadata->gainMapMinD[c]);
-      streamWriteS32(out_data, in_metadata->gainMapMaxN[c]);
-      streamWriteU32(out_data, in_metadata->gainMapMaxD[c]);
-      streamWriteU32(out_data, in_metadata->gainMapGammaN[c]);
-      streamWriteU32(out_data, in_metadata->gainMapGammaD[c]);
-      streamWriteS32(out_data, in_metadata->baseOffsetN[c]);
-      streamWriteU32(out_data, in_metadata->baseOffsetD[c]);
-      streamWriteS32(out_data, in_metadata->alternateOffsetN[c]);
-      streamWriteU32(out_data, in_metadata->alternateOffsetD[c]);
-    }
+  streamWriteU32(out_data, in_metadata->baseHdrHeadroomN);
+  streamWriteU32(out_data, in_metadata->baseHdrHeadroomD);
+  streamWriteU32(out_data, in_metadata->alternateHdrHeadroomN);
+  streamWriteU32(out_data, in_metadata->alternateHdrHeadroomD);
+  for (int c = 0; c < channelCount; ++c) {
+    streamWriteS32(out_data, in_metadata->gainMapMinN[c]);
+    streamWriteU32(out_data, in_metadata->gainMapMinD[c]);
+    streamWriteS32(out_data, in_metadata->gainMapMaxN[c]);
+    streamWriteU32(out_data, in_metadata->gainMapMaxD[c]);
+    streamWriteU32(out_data, in_metadata->gainMapGammaN[c]);
+    streamWriteU32(out_data, in_metadata->gainMapGammaD[c]);
+    streamWriteS32(out_data, in_metadata->baseOffsetN[c]);
+    streamWriteU32(out_data, in_metadata->baseOffsetD[c]);
+    streamWriteS32(out_data, in_metadata->alternateOffsetN[c]);
+    streamWriteU32(out_data, in_metadata->alternateOffsetD[c]);
   }
 
   return g_no_error;
@@ -240,6 +236,14 @@ uhdr_error_info_t uhdr_gainmap_metadata_frac::decodeGainmapMetadata(
   if (useCommonDenominator) {
     uint32_t commonDenominator = 1u;
     UHDR_ERR_CHECK(streamReadU32(in_data, commonDenominator, pos))
+    if (commonDenominator == 0) {
+      uhdr_error_info_t status;
+      status.error_code = UHDR_CODEC_INVALID_PARAM;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "decoded gain map common denominator cannot be 0");
+      return status;
+    }
 
     UHDR_ERR_CHECK(streamReadU32(in_data, out_metadata->baseHdrHeadroomN, pos))
     out_metadata->baseHdrHeadroomD = commonDenominator;
@@ -277,6 +281,29 @@ uhdr_error_info_t uhdr_gainmap_metadata_frac::decodeGainmapMetadata(
     }
   }
 
+  // Applies to both layouts: a zero denominator yields NaN / SIGFPE once the
+  // rationals are converted to float, so reject it at parse time.
+  if (out_metadata->baseHdrHeadroomD == 0 || out_metadata->alternateHdrHeadroomD == 0) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "decoded gain map headroom denominator cannot be 0");
+    return status;
+  }
+  for (int c = 0; c < channelCount; ++c) {
+    if (out_metadata->gainMapMinD[c] == 0 || out_metadata->gainMapMaxD[c] == 0 ||
+        out_metadata->gainMapGammaD[c] == 0 || out_metadata->baseOffsetD[c] == 0 ||
+        out_metadata->alternateOffsetD[c] == 0) {
+      uhdr_error_info_t status;
+      status.error_code = UHDR_CODEC_INVALID_PARAM;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "decoded gain map channel %d denominator cannot be 0", c);
+      return status;
+    }
+  }
+
   // Fill the remaining values by copying those from the first channel.
   for (int c = channelCount; c < 3; ++c) {
     out_metadata->gainMapMinN[c] = out_metadata->gainMapMinN[0];
@@ -303,6 +330,14 @@ uhdr_error_info_t uhdr_gainmap_metadata_frac::decodeGainmapMetadata(
     return status;                                                                                 \
   }
 
+static uhdr_error_info_t invalidGainMapMetadata(const char *detail) {
+  uhdr_error_info_t status;
+  status.error_code = UHDR_CODEC_INVALID_PARAM;
+  status.has_detail = 1;
+  snprintf(status.detail, sizeof status.detail, "%s", detail);
+  return status;
+}
+
 uhdr_error_info_t uhdr_gainmap_metadata_frac::gainmapMetadataFractionToFloat(
     const uhdr_gainmap_metadata_frac *from, uhdr_gainmap_metadata_ext_t *to) {
   if (from == nullptr || to == nullptr) {
@@ -322,6 +357,11 @@ uhdr_error_info_t uhdr_gainmap_metadata_frac::gainmapMetadataFractionToFloat(
     UHDR_CHECK_NON_ZERO(from->gainMapMinD[i], "gainMapMin denominator");
     UHDR_CHECK_NON_ZERO(from->baseOffsetD[i], "baseOffset denominator");
     UHDR_CHECK_NON_ZERO(from->alternateOffsetD[i], "alternateOffset denominator");
+    if (static_cast<int64_t>(from->gainMapMaxN[i]) * from->gainMapMinD[i] <
+        static_cast<int64_t>(from->gainMapMinN[i]) * from->gainMapMaxD[i]) {
+      return invalidGainMapMetadata(
+          "decoded gain map maximum content boost is less than its minimum");
+    }
   }
 
   // jpeg supports only 8 bits per component, applying gainmap in inverse direction is unexpected
@@ -348,7 +388,7 @@ uhdr_error_info_t uhdr_gainmap_metadata_frac::gainmapMetadataFractionToFloat(
   to->hdr_capacity_min = exp2((float)from->baseHdrHeadroomN / from->baseHdrHeadroomD);
   to->use_base_cg = from->useBaseColorSpace;
 
-  return g_no_error;
+  return uhdr_validate_gainmap_metadata_descriptor(to);
 }
 
 uhdr_error_info_t uhdr_gainmap_metadata_frac::gainmapMetadataFloatToFraction(

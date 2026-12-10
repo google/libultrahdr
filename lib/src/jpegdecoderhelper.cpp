@@ -1,17 +1,11 @@
 /*
  * Copyright 2022 The Android Open Source Project
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+ * https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+ * <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+ * option. This file may not be copied, modified, or distributed
+ * except according to those terms.
  */
 
 #include <errno.h>
@@ -19,6 +13,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 #include "ultrahdr/ultrahdrcommon.h"
 #include "ultrahdr/jpegdecoderhelper.h"
@@ -30,6 +25,7 @@ namespace ultrahdr {
 static const uint32_t kAPP0Marker = JPEG_APP0;      // JFIF
 static const uint32_t kAPP1Marker = JPEG_APP0 + 1;  // EXIF, XMP
 static const uint32_t kAPP2Marker = JPEG_APP0 + 2;  // ICC, ISO Metadata
+static const uint32_t kAPP13Marker = JPEG_APP0 + 13;  // Photoshop/IPTC resources
 
 static constexpr uint8_t kICCSig[] = {
     'I', 'C', 'C', '_', 'P', 'R', 'O', 'F', 'I', 'L', 'E', '\0',
@@ -144,6 +140,42 @@ static void jpeg_extract_marker_payload(const j_decompress_ptr cinfo, const uint
   }
 }
 
+// Locate the selected payload in the original JPEG stream. The saved-marker list is incomplete
+// by design and is not a reliable source of byte offsets when other segments precede EXIF.
+static long find_marker_payload_offset(const uint8_t* image, size_t length, uint8_t marker_code,
+                                       const uint8_t* payload, size_t payload_length) {
+  if (image == nullptr || payload == nullptr || length < 2 || image[0] != 0xff ||
+      image[1] != 0xd8) {
+    return -1;
+  }
+
+  size_t pos = 2;
+  while (pos + 1 < length) {
+    if (image[pos] != 0xff) return -1;
+    while (pos < length && image[pos] == 0xff) ++pos;
+    if (pos >= length) return -1;
+
+    const uint8_t marker = image[pos++];
+    if (marker == 0xd9 || marker == 0xda) return -1;
+    if (marker == 0xd8 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (pos + 2 > length) return -1;
+
+    const size_t segment_length = (static_cast<size_t>(image[pos]) << 8) | image[pos + 1];
+    if (segment_length < 2 || segment_length > length - pos) return -1;
+    const size_t segment_payload_length = segment_length - 2;
+    const size_t segment_payload_offset = pos + 2;
+    if (marker == marker_code && segment_payload_length == payload_length &&
+        memcmp(image + segment_payload_offset, payload, payload_length) == 0) {
+      if (segment_payload_offset > static_cast<size_t>(std::numeric_limits<long>::max())) {
+        return -1;
+      }
+      return static_cast<long>(segment_payload_offset);
+    }
+    pos += segment_length;
+  }
+  return -1;
+}
+
 static uhdr_img_fmt_t getOutputSamplingFormat(const j_decompress_ptr cinfo) {
   if (cinfo->num_components == 1)
     return UHDR_IMG_FMT_8bppYCbCr400;
@@ -225,6 +257,8 @@ uhdr_error_info_t JpegDecoderHelper::decode(const void* image, size_t length, de
     jpeg_save_markers(&cinfo, kAPP0Marker, 0xFFFF);
     jpeg_save_markers(&cinfo, kAPP1Marker, 0xFFFF);
     jpeg_save_markers(&cinfo, kAPP2Marker, 0xFFFF);
+    // Keep APP13 in libjpeg's marker list so EXIF offsets remain correct when APP13 precedes it.
+    jpeg_save_markers(&cinfo, kAPP13Marker, 0xFFFF);
     int ret_val = jpeg_read_header(&cinfo, TRUE /* require an image to be present */);
     if (JPEG_HEADER_OK != ret_val) {
       status.error_code = UHDR_CODEC_ERROR;
@@ -241,6 +275,19 @@ uhdr_error_info_t JpegDecoderHelper::decode(const void* image, size_t length, de
     jpeg_extract_marker_payload(&cinfo, kAPP1Marker, kExifIdCode,
                                 sizeof kExifIdCode / sizeof kExifIdCode[0], mEXIFBuffer,
                                 mExifPayLoadOffset);
+    if (mExifPayLoadOffset >= 0) {
+      mExifPayLoadOffset = find_marker_payload_offset(
+          static_cast<const uint8_t*>(image), length, kAPP1Marker, mEXIFBuffer.data(),
+          mEXIFBuffer.size());
+      if (mExifPayLoadOffset < 0) {
+        status.error_code = UHDR_CODEC_ERROR;
+        status.has_detail = 1;
+        snprintf(status.detail, sizeof status.detail,
+                 "failed to locate extracted EXIF payload in JPEG source");
+        jpeg_destroy_decompress(&cinfo);
+        return status;
+      }
+    }
     jpeg_extract_marker_payload(&cinfo, kAPP2Marker, kICCSig, sizeof kICCSig / sizeof kICCSig[0],
                                 mICCBuffer, payloadOffset);
     jpeg_extract_marker_payload(&cinfo, kAPP2Marker, kIsoMetadataNameSpace,

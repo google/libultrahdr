@@ -1,17 +1,11 @@
 /*
  * Copyright 2023 The Android Open Source Project
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+ * https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+ * <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+ * option. This file may not be copied, modified, or distributed
+ * except according to those terms.
  */
 
 #ifndef ULTRAHDR_ULTRAHDRCOMMON_H
@@ -24,6 +18,8 @@
 #include <GLES3/gl3.h>
 #endif
 
+#include <array>
+#include <cfloat>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -180,6 +176,30 @@ typedef struct uhdr_memory_block {
   size_t m_capacity;                   /**< capacity */
 } uhdr_memory_block_t;                 /**< alias for struct uhdr_memory_block */
 
+/**\brief move-only buffer for transferring malloc-owned encoded output */
+typedef struct uhdr_owned_buffer {
+  uhdr_owned_buffer() noexcept;
+  ~uhdr_owned_buffer();
+
+  uhdr_owned_buffer(const uhdr_owned_buffer&) = delete;
+  uhdr_owned_buffer& operator=(const uhdr_owned_buffer&) = delete;
+  uhdr_owned_buffer(uhdr_owned_buffer&& other) noexcept;
+  uhdr_owned_buffer& operator=(uhdr_owned_buffer&& other) noexcept;
+
+  /** Releases prior ownership and adopts malloc/free-compatible storage. */
+  void reset(uint8_t* data = nullptr, size_t size = 0) noexcept;
+  uint8_t* data() const noexcept { return m_data; }
+  size_t size() const noexcept { return m_size; }
+
+ private:
+  uint8_t* m_data;
+  size_t m_size;
+} uhdr_owned_buffer_t; /**< alias for struct uhdr_owned_buffer */
+
+uhdr_error_info_t invalidOutputDestination();
+uhdr_error_info_t copyOwnedBufferToCompressedImage(const uhdr_owned_buffer_t& source,
+                                                    uhdr_compressed_image_t* dest);
+
 /**\brief extended raw image descriptor */
 typedef struct uhdr_raw_image_ext : uhdr_raw_image_t {
   uhdr_raw_image_ext(uhdr_img_fmt_t fmt, uhdr_color_gamut_t cg, uhdr_color_transfer_t ct,
@@ -193,9 +213,12 @@ typedef struct uhdr_raw_image_ext : uhdr_raw_image_t {
 typedef struct uhdr_compressed_image_ext : uhdr_compressed_image_t {
   uhdr_compressed_image_ext(uhdr_color_gamut_t cg, uhdr_color_transfer_t ct,
                             uhdr_color_range_t range, size_t sz);
+  uhdr_compressed_image_ext(uhdr_color_gamut_t cg, uhdr_color_transfer_t ct,
+                            uhdr_color_range_t range, uhdr_owned_buffer_t&& buffer);
 
  private:
   std::unique_ptr<ultrahdr::uhdr_memory_block> m_block;
+  uhdr_owned_buffer_t m_owned_buffer;
 } uhdr_compressed_image_ext_t; /**< alias for struct uhdr_compressed_image_ext */
 
 /*!\brief forward declaration for image effect descriptor */
@@ -403,6 +426,7 @@ struct uhdr_decoder_private : uhdr_codec_private {
 
   // internal data
   bool m_probed;
+  bool m_is_jpeg;
   std::unique_ptr<ultrahdr::uhdr_raw_image_ext_t> m_decoded_img_buffer;
   std::unique_ptr<ultrahdr::uhdr_raw_image_ext_t> m_gainmap_img_buffer;
   int m_img_wd, m_img_ht;
@@ -419,5 +443,269 @@ struct uhdr_decoder_private : uhdr_codec_private {
   uhdr_error_info_t m_probe_call_status;
   uhdr_error_info_t m_decode_call_status;
 };
+
+namespace ultrahdr {
+
+// Default configurations
+// gainmap image downscale factor
+static const int kMapDimensionScaleFactorDefault = 1;
+static const int kMapDimensionScaleFactorAndroidDefault = 4;
+
+// JPEG compress quality (0 ~ 100) for base image
+static const int kBaseCompressQualityDefault = 95;
+
+// JPEG compress quality (0 ~ 100) for gain map
+static const int kMapCompressQualityDefault = 95;
+static const int kMapCompressQualityAndroidDefault = 85;
+
+// Gain map calculation
+static const bool kUseMultiChannelGainMapDefault = true;
+static const bool kUseMultiChannelGainMapAndroidDefault = false;
+
+// encoding preset
+static const uhdr_enc_preset_t kEncSpeedPresetDefault = UHDR_USAGE_BEST_QUALITY;
+static const uhdr_enc_preset_t kEncSpeedPresetAndroidDefault = UHDR_USAGE_REALTIME;
+
+// Default gamma value for gain map
+static const float kGainMapGammaDefault = 1.0f;
+
+// The current JPEGR version that we encode to
+static const char* const kJpegrVersion = "1.0";
+
+class UltraHdr {
+ public:
+  UltraHdr(void* uhdrGLESCtxt = nullptr,
+           int mapDimensionScaleFactor = kMapDimensionScaleFactorAndroidDefault,
+           int mapCompressQuality = kMapCompressQualityAndroidDefault,
+           bool useMultiChannelGainMap = kUseMultiChannelGainMapAndroidDefault,
+           float gamma = kGainMapGammaDefault,
+           uhdr_enc_preset_t preset = kEncSpeedPresetAndroidDefault,
+           float minContentBoost = FLT_MIN, float maxContentBoost = FLT_MAX,
+           float targetDispPeakBrightness = -1.0f);
+
+  /*!\brief This function receives iso block and / or xmp block and parses gainmap metadata and fill
+   * the output descriptor. If both iso block and xmp block are available, then iso block is
+   * preferred over xmp.
+   *
+   * \param[in]       iso_data                  iso memory block
+   * \param[in]       iso_size                  iso block size
+   * \param[in]       xmp_data                  xmp memory block
+   * \param[in]       xmp_size                  xmp block size
+   * \param[in, out]  gainmap_metadata          gainmap metadata descriptor
+   *
+   * \return uhdr_error_info_t #UHDR_CODEC_OK if operation succeeds, uhdr_codec_err_t otherwise.
+   */
+  uhdr_error_info_t parseGainMapMetadata(uint8_t* iso_data, size_t iso_size, uint8_t* xmp_data,
+                                         size_t xmp_size, uint8_t* exif_data, int exif_size,
+                                         uhdr_gainmap_metadata_ext_t* uhdr_metadata);
+
+  /*!\brief This method is used to tone map a hdr image
+   *
+   * \param[in]            hdr_intent      hdr image descriptor
+   * \param[in, out]       sdr_intent      sdr image descriptor
+   *
+   * \return uhdr_error_info_t #UHDR_CODEC_OK if operation succeeds, uhdr_codec_err_t otherwise.
+   */
+  uhdr_error_info_t toneMap(uhdr_raw_image_t* hdr_intent, uhdr_raw_image_t* sdr_intent);
+
+  /*!\brief This method takes hdr intent and sdr intent and computes gainmap coefficient.
+   *
+   * This method is called in the encoding pipeline. It takes uncompressed 8-bit and 10-bit yuv
+   * images as input and calculates gainmap.
+   *
+   * NOTE: The input images must be the same resolution.
+   * NOTE: The SDR input is assumed to use the sRGB transfer function.
+   *
+   * \param[in]       sdr_intent               sdr intent raw input image descriptor
+   * \param[in]       hdr_intent               hdr intent raw input image descriptor
+   * \param[in, out]  gainmap_metadata         gainmap metadata descriptor
+   * \param[in, out]  gainmap_img              gainmap image descriptor
+   * \param[in]       sdr_is_601               (optional) if sdr_is_601 is true, then use BT.601
+   *                                           gamut to represent sdr intent regardless of the value
+   *                                           present in the sdr intent image descriptor
+   * \param[in]       use_luminance            (optional) used for single channel gainmap. If
+   *                                           use_luminance is true, gainmap calculation is based
+   *                                           on the pixel's luminance which is a weighted
+   *                                           combination of r, g, b channels; otherwise, gainmap
+   *                                           calculation is based of the maximun value of r, g, b
+   *                                           channels.
+   *
+   * \return uhdr_error_info_t #UHDR_CODEC_OK if operation succeeds, uhdr_codec_err_t otherwise.
+   */
+  uhdr_error_info_t generateGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_image_t* hdr_intent,
+                                    uhdr_gainmap_metadata_ext_t* gainmap_metadata,
+                                    std::unique_ptr<uhdr_raw_image_ext_t>& gainmap_img,
+                                    bool sdr_is_601 = false, bool use_luminance = true);
+
+  /*!\brief This method takes sdr intent, gainmap image and gainmap metadata and computes hdr
+   * intent. This method is called in the decoding pipeline. The output hdr intent image will have
+   * same color gamut as sdr intent.
+   *
+   * NOTE: The SDR input is assumed to use the sRGB transfer function.
+   * NOTE: `dest->w` and `dest->h` must equal `sdr_intent->w` and `sdr_intent->h`. Row padding is
+   * supported by setting the destination packed stride to a value greater than or equal to
+   * `dest->w`.
+   *
+   * \param[in]       sdr_intent               sdr intent raw input image descriptor
+   * \param[in]       gainmap_img              gainmap image descriptor
+   * \param[in]       gainmap_metadata         gainmap metadata descriptor
+   * \param[in]       output_ct                output color transfer
+   * \param[in]       output_format            output pixel format
+   * \param[in]       max_display_boost        the maximum available boost supported by a
+   *                                           display, the value must be greater than or equal
+   *                                           to 1.0
+   * \param[in, out]  dest                     output image descriptor to store output
+   *
+   * \return uhdr_error_info_t #UHDR_CODEC_OK if operation succeeds, uhdr_codec_err_t otherwise.
+   */
+  uhdr_error_info_t applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_image_t* gainmap_img,
+                                 uhdr_gainmap_metadata_ext_t* gainmap_metadata,
+                                 uhdr_color_transfer_t output_ct, uhdr_img_fmt_t output_format,
+                                 float max_display_boost, uhdr_raw_image_t* dest);
+
+  /*!\brief This method is used to convert a raw image from one gamut space to another gamut space
+   * in-place.
+   *
+   * \param[in, out]  image              raw image descriptor
+   * \param[in]       src_encoding       input gamut space
+   * \param[in]       dst_encoding       destination gamut space
+   *
+   * \return uhdr_error_info_t #UHDR_CODEC_OK if operation succeeds, uhdr_codec_err_t otherwise.
+   */
+  uhdr_error_info_t convertYuv(uhdr_raw_image_t* image, uhdr_color_gamut_t src_encoding,
+                               uhdr_color_gamut_t dst_encoding);
+
+ protected:
+  /*!\brief set gain map dimension scale factor
+   * NOTE: Applicable only in encoding scenario
+   *
+   * \param[in]       mapDimensionScaleFactor      scale factor
+   *
+   * \return none
+   */
+  void setMapDimensionScaleFactor(int mapDimensionScaleFactor) {
+    this->mMapDimensionScaleFactor = mapDimensionScaleFactor;
+  }
+
+  /*!\brief get gain map dimension scale factor
+   * NOTE: Applicable only in encoding scenario
+   *
+   * \return mapDimensionScaleFactor
+   */
+  int getMapDimensionScaleFactor() { return this->mMapDimensionScaleFactor; }
+
+  /*!\brief set gain map compression quality factor
+   * NOTE: Applicable only in encoding scenario
+   *
+   * \param[in]       mapCompressQuality      quality factor for gain map image compression
+   *
+   * \return none
+   */
+  void setMapCompressQuality(int mapCompressQuality) {
+    this->mMapCompressQuality = mapCompressQuality;
+  }
+
+  /*!\brief get gain map quality factor
+   * NOTE: Applicable only in encoding scenario
+   *
+   * \return quality factor
+   */
+  int getMapCompressQuality() { return this->mMapCompressQuality; }
+
+  /*!\brief set gain map gamma
+   * NOTE: Applicable only in encoding scenario
+   *
+   * \param[in]       gamma      gamma parameter that is used for gain map calculation
+   *
+   * \return none
+   */
+  void setGainMapGamma(float gamma) { this->mGamma = gamma; }
+
+  /*!\brief get gain map gamma
+   * NOTE: Applicable only in encoding scenario
+   *
+   * \return gamma parameter
+   */
+  float getGainMapGamma() { return this->mGamma; }
+
+  /*!\brief enable / disable multi channel gain map
+   * NOTE: Applicable only in encoding scenario
+   *
+   * \param[in]       useMultiChannelGainMap      enable / disable multi channel gain map
+   *
+   * \return none
+   */
+  void setUseMultiChannelGainMap(bool useMultiChannelGainMap) {
+    this->mUseMultiChannelGainMap = useMultiChannelGainMap;
+  }
+
+  /*!\brief check if multi channel gain map is enabled
+   * NOTE: Applicable only in encoding scenario
+   *
+   * \return true if multi channel gain map is enabled, false otherwise
+   */
+  bool isUsingMultiChannelGainMap() { return this->mUseMultiChannelGainMap; }
+
+  /*!\brief set gain map min and max content boost
+   * NOTE: Applicable only in encoding scenario
+   *
+   * \param[in]       minBoost      gain map min content boost
+   * \param[in]       maxBoost      gain map max content boost
+   *
+   * \return none
+   */
+  void setGainMapMinMaxContentBoost(float minBoost, float maxBoost) {
+    this->mMinContentBoost = minBoost;
+    this->mMaxContentBoost = maxBoost;
+  }
+
+  /*!\brief get gain map min max content boost
+   * NOTE: Applicable only in encoding scenario
+   *
+   * \param[out]       minBoost      gain map min content boost
+   * \param[out]       maxBoost      gain map max content boost
+   *
+   * \return none
+   */
+  void getGainMapMinMaxContentBoost(float& minBoost, float& maxBoost) {
+    minBoost = this->mMinContentBoost;
+    maxBoost = this->mMaxContentBoost;
+  }
+
+  // Configurations
+  void* mUhdrGLESCtxt;              // opengl es context
+  int mMapDimensionScaleFactor;     // gain map scale factor
+  int mMapCompressQuality;          // gain map quality factor
+  bool mUseMultiChannelGainMap;     // enable multichannel gain map
+  float mGamma;                     // gain map gamma parameter
+  uhdr_enc_preset_t mEncPreset;     // encoding speed preset
+  float mMinContentBoost;           // min content boost recommendation
+  float mMaxContentBoost;           // max content boost recommendation
+  float mTargetDispPeakBrightness;  // target display max luminance in nits
+};
+
+/*
+ * Holds tonemapping results of a pixel
+ */
+struct GlobalTonemapOutputs {
+  std::array<float, 3> rgb_out;
+  float y_hdr;
+  float y_sdr;
+};
+
+/*!\brief Applies a global tone mapping, based on Chrome's HLG/PQ rendering implemented at
+ *  https://source.chromium.org/chromium/chromium/src/+/main:ui/gfx/color_transform.cc;l=1197-1252;drc=ac505aff1d29ec3bfcf317cb77d5e196a3664e92
+ *
+ * \param[in]       rgb_in              hdr intent pixel in array format.
+ * \param[in]       headroom            ratio between hdr and sdr peak luminances. Must be greater
+ *                                      than 1. If the input is normalized, then this is used to
+ *                                      stretch it linearly from [0.0..1.0] to [0.0..headroom]
+ * \param[in]       is_normalized       marker to differentiate, if the input is normalized.
+ *
+ * \return tonemapped pixel in the normalized range [0.0..1.0]
+ */
+GlobalTonemapOutputs globalTonemap(const std::array<float, 3>& rgb_in, float headroom,
+                                   bool is_normalized);
+}  // namespace ultrahdr
 
 #endif  // ULTRAHDR_ULTRAHDRCOMMON_H

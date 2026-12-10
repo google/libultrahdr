@@ -1,17 +1,11 @@
 /*
  * Copyright 2024 The Android Open Source Project
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+ * https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+ * <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+ * option. This file may not be copied, modified, or distributed
+ * except according to those terms.
  */
 
 #include "ultrahdr/ultrahdrcommon.h"
@@ -72,6 +66,11 @@ void uhdr_opengl_ctxt::init_opengl_ctxt() {
   RET_IF_TRUE(!eglMakeCurrent(mEGLDisplay, mEGLSurface, mEGLSurface, mEGLContext),
               "eglMakeCurrent() failed")
 #undef RET_IF_TRUE
+
+  // Image buffers handed to and read from this context are tightly packed (rows are w * bpp
+  // bytes), so texture uploads and read backs must not assume the default 4-byte row alignment.
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
 
   setup_quad();
 }
@@ -190,9 +189,7 @@ GLuint uhdr_opengl_ctxt::create_texture(uhdr_img_fmt_t fmt, int w, int h, void* 
       glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w, h * 3 / 2, 0, GL_RED, GL_UNSIGNED_BYTE, data);
       break;
     case UHDR_IMG_FMT_8bppYCbCr400:
-      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
       glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w, h, 0, GL_RED, GL_UNSIGNED_BYTE, data);
-      glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
       break;
     case UHDR_IMG_FMT_32bppRGBA8888:
       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
@@ -349,9 +346,7 @@ void uhdr_opengl_ctxt::read_texture(GLuint* texture, uhdr_img_fmt_t fmt, int w, 
   } else if (fmt == UHDR_IMG_FMT_64bppRGBAHalfFloat) {
     glReadPixels(0, 0, w, h, GL_RGBA, GL_HALF_FLOAT, data);
   } else if (fmt == UHDR_IMG_FMT_8bppYCbCr400) {
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, w, h, GL_RED, GL_UNSIGNED_BYTE, data);
-    glPixelStorei(GL_PACK_ALIGNMENT, 4);
   }
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   glDeleteFramebuffers(1, &frm_buffer);

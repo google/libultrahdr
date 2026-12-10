@@ -1,17 +1,11 @@
 /*
  * Copyright 2022 The Android Open Source Project
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+ * https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+ * <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+ * option. This file may not be copied, modified, or distributed
+ * except according to those terms.
  */
 
 #ifdef _WIN32
@@ -140,7 +134,13 @@ unsigned int GetCPUCoreCount() { return (std::max)(1u, std::thread::hardware_con
 
 JpegR::JpegR(void* uhdrGLESCtxt, int mapDimensionScaleFactor, int mapCompressQuality,
              bool useMultiChannelGainMap, float gamma, uhdr_enc_preset_t preset,
-             float minContentBoost, float maxContentBoost, float targetDispPeakBrightness) {
+             float minContentBoost, float maxContentBoost, float targetDispPeakBrightness)
+    : UltraHdr(uhdrGLESCtxt, mapDimensionScaleFactor, mapCompressQuality, useMultiChannelGainMap,
+               gamma, preset, minContentBoost, maxContentBoost, targetDispPeakBrightness) {}
+
+UltraHdr::UltraHdr(void* uhdrGLESCtxt, int mapDimensionScaleFactor, int mapCompressQuality,
+                   bool useMultiChannelGainMap, float gamma, uhdr_enc_preset_t preset,
+                   float minContentBoost, float maxContentBoost, float targetDispPeakBrightness) {
   mUhdrGLESCtxt = uhdrGLESCtxt;
   mMapDimensionScaleFactor = mapDimensionScaleFactor;
   mMapCompressQuality = mapCompressQuality;
@@ -161,9 +161,14 @@ JpegR::JpegR(void* uhdrGLESCtxt, int mapDimensionScaleFactor, int mapCompressQua
  *                 (4 bytes offset to FF sign, the byte after FF E1 XX XX <this byte>).
  * @param exif_size exif size without the initial 4 bytes, aligned with jpegdecoder.getEXIFSize().
  */
-static void copyJpegWithoutExif(uhdr_compressed_image_t* pDest, uhdr_compressed_image_t* pSource,
+static bool copyJpegWithoutExif(uhdr_compressed_image_t* pDest, uhdr_compressed_image_t* pSource,
                                 size_t exif_pos, size_t exif_size) {
   const size_t exif_offset = 4;  // exif_pos has 4 bytes offset to the FF sign
+  if (pDest == nullptr || pSource == nullptr || pSource->data == nullptr || exif_pos < exif_offset ||
+      exif_pos > pSource->data_sz || exif_size > pSource->data_sz - exif_pos ||
+      exif_offset > pSource->data_sz - exif_size) {
+    return false;
+  }
   pDest->data_sz = pSource->data_sz - exif_size - exif_offset;
   pDest->data = new uint8_t[pDest->data_sz];
   pDest->capacity = pDest->data_sz;
@@ -173,6 +178,7 @@ static void copyJpegWithoutExif(uhdr_compressed_image_t* pDest, uhdr_compressed_
   memcpy(pDest->data, pSource->data, exif_pos - exif_offset);
   memcpy((uint8_t*)pDest->data + exif_pos - exif_offset,
          (uint8_t*)pSource->data + exif_pos + exif_size, pSource->data_sz - exif_pos - exif_size);
+  return true;
 }
 
 /* Encode API-0 */
@@ -433,8 +439,8 @@ uhdr_error_info_t JpegR::encodeJPEGR(uhdr_compressed_image_t* base_img_compresse
   return g_no_error;
 }
 
-uhdr_error_info_t JpegR::convertYuv(uhdr_raw_image_t* image, uhdr_color_gamut_t src_encoding,
-                                    uhdr_color_gamut_t dst_encoding) {
+uhdr_error_info_t UltraHdr::convertYuv(uhdr_raw_image_t* image, uhdr_color_gamut_t src_encoding,
+                                       uhdr_color_gamut_t dst_encoding) {
   const std::array<float, 9>* coeffs_ptr = nullptr;
   uhdr_error_info_t status = g_no_error;
 
@@ -527,10 +533,11 @@ uhdr_error_info_t JpegR::compressGainMap(uhdr_raw_image_t* gainmap_img,
   return jpeg_enc_obj->compressImage(gainmap_img, mMapCompressQuality, nullptr, 0);
 }
 
-uhdr_error_info_t JpegR::generateGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_image_t* hdr_intent,
-                                         uhdr_gainmap_metadata_ext_t* gainmap_metadata,
-                                         std::unique_ptr<uhdr_raw_image_ext_t>& gainmap_img,
-                                         bool sdr_is_601, bool use_luminance) {
+uhdr_error_info_t UltraHdr::generateGainMap(uhdr_raw_image_t* sdr_intent,
+                                            uhdr_raw_image_t* hdr_intent,
+                                            uhdr_gainmap_metadata_ext_t* gainmap_metadata,
+                                            std::unique_ptr<uhdr_raw_image_ext_t>& gainmap_img,
+                                            bool sdr_is_601, bool use_luminance) {
   uhdr_error_info_t status = g_no_error;
 
   if (sdr_intent->fmt != UHDR_IMG_FMT_24bppYCbCr444 &&
@@ -838,6 +845,9 @@ uhdr_error_info_t JpegR::generateGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
                                  hdrGamutConversionFn, sdrGamutConversionFn, luminanceFn,
                                  sdrYuvToRgbFn, hdrYuvToRgbFn, sdr_sample_pixel_fn,
                                  hdr_sample_pixel_fn, hdr_white_nits, use_luminance]() -> void {
+    const float sdr_offset_nits = kSdrOffset * kSdrWhiteNits;
+    const float hdr_offset_nits = kHdrOffset * kSdrWhiteNits;
+
     uhdr_memory_block_t gainmap_mem((size_t)map_width * map_height * sizeof(float) *
                                     (mUseMultiChannelGainMap ? 3 : 1));
     float* gainmap_data = reinterpret_cast<float*>(gainmap_mem.m_buffer.get());
@@ -853,7 +863,8 @@ uhdr_error_info_t JpegR::generateGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
         [this, sdr_intent, hdr_intent, gainmap_data, map_width, hdrInvOetf, hdrLuminanceFn,
          hdrOotfFn, hdrGamutConversionFn, sdrGamutConversionFn, luminanceFn, sdrYuvToRgbFn,
          hdrYuvToRgbFn, sdr_sample_pixel_fn, hdr_sample_pixel_fn, hdr_white_nits, use_luminance,
-         &gainmap_min, &gainmap_max, &gainmap_minmax, &jobQueue]() -> void {
+         sdr_offset_nits, hdr_offset_nits, &gainmap_min, &gainmap_max, &gainmap_minmax,
+         &jobQueue]() -> void {
       unsigned int rowStart, rowEnd;
       const bool isHdrIntentRgb = isPixelFormatRgb(hdr_intent->fmt);
       const bool isSdrIntentRgb = isPixelFormatRgb(sdr_intent->fmt);
@@ -901,9 +912,12 @@ uhdr_error_info_t JpegR::generateGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
               Color hdr_rgb_nits = hdr_rgb * hdrSampleToNitsFactor;
               size_t pixel_idx = (x + y * map_width) * 3;
 
-              gainmap_data[pixel_idx] = computeGain(sdr_rgb_nits.r, hdr_rgb_nits.r);
-              gainmap_data[pixel_idx + 1] = computeGain(sdr_rgb_nits.g, hdr_rgb_nits.g);
-              gainmap_data[pixel_idx + 2] = computeGain(sdr_rgb_nits.b, hdr_rgb_nits.b);
+              gainmap_data[pixel_idx] =
+                  computeGain(sdr_rgb_nits.r, hdr_rgb_nits.r, sdr_offset_nits, hdr_offset_nits);
+              gainmap_data[pixel_idx + 1] =
+                  computeGain(sdr_rgb_nits.g, hdr_rgb_nits.g, sdr_offset_nits, hdr_offset_nits);
+              gainmap_data[pixel_idx + 2] =
+                  computeGain(sdr_rgb_nits.b, hdr_rgb_nits.b, sdr_offset_nits, hdr_offset_nits);
               for (int i = 0; i < 3; i++) {
                 gainmap_min_th[i] = (std::min)(gainmap_data[pixel_idx + i], gainmap_min_th[i]);
                 gainmap_max_th[i] = (std::max)(gainmap_data[pixel_idx + i], gainmap_max_th[i]);
@@ -921,7 +935,8 @@ uhdr_error_info_t JpegR::generateGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
               }
 
               size_t pixel_idx = x + y * map_width;
-              gainmap_data[pixel_idx] = computeGain(sdr_y_nits, hdr_y_nits);
+              gainmap_data[pixel_idx] =
+                  computeGain(sdr_y_nits, hdr_y_nits, sdr_offset_nits, hdr_offset_nits);
               gainmap_min_th[0] = (std::min)(gainmap_data[pixel_idx], gainmap_min_th[0]);
               gainmap_max_th[0] = (std::max)(gainmap_data[pixel_idx], gainmap_max_th[0]);
             }
@@ -971,13 +986,17 @@ uhdr_error_info_t JpegR::generateGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
       // error during affine map and inverse affine map.
       gainmap_min[index] = (std::clamp)(gainmap_min[index], -14.3f, 15.6f);
       gainmap_max[index] = (std::clamp)(gainmap_max[index], -14.3f, 15.6f);
-      if (this->mMaxContentBoost != FLT_MAX) {
-        float suggestion = log2(this->mMaxContentBoost);
-        gainmap_max[index] = (std::min)(gainmap_max[index], suggestion);
-      }
-      if (this->mMinContentBoost != FLT_MIN) {
-        float suggestion = log2(this->mMinContentBoost);
-        gainmap_min[index] = (std::max)(gainmap_min[index], suggestion);
+      // The client's min and max content boost are recommendations. Apply them only where they
+      // overlap the computed range. If they do not overlap, keep the computed range: clamping
+      // each end on its own would leave max < min, and clamping both ends to one bound would
+      // collapse the range and flatten the gain map.
+      const float lo =
+          this->mMinContentBoost != FLT_MIN ? log2(this->mMinContentBoost) : gainmap_min[index];
+      const float hi =
+          this->mMaxContentBoost != FLT_MAX ? log2(this->mMaxContentBoost) : gainmap_max[index];
+      if ((std::max)(gainmap_min[index], lo) <= (std::min)(gainmap_max[index], hi)) {
+        gainmap_min[index] = (std::max)(gainmap_min[index], lo);
+        gainmap_max[index] = (std::min)(gainmap_max[index], hi);
       }
       if (fabs(gainmap_max[index] - gainmap_min[index]) < FLT_EPSILON) {
         gainmap_max[index] += 0.1f;  // to avoid div by zero during affine transform
@@ -1196,8 +1215,15 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
                "contains exif, unsure which one to use");
       return status;
     }
-    copyJpegWithoutExif(&new_jpg_image, sdr_intent_compressed, decoder.getEXIFPos(),
-                        decoder.getEXIFSize());
+    if (!copyJpegWithoutExif(&new_jpg_image, sdr_intent_compressed, decoder.getEXIFPos(),
+                             decoder.getEXIFSize())) {
+      uhdr_error_info_t status;
+      status.error_code = UHDR_CODEC_INVALID_PARAM;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "invalid EXIF position or size in compressed base image");
+      return status;
+    }
     dest_data.reset(reinterpret_cast<uint8_t*>(new_jpg_image.data));
     exif_from_jpg.data = decoder.getEXIFPtr();
     exif_from_jpg.data_sz = decoder.getEXIFSize();
@@ -1207,11 +1233,33 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
   uhdr_compressed_image_t* final_primary_jpg_image_ptr =
       new_jpg_image.data_sz == 0 ? sdr_intent_compressed : &new_jpg_image;
 
+  // If the primary JPEG already carries an ICC profile and none was passed in, reuse it so the
+  // "Write ICC" block below emits it; the APP marker skip in the reorder loop would otherwise
+  // silently drop it from the output.
+  if (pIcc == nullptr && decoder.getICCSize() > 0) {
+    pIcc = decoder.getICCPtr();
+    icc_size = decoder.getICCSize();
+  }
+
   size_t pos = 0;
   // Begin primary image
   // Write SOI
   UHDR_ERR_CHECK(Write(dest, &photos_editing_formats::image_io::JpegMarker::kStart, 1, pos));
   UHDR_ERR_CHECK(Write(dest, &photos_editing_formats::image_io::JpegMarker::kSOI, 1, pos));
+
+  // -- Extract APP0(JFIF) from base JPEG and write it first (per JFIF spec, APP0 must be first) --
+  {
+    uint8_t* base_data = (uint8_t*)final_primary_jpg_image_ptr->data;
+    size_t base_size = final_primary_jpg_image_ptr->data_sz;
+    // OOB check: need marker (2 bytes) + segment length field (2 bytes)
+    if (base_size >= 6 && base_data[2] == 0xFF && base_data[3] == 0xE0) {
+        int jfif_len = (base_data[4] << 8) | base_data[5];
+        // OOB check: the segment must fit within the base data
+        if (2 + 2 + static_cast<size_t>(jfif_len) <= base_size) {
+            UHDR_ERR_CHECK(Write(dest, &base_data[2], 2 + jfif_len, pos));
+        }
+    }
+  }
 
   // Write EXIF
   if (pExif != nullptr) {
@@ -1268,12 +1316,78 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
     UHDR_ERR_CHECK(Write(dest, &zero, 1, pos));  // 2 bytes writer_version: (00 00)
   }
 
-  // Prepare and write MPF
+  // -- Parse and reorder primary JPEG data --
+  // Standard order: SOI -> APP0(JFIF) -> APP1(XMP) -> APP2(ICC) -> APP2(ISO) -> DQT/SOF/DHT -> APP2(MPF) -> SOS
+  // libjpeg-turbo encodes the base JPEG as: SOI -> APP0(JFIF) -> DQTx2 -> SOF0 -> DHTx4 -> SOS -> data -> EOI
+  // We need to:
+  //   1. Extract APP0(JFIF) and write it immediately after SOI (before our XMP/ISO/ICC)
+  //   2. Write DQT/SOF/DHT from the base JPEG
+  //   3. Then write MPF (right before SOS)
+  //   4. Then write SOS + compressed data
+
+  uint8_t* base_data = (uint8_t*)final_primary_jpg_image_ptr->data;
+  size_t base_size = final_primary_jpg_image_ptr->data_sz;
+  size_t base_pos = 2;  // skip SOI (base_data[0..1] = FF D8)
+
+  // -- Skip APP0(JFIF) in base JPEG data (already written above) --
+  if (base_pos + 4 <= base_size && base_data[base_pos] == 0xFF && base_data[base_pos+1] == 0xE0) {
+      int jfif_len = (base_data[base_pos+2] << 8) | base_data[base_pos+3];
+      base_pos += 2 + jfif_len;
+  }
+
+  // -- Write marker segments (DQT, SOF, DHT) up to SOS --
+  size_t sos_offset = 0;
+  while (base_pos < base_size) {
+      if (base_data[base_pos] != 0xFF) break;
+      if (base_pos + 1 >= base_size) break;  // guard against truncated data
+      uint8_t marker = base_data[base_pos+1];
+      if (marker == 0xFF) {
+          // JPEG permits repeated 0xFF fill bytes before a marker code. Keep the final
+          // 0xFF as the marker prefix so the normal segment parsing below can consume it.
+          while (base_pos + 2 < base_size && base_data[base_pos+1] == 0xFF) ++base_pos;
+          if (base_pos + 1 >= base_size || base_data[base_pos+1] == 0xFF) break;
+          marker = base_data[base_pos+1];
+      }
+      if (marker == 0xDA) {            // SOS - stop here, MPF goes before this
+          sos_offset = base_pos;
+          break;
+      }
+      if (marker == 0x00) { base_pos += 2; continue; }
+      if (marker >= 0xD0 && marker <= 0xD7) { base_pos += 2; continue; }
+      if (marker == 0xD9) break;      // EOI - shouldn't happen here but guard
+      // OOB check: need at least 2 bytes for the segment length field
+      if (base_pos + 4 > base_size) break;
+      int seg_len = (base_data[base_pos+2] << 8) | base_data[base_pos+3];
+      // OOB check: the segment must fit within the remaining data
+      if (base_pos + 2 + static_cast<size_t>(seg_len) > base_size) break;
+      // Preserve APP13 resources; unlike JFIF/XMP/ICC/ISO, they are not regenerated.
+      if (marker >= 0xE0 && marker <= 0xEF && marker != 0xED) {
+        base_pos += 2 + seg_len;
+        continue;
+      }
+      UHDR_ERR_CHECK(Write(dest, &base_data[base_pos], 2 + seg_len, pos));
+      base_pos += 2 + seg_len;
+  }
+
+  // The reorder path depends on locating SOS in the base JPEG; without it the primary image
+  // would be emitted without its entropy-coded data, producing a corrupt file.
+  if (sos_offset == 0) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "SOS marker not found while reordering base jpeg segments, unable to append gainmap");
+    return status;
+  }
+
+  // -- Write MPF (right before SOS, per CIPA DC-007) --
   {
     const size_t length = 2 + calculateMpfSize();
     const uint8_t lengthH = ((length >> 8) & 0xff);
     const uint8_t lengthL = (length & 0xff);
-    size_t primary_image_size = pos + length + final_primary_jpg_image_ptr->data_sz;
+    // primary image size = bytes written so far + MPF APP2 block (2 bytes marker + length)
+    //                    + SOS through EOI copied from the base JPEG
+    size_t primary_image_size = pos + 2 + length + (base_size - sos_offset);
     // between APP2 + package size + signature
     // ff e2 00 58 4d 50 46 00
     // 2 + 2 + 4 = 8 (bytes)
@@ -1288,10 +1402,9 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
     UHDR_ERR_CHECK(Write(dest, (void*)mpf->getData(), mpf->getLength(), pos));
   }
 
-  // Write primary image
-  UHDR_ERR_CHECK(Write(dest, (uint8_t*)final_primary_jpg_image_ptr->data + 2,
-                       final_primary_jpg_image_ptr->data_sz - 2, pos));
-  // Finish primary image
+  // -- Write SOS + compressed data + EOI --
+  UHDR_ERR_CHECK(Write(dest, &base_data[sos_offset], base_size - sos_offset, pos));
+  // Finish primary image - EOI is already included in the base JPEG data
 
   // Begin secondary image (gain map)
   // Write SOI
@@ -1337,22 +1450,35 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
 
 uhdr_error_info_t JpegR::getJPEGRInfo(uhdr_compressed_image_t* uhdr_compressed_img,
                                       jr_info_ptr uhdr_image_info) {
+  return getJPEGRInfo(uhdr_compressed_img, uhdr_image_info, true, false);
+}
+
+uhdr_error_info_t JpegR::getJPEGRInfoForProbe(uhdr_compressed_image_t* uhdr_compressed_img,
+                                              jr_info_ptr uhdr_image_info) {
+  return getJPEGRInfo(uhdr_compressed_img, uhdr_image_info, false, true);
+}
+
+uhdr_error_info_t JpegR::getJPEGRInfo(uhdr_compressed_image_t* uhdr_compressed_img,
+                                      jr_info_ptr uhdr_image_info, bool copy_image_data,
+                                      bool require_mpf_association) {
   uhdr_compressed_image_t primary_image, gainmap;
 
-  UHDR_ERR_CHECK(extractPrimaryImageAndGainMap(uhdr_compressed_img, &primary_image, &gainmap))
+  UHDR_ERR_CHECK(extractPrimaryImageAndGainMap(uhdr_compressed_img, &primary_image, &gainmap,
+                                               require_mpf_association))
 
   UHDR_ERR_CHECK(parseJpegInfo(&primary_image, uhdr_image_info->primaryImgInfo,
-                               &uhdr_image_info->width, &uhdr_image_info->height))
+                               &uhdr_image_info->width, &uhdr_image_info->height, copy_image_data))
   if (uhdr_image_info->gainmapImgInfo != nullptr) {
-    UHDR_ERR_CHECK(parseJpegInfo(&gainmap, uhdr_image_info->gainmapImgInfo))
+    UHDR_ERR_CHECK(
+        parseJpegInfo(&gainmap, uhdr_image_info->gainmapImgInfo, nullptr, nullptr, copy_image_data))
   }
 
   return g_no_error;
 }
 
-uhdr_error_info_t JpegR::parseGainMapMetadata(uint8_t* iso_data, size_t iso_size, uint8_t* xmp_data,
-                                              size_t xmp_size,
-                                              uhdr_gainmap_metadata_ext_t* uhdr_metadata) {
+uhdr_error_info_t UltraHdr::parseGainMapMetadata(uint8_t* iso_data, size_t iso_size, uint8_t* xmp_data,
+                                                 size_t xmp_size, uint8_t* exif_data, int exif_size,
+                                                 uhdr_gainmap_metadata_ext_t* uhdr_metadata) {
   if (iso_size > 0) {
     if (iso_size < kIsoNameSpace.size() + 1) {
       uhdr_error_info_t status;
@@ -1373,7 +1499,7 @@ uhdr_error_info_t JpegR::parseGainMapMetadata(uint8_t* iso_data, size_t iso_size
     UHDR_ERR_CHECK(uhdr_gainmap_metadata_frac::gainmapMetadataFractionToFloat(&decodedMetadata,
                                                                               uhdr_metadata));
   } else if (xmp_size > 0) {
-    UHDR_ERR_CHECK(getMetadataFromXMP(xmp_data, xmp_size, uhdr_metadata));
+    UHDR_ERR_CHECK(getMetadataFromXMP(xmp_data, xmp_size, exif_data, exif_size, uhdr_metadata));
   } else {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_INVALID_PARAM;
@@ -1416,10 +1542,11 @@ uhdr_error_info_t JpegR::decodeJPEGR(uhdr_compressed_image_t* uhdr_compressed_im
 
   uhdr_gainmap_metadata_ext_t uhdr_metadata;
   if (gainmap_metadata != nullptr || output_ct != UHDR_CT_SRGB) {
-    UHDR_ERR_CHECK(parseGainMapMetadata(static_cast<uint8_t*>(jpeg_dec_obj_gm.getIsoMetadataPtr()),
-                                        jpeg_dec_obj_gm.getIsoMetadataSize(),
-                                        static_cast<uint8_t*>(jpeg_dec_obj_gm.getXMPPtr()),
-                                        jpeg_dec_obj_gm.getXMPSize(), &uhdr_metadata))
+    UHDR_ERR_CHECK(parseGainMapMetadata(
+        static_cast<uint8_t*>(jpeg_dec_obj_gm.getIsoMetadataPtr()),
+        jpeg_dec_obj_gm.getIsoMetadataSize(), static_cast<uint8_t*>(jpeg_dec_obj_gm.getXMPPtr()),
+        jpeg_dec_obj_gm.getXMPSize(), static_cast<uint8_t*>(jpeg_dec_obj_sdr.getEXIFPtr()),
+        jpeg_dec_obj_sdr.getEXIFSize(), &uhdr_metadata))
     if (gainmap_metadata != nullptr) {
       std::copy(uhdr_metadata.min_content_boost, uhdr_metadata.min_content_boost + 3,
                 gainmap_metadata->min_content_boost);
@@ -1450,11 +1577,58 @@ uhdr_error_info_t JpegR::decodeJPEGR(uhdr_compressed_image_t* uhdr_compressed_im
   return g_no_error;
 }
 
-uhdr_error_info_t JpegR::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_image_t* gainmap_img,
+uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_image_t* gainmap_img,
                                       uhdr_gainmap_metadata_ext_t* gainmap_metadata,
                                       uhdr_color_transfer_t output_ct,
                                       [[maybe_unused]] uhdr_img_fmt_t output_format,
                                       float max_display_boost, uhdr_raw_image_t* dest) {
+  if (dest == nullptr || dest->planes[UHDR_PLANE_PACKED] == nullptr) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "apply gainmap method received nullptr for destination image or plane pointer");
+    return status;
+  }
+  if (dest->w != sdr_intent->w || dest->h != sdr_intent->h) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "destination image dimensions %ux%u do not match output dimensions %ux%u", dest->w,
+             dest->h, sdr_intent->w, sdr_intent->h);
+    return status;
+  }
+  if (dest->stride[UHDR_PLANE_PACKED] < sdr_intent->w) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "destination stride (%u) cannot be less than output width (%u)",
+             dest->stride[UHDR_PLANE_PACKED], sdr_intent->w);
+    return status;
+  }
+  if (output_ct != UHDR_CT_LINEAR && output_ct != UHDR_CT_HLG && output_ct != UHDR_CT_PQ) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "apply gainmap method expects output color transfer to be one of "
+             "{UHDR_CT_LINEAR, UHDR_CT_HLG, UHDR_CT_PQ}. Received %d",
+             output_ct);
+    return status;
+  }
+  if ((output_ct == UHDR_CT_LINEAR && dest->fmt != UHDR_IMG_FMT_64bppRGBAHalfFloat) ||
+      ((output_ct == UHDR_CT_HLG || output_ct == UHDR_CT_PQ) &&
+       dest->fmt != UHDR_IMG_FMT_32bppRGBA1010102)) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "unsupported destination pixel format %d for output color transfer %d",
+             dest->fmt, output_ct);
+    return status;
+  }
   if (gainmap_metadata->version.compare(kJpegrVersion)) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
@@ -1467,14 +1641,17 @@ uhdr_error_info_t JpegR::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_ima
   UHDR_ERR_CHECK(uhdr_validate_gainmap_metadata_descriptor(gainmap_metadata));
   if (sdr_intent->fmt != UHDR_IMG_FMT_24bppYCbCr444 &&
       sdr_intent->fmt != UHDR_IMG_FMT_16bppYCbCr422 &&
-      sdr_intent->fmt != UHDR_IMG_FMT_12bppYCbCr420) {
+      sdr_intent->fmt != UHDR_IMG_FMT_12bppYCbCr420 &&
+      sdr_intent->fmt != UHDR_IMG_FMT_24bppRGB888 &&
+      sdr_intent->fmt != UHDR_IMG_FMT_32bppRGBA8888) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
     status.has_detail = 1;
     snprintf(status.detail, sizeof status.detail,
              "apply gainmap method expects base image color format to be one of "
              "{UHDR_IMG_FMT_24bppYCbCr444, UHDR_IMG_FMT_16bppYCbCr422, "
-             "UHDR_IMG_FMT_12bppYCbCr420}. Received %d",
+             "UHDR_IMG_FMT_12bppYCbCr420, UHDR_IMG_FMT_24bppRGB888, UHDR_IMG_FMT_32bppRGBA8888}. "
+             "Received %d",
              sdr_intent->fmt);
     return status;
   }
@@ -1588,13 +1765,19 @@ uhdr_error_info_t JpegR::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_ima
                                        map_scale_factor, get_pixel_fn]() -> void {
     unsigned int width = sdr_intent->w;
     unsigned int rowStart, rowEnd;
+    const bool isSdrIntentRgb = isPixelFormatRgb(sdr_intent->fmt);
 
     while (jobQueue.dequeueJob(rowStart, rowEnd)) {
       for (size_t y = rowStart; y < rowEnd; ++y) {
         for (size_t x = 0; x < width; ++x) {
-          Color yuv_gamma_sdr = get_pixel_fn(sdr_intent, x, y);
-          // Assuming the sdr image is a decoded JPEG, we should always use Rec.601 YUV coefficients
-          Color rgb_gamma_sdr = p3YuvToRgb(yuv_gamma_sdr);
+          Color rgb_gamma_sdr;
+
+          if (isSdrIntentRgb) {
+            rgb_gamma_sdr = get_pixel_fn(sdr_intent, x, y);
+          } else {
+            Color yuv_gamma_sdr = get_pixel_fn(sdr_intent, x, y);
+            rgb_gamma_sdr = p3YuvToRgb(yuv_gamma_sdr);
+          }
           // We are assuming the SDR base image is always sRGB transfer.
 #if USE_SRGB_INVOETF_LUT
           Color rgb_sdr = srgbInvOetfLUT(rgb_gamma_sdr);
@@ -1703,9 +1886,137 @@ uhdr_error_info_t JpegR::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_ima
   return g_no_error;
 }
 
+namespace {
+
+bool readMpfU16(const uint8_t* data, size_t size, size_t offset, bool big_endian, uint16_t* value) {
+  if (offset > size || size - offset < sizeof(uint16_t)) return false;
+  *value = big_endian ? static_cast<uint16_t>((data[offset] << 8) | data[offset + 1])
+                      : static_cast<uint16_t>(data[offset] | (data[offset + 1] << 8));
+  return true;
+}
+
+bool readMpfU32(const uint8_t* data, size_t size, size_t offset, bool big_endian, uint32_t* value) {
+  if (offset > size || size - offset < sizeof(uint32_t)) return false;
+  if (big_endian) {
+    *value = (static_cast<uint32_t>(data[offset]) << 24) |
+             (static_cast<uint32_t>(data[offset + 1]) << 16) |
+             (static_cast<uint32_t>(data[offset + 2]) << 8) | data[offset + 3];
+  } else {
+    *value = data[offset] | (static_cast<uint32_t>(data[offset + 1]) << 8) |
+             (static_cast<uint32_t>(data[offset + 2]) << 16) |
+             (static_cast<uint32_t>(data[offset + 3]) << 24);
+  }
+  return true;
+}
+
+bool hasValidMpfAssociation(const uhdr_compressed_image_t* image, const JpegInfo& info) {
+  const auto& image_ranges = info.GetImageRanges();
+  if (image_ranges.size() != 2) return false;
+  const JpegSegmentInfo mpf = info.GetSegmentInfo(0, kMpf);
+  if (!mpf.IsValid() || image->data == nullptr) return false;
+  const DataRange& mpf_range = mpf.GetDataRange();
+  if (mpf_range.GetEnd() > image->data_sz || mpf_range.GetBegin() > mpf_range.GetEnd())
+    return false;
+  const size_t mpf_end = mpf_range.GetEnd();
+
+  const uint8_t* bytes = static_cast<const uint8_t*>(image->data);
+  constexpr size_t kJpegSegmentHeaderSize = 4;
+  if (mpf_range.GetBegin() > mpf_end ||
+      mpf_end - mpf_range.GetBegin() < kJpegSegmentHeaderSize + sizeof(kMpfSig)) {
+    return false;
+  }
+  const size_t signature = mpf_range.GetBegin() + kJpegSegmentHeaderSize;
+  if (memcmp(bytes + signature, kMpfSig, sizeof(kMpfSig)) != 0) return false;
+
+  const size_t tiff = signature + sizeof(kMpfSig);
+  if (tiff > mpf_end || mpf_end - tiff < kMpEndianSize + sizeof(uint32_t)) {
+    return false;
+  }
+  const bool big_endian = memcmp(bytes + tiff, kMpBigEndian, kMpEndianSize) == 0;
+  if (!big_endian && memcmp(bytes + tiff, kMpLittleEndian, kMpEndianSize) != 0) return false;
+
+  uint32_t ifd_offset = 0;
+  if (!readMpfU32(bytes, mpf_end, tiff + kMpEndianSize, big_endian, &ifd_offset) ||
+      ifd_offset > mpf_end - tiff) {
+    return false;
+  }
+  const size_t ifd = tiff + ifd_offset;
+  uint16_t tag_count = 0;
+  if (!readMpfU16(bytes, mpf_end, ifd, big_endian, &tag_count) || tag_count > 64) {
+    return false;
+  }
+
+  size_t entries_offset = 0;
+  uint32_t entries_size = 0;
+  uint32_t image_count = 0;
+  bool has_valid_version = false;
+  bool has_image_count = false;
+  bool has_mp_entries = false;
+  size_t tag = ifd + sizeof(uint16_t);
+  for (uint16_t i = 0; i < tag_count; ++i, tag += kTagSize) {
+    uint16_t id = 0;
+    uint16_t type = 0;
+    uint32_t count = 0;
+    uint32_t value = 0;
+    if (!readMpfU16(bytes, mpf_end, tag, big_endian, &id) ||
+        !readMpfU16(bytes, mpf_end, tag + 2, big_endian, &type) ||
+        !readMpfU32(bytes, mpf_end, tag + 4, big_endian, &count) ||
+        !readMpfU32(bytes, mpf_end, tag + 8, big_endian, &value)) {
+      return false;
+    }
+    if (id == kVersionTag) {
+      if (has_valid_version || type != kVersionType || count != kVersionCount ||
+          memcmp(bytes + tag + 8, kVersionExpected, kVersionSize) != 0) {
+        return false;
+      }
+      has_valid_version = true;
+    } else if (id == kNumberOfImagesTag) {
+      if (has_image_count || type != kTypeLong || count != kNumberOfImagesCount) return false;
+      has_image_count = true;
+      image_count = value;
+    } else if (id == kMPEntryTag) {
+      if (has_mp_entries || type != kTypeUndefined || count < 2 * kMPEntrySize) return false;
+      has_mp_entries = true;
+      entries_offset = value;
+      entries_size = count;
+    }
+  }
+  if (!has_valid_version || !has_image_count || !has_mp_entries || image_count != 2 ||
+      entries_size != image_count * kMPEntrySize ||
+      entries_offset > mpf_end - tiff || mpf_end - (tiff + entries_offset) < entries_size) {
+    return false;
+  }
+
+  const size_t primary_entry = tiff + entries_offset;
+  const size_t secondary_entry = tiff + entries_offset + kMPEntrySize;
+  uint32_t primary_attributes = 0;
+  uint32_t primary_offset = 0;
+  uint32_t secondary_attributes = 0;
+  uint32_t secondary_size = 0;
+  uint32_t secondary_offset = 0;
+  constexpr uint32_t kMpfFormatAndTypeMask = 0x0fffffff;
+  if (!readMpfU32(bytes, mpf_end, primary_entry, big_endian, &primary_attributes) ||
+      !readMpfU32(bytes, mpf_end, primary_entry + 8, big_endian, &primary_offset) ||
+      !readMpfU32(bytes, mpf_end, secondary_entry, big_endian, &secondary_attributes) ||
+      !readMpfU32(bytes, mpf_end, secondary_entry + 4, big_endian, &secondary_size) ||
+      !readMpfU32(bytes, mpf_end, secondary_entry + 8, big_endian, &secondary_offset) ||
+      (primary_attributes & kMpfFormatAndTypeMask) != kMPEntryAttributeTypePrimary ||
+      (secondary_attributes & kMpfFormatAndTypeMask) != kMPEntryAttributeFormatJpeg ||
+      primary_offset != 0 || secondary_offset > image->data_sz - tiff) {
+    return false;
+  }
+  // Only the secondary entry is needed to associate the gain-map JPEG. Some Apple-authored files
+  // use legacy primary-size bookkeeping, so do not reject an otherwise exact association for it.
+  return tiff + secondary_offset == image_ranges[1].GetBegin() &&
+         secondary_size == image_ranges[1].GetLength();
+}
+
+}  // namespace
+
 uhdr_error_info_t JpegR::extractPrimaryImageAndGainMap(uhdr_compressed_image_t* jpegr_image,
                                                        uhdr_compressed_image_t* primary_image,
-                                                       uhdr_compressed_image_t* gainmap_image) {
+                                                       uhdr_compressed_image_t* gainmap_image,
+                                                       bool require_mpf_association) {
   MessageHandler msg_handler;
   msg_handler.SetMessageWriter(make_unique<AlogMessageWriter>(AlogMessageWriter()));
 
@@ -1739,7 +2050,8 @@ uhdr_error_info_t JpegR::extractPrimaryImageAndGainMap(uhdr_compressed_image_t* 
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_INVALID_PARAM;
     status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail, "input uhdr image does not contain any valid images");
+    snprintf(status.detail, sizeof status.detail,
+             "input uhdr image does not contain any valid images");
     return status;
   }
 
@@ -1754,6 +2066,15 @@ uhdr_error_info_t JpegR::extractPrimaryImageAndGainMap(uhdr_compressed_image_t* 
     status.has_detail = 1;
     snprintf(status.detail, sizeof status.detail,
              "input uhdr image does not contain gainmap image");
+    return status;
+  }
+
+  if (require_mpf_association && !hasValidMpfAssociation(jpegr_image, jpeg_info)) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "input uhdr image does not contain a valid MPF gain map association");
     return status;
   }
 
@@ -1772,7 +2093,8 @@ uhdr_error_info_t JpegR::extractPrimaryImageAndGainMap(uhdr_compressed_image_t* 
 }
 
 uhdr_error_info_t JpegR::parseJpegInfo(uhdr_compressed_image_t* jpeg_image, j_info_ptr image_info,
-                                       unsigned int* img_width, unsigned int* img_height) {
+                                       unsigned int* img_width, unsigned int* img_height,
+                                       bool copy_image_data) {
   JpegDecoderHelper jpeg_dec_obj;
   UHDR_ERR_CHECK(jpeg_dec_obj.parseImage(jpeg_image->data, jpeg_image->data_sz))
   unsigned int imgWidth, imgHeight, numComponents;
@@ -1784,8 +2106,10 @@ uhdr_error_info_t JpegR::parseJpegInfo(uhdr_compressed_image_t* jpeg_image, j_in
     image_info->width = imgWidth;
     image_info->height = imgHeight;
     image_info->numComponents = numComponents;
-    image_info->imgData.resize(jpeg_image->data_sz, 0);
-    memcpy(static_cast<void*>(image_info->imgData.data()), jpeg_image->data, jpeg_image->data_sz);
+    if (copy_image_data) {
+      image_info->imgData.resize(jpeg_image->data_sz, 0);
+      memcpy(static_cast<void*>(image_info->imgData.data()), jpeg_image->data, jpeg_image->data_sz);
+    }
     if (jpeg_dec_obj.getICCSize() != 0) {
       image_info->iccData.resize(jpeg_dec_obj.getICCSize(), 0);
       memcpy(static_cast<void*>(image_info->iccData.data()), jpeg_dec_obj.getICCPtr(),
@@ -1854,7 +2178,7 @@ uint8_t ScaleTo8Bit(float value) {
   return std::clamp(static_cast<int>(std::round(value * kMaxValFloat)), 0, kMaxValInt);
 }
 
-uhdr_error_info_t JpegR::toneMap(uhdr_raw_image_t* hdr_intent, uhdr_raw_image_t* sdr_intent) {
+uhdr_error_info_t UltraHdr::toneMap(uhdr_raw_image_t* hdr_intent, uhdr_raw_image_t* sdr_intent) {
   if (hdr_intent->fmt != UHDR_IMG_FMT_24bppYCbCrP010 &&
       hdr_intent->fmt != UHDR_IMG_FMT_30bppYCbCr444 &&
       hdr_intent->fmt != UHDR_IMG_FMT_32bppRGBA1010102 &&
@@ -2709,21 +3033,21 @@ status_t JpegR::decodeJPEGR(jr_compressed_ptr jpegr_image_ptr, jr_uncompressed_p
   output.planes[UHDR_PLANE_V] = nullptr;
   output.stride[UHDR_PLANE_V] = 0;
 
-  uhdr_raw_image_t output_gm;
+  uhdr_raw_image_t output_gm{};
   if (gainmap_image_ptr) {
-    output.fmt =
+    output_gm.fmt =
         gainmap_image.numComponents == 1 ? UHDR_IMG_FMT_8bppYCbCr400 : UHDR_IMG_FMT_24bppRGB888;
-    output.cg = UHDR_CG_UNSPECIFIED;
-    output.ct = UHDR_CT_UNSPECIFIED;
-    output.range = UHDR_CR_UNSPECIFIED;
-    output.w = gainmap_image.width;
-    output.h = gainmap_image.height;
-    output.planes[UHDR_PLANE_PACKED] = gainmap_image_ptr->data;
-    output.stride[UHDR_PLANE_PACKED] = gainmap_image.width;
-    output.planes[UHDR_PLANE_U] = nullptr;
-    output.stride[UHDR_PLANE_U] = 0;
-    output.planes[UHDR_PLANE_V] = nullptr;
-    output.stride[UHDR_PLANE_V] = 0;
+    output_gm.cg = UHDR_CG_UNSPECIFIED;
+    output_gm.ct = UHDR_CT_UNSPECIFIED;
+    output_gm.range = UHDR_CR_UNSPECIFIED;
+    output_gm.w = gainmap_image.width;
+    output_gm.h = gainmap_image.height;
+    output_gm.planes[UHDR_PLANE_PACKED] = gainmap_image_ptr->data;
+    output_gm.stride[UHDR_PLANE_PACKED] = gainmap_image.width;
+    output_gm.planes[UHDR_PLANE_U] = nullptr;
+    output_gm.stride[UHDR_PLANE_U] = 0;
+    output_gm.planes[UHDR_PLANE_V] = nullptr;
+    output_gm.stride[UHDR_PLANE_V] = 0;
   }
 
   uhdr_gainmap_metadata_ext_t meta;

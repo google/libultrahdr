@@ -1,17 +1,11 @@
 /*
  * Copyright 2024 The Android Open Source Project
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+ * https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+ * <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+ * option. This file may not be copied, modified, or distributed
+ * except according to those terms.
  */
 
 /** \file ultrahdr_api.h
@@ -72,14 +66,29 @@
  *                                               existing API which warrants a major version update.
  *                                               But indicated as a minor update.
  *   1.3.0           1.3.0                       Some bug fixes, introduced new API.
- *   1.4.0           1.4.0                       quality improvements, bug fixes, added new features
- *                                               and api update.
+ *   1.4.0           1.4.0                       quality improvements, bug fixes, added multichannel
+ *                                               metadata, new features and api update.
+ *   1.5.0           1.5.0                       security hardening, buffer safety fixes, added
+ *                                               SMPTE 2094-50 (AGTM) support, standards compliance.
+ *   1.5.1           1.5.1                       enable writing both ISO 21496-1 and XMP metadata in
+ *                                               Android.bp.
+ *   2.0.0           2.0.0                       add HEIF (HEIC) and AVIF multi-format container
+ *                                               support, ISO 21496-1 gain map encapsulation,
+ *                                               modular UltraHdr class architecture, and transparent
+ *                                               multi-codec decoding.
+ *   2.0.1           2.0.1                       support dynamic/system libheif linking with fallback
+ *                                               when gain map API is absent; fix OSS-Fuzz static
+ *                                               linking; auto-detect output format in ultrahdr_app;
+ *                                               fix CI matrix and macOS/Linux runtime RPATH.
+ *   2.0.2           2.0.2                       fix static libheif feature probing in Findlibheif.cmake;
+ *                                               make core target linking PRIVATE to prevent overlinking
+ *                                               downstream consumers.
  */
 
 // This needs to be kept in sync with version in CMakeLists.txt
-#define UHDR_LIB_VER_MAJOR 1
-#define UHDR_LIB_VER_MINOR 4
-#define UHDR_LIB_VER_PATCH 0
+#define UHDR_LIB_VER_MAJOR 2
+#define UHDR_LIB_VER_MINOR 0
+#define UHDR_LIB_VER_PATCH 2
 
 #define UHDR_LIB_VERSION \
   ((UHDR_LIB_VER_MAJOR * 10000) + (UHDR_LIB_VER_MINOR * 100) + UHDR_LIB_VER_PATCH)
@@ -483,10 +492,14 @@ UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_preset(uhdr_codec_private_t* enc,
  * image and gainmap image. Default configuration is #UHDR_CODEC_JPG
  *
  * \param[in]  enc  encoder instance.
- * \param[in]  media_type  output image compression format. Supported values are #UHDR_CODEC_JPG
+ * \param[in]  media_type  output image compression format. #UHDR_CODEC_JPG is always supported.
+ *                         #UHDR_CODEC_HEIF and #UHDR_CODEC_AVIF are supported when the library is
+ *                         built with UHDR_ENABLE_HEIF.
  *
  * \return uhdr_error_info_t #UHDR_CODEC_OK if operation succeeds,
- *                           #UHDR_CODEC_INVALID_PARAM otherwise.
+ *                           #UHDR_CODEC_INVALID_PARAM if enc is not a valid encoder instance,
+ *                           #UHDR_CODEC_INVALID_OPERATION if the encoder is no longer configurable,
+ *                           #UHDR_CODEC_UNSUPPORTED_FEATURE if media_type is not supported.
  */
 UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_output_format(uhdr_codec_private_t* enc,
                                                          uhdr_codec_t media_type);
@@ -527,29 +540,22 @@ UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_output_format(uhdr_codec_private_t* e
  * - On success, the program can access the encoded output with uhdr_get_encoded_stream().
  * - The program finishes the encoding with uhdr_release_encoder().
  *
- * The library allows setting Hdr and/or Sdr intent in compressed format,
- * - uhdr_enc_set_compressed_image(ctxt, img, UHDR_HDR_IMG)
- * - uhdr_enc_set_compressed_image(ctxt, img, UHDR_SDR_IMG)
- * In this mode, the compressed image(s) are first decoded to raw image(s). These raw image(s) go
- * through the aforth mentioned gain map computation and encoding process. In this case, the usage
- * shall be like this:
+ * For JPEG output, API-2 and API-3 allow setting the SDR intent as a compressed JPEG image. A raw
+ * HDR intent is required, and API-2 additionally includes a raw SDR intent. For example, API-3 is:
  * - uhdr_create_encoder()
- * - uhdr_enc_set_compressed_image(ctxt, img, UHDR_HDR_IMG)
+ * - uhdr_enc_set_raw_image(ctxt, img, UHDR_HDR_IMG)
  * - uhdr_enc_set_compressed_image(ctxt, img, UHDR_SDR_IMG)
  * - uhdr_encode()
  * - uhdr_get_encoded_stream()
  * - uhdr_release_encoder()
- * If the set compressed image media type of intent UHDR_SDR_IMG and output media type are
- * identical, then this image is directly used for primary image. No re-encode of raw image is done.
- * This implies base image quality setting is un-used. Only gain map image is encoded at the set
- * quality using codec of choice. On the other hand, if the set compressed image media type and
- * output media type are different, then transcoding is done.
  *
- * The library also allows directly setting base and gain map image in compressed format,
+ * For JPEG output, the library also allows directly setting compressed JPEG base and gain map
+ * images,
  * - uhdr_enc_set_compressed_image(ctxt, img, UHDR_BASE_IMG)
  * - uhdr_enc_set_gainmap_image(ctxt, img, metadata)
- * In this mode, gain map computation is by-passed. The input images are transcoded (if necessary),
- * combined and sent back.
+ * In this mode, gain map computation is bypassed and the input images are combined directly.
+ * HEIF and AVIF output currently support raw-intent API-0 and API-1 only. API-2, API-3, and API-4
+ * return #UHDR_CODEC_UNSUPPORTED_FEATURE for those output formats.
  *
  * It is possible to create a uhdr image solely from Hdr intent. In this case, the usage shall look
  * like this:
@@ -608,8 +614,45 @@ UHDR_EXTERN void uhdr_reset_encoder(uhdr_codec_private_t* enc);
  * @returns 1 if the input data has a primary image, gain map image and gain map metadata. 0 if any
  *          errors are encountered during parsing process or if the image does not have primary
  *          image or gainmap image or gainmap metadata
+ *
+ * This is a structural check and does not guarantee that the current runtime can decode the image.
+ * The legacy implementation retains its historical decoder-probe behavior.
  */
 UHDR_EXTERN int is_uhdr_image(void* data, int size);
+
+/*!\brief Check whether this runtime supports routing a complete gain-map image to libultrahdr.
+ *
+ * This function validates the gain-map structure and metadata without decoding pixels. For
+ * HEIF/AVIF inputs, the current runtime-support policy is conservative: the primary and gain-map
+ * items must each be directly coded as AV1 (av01) or HEVC (hvc1/hev1), and any directly associated
+ * alpha dependency must also be directly coded and use a supported color layout (including
+ * monochrome for alpha). Derived-image layouts, unresolved dependencies, and nested alpha
+ * dependencies are rejected. The primary and gain-map items must use dimensions and color layouts
+ * supported by libultrahdr. Their required decoder families must all be available. Other
+ * structurally valid HEIF/AVIF gain-map structures may return 0. If the build lacks libheif item
+ * inspection, this function returns 0 for HEIF/AVIF; existing encode/decode APIs and JPEG routing
+ * remain available. A positive result is a routing hint, not a guarantee that the compressed
+ * payload is complete or that every payload or codec profile will decode successfully.
+ *
+ * Because this function includes runtime and layout checks, a structurally recognized image may
+ * return 1 from is_uhdr_image() but 0 here.
+ * This function is the strict MPF validator for JPEG routing and covers the fields needed to
+ * associate the exact secondary image; unrelated primary-image size bookkeeping is tolerated for
+ * compatibility with existing Apple-authored files. The legacy is_uhdr_image() probe is not
+ * replaced by this stricter MPF validation.
+ *
+ * The input buffer is borrowed for the duration of the call and is not modified or retained. The
+ * complete encoded stream and embedded JPEG payloads are not duplicated; parsers may allocate
+ * storage for container structures and metadata.
+ *
+ * @param[in]  data  pointer to a complete input compressed stream
+ * @param[in]  size  size of the compressed stream
+ *
+ * @returns 1 if the image has a supported gain-map structure and the required decoder families are
+ *          available. 0 for ordinary images, malformed gain-map structure or metadata, unsupported
+ *          HEIF/AVIF item or layout forms, unavailable decoder families, or parsing errors.
+ */
+UHDR_EXTERN int uhdr_is_supported_gainmap_image(const void* data, size_t size);
 
 /*!\brief Create a new decoder instance. The instance is initialized with default settings.
  * To override the settings use uhdr_dec_set_*()

@@ -1,27 +1,36 @@
 /*
  * Copyright 2024 The Android Open Source Project
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+ * https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+ * <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+ * option. This file may not be copied, modified, or distributed
+ * except according to those terms.
  */
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <memory>
+#include <utility>
 
 #include "ultrahdr_api.h"
 #include "ultrahdr/ultrahdrcommon.h"
 #include "ultrahdr/gainmapmath.h"
 #include "ultrahdr/editorhelper.h"
 #include "ultrahdr/jpegr.h"
+
+#ifdef UHDR_ENABLE_HEIF
+#include "ultrahdr/heifultrahdr.h"
+#include "ultrahdr/avifultrahdr.h"
+#include "ultrahdr/gainmapmetadata.h"
+#if defined(UHDR_HAS_HEIF_ITEM_API)
+#include "libheif/heif_items.h"
+#endif
+#endif
+
 #include "ultrahdr/jpegrutils.h"
 
 #include "image_io/base/data_segment_data_source.h"
@@ -33,6 +42,60 @@
 using namespace photos_editing_formats::image_io;
 
 namespace ultrahdr {
+
+uhdr_owned_buffer::uhdr_owned_buffer() noexcept : m_data(nullptr), m_size(0) {}
+
+uhdr_owned_buffer::~uhdr_owned_buffer() { free(m_data); }
+
+uhdr_owned_buffer::uhdr_owned_buffer(uhdr_owned_buffer&& other) noexcept
+    : m_data(other.m_data), m_size(other.m_size) {
+  other.m_data = nullptr;
+  other.m_size = 0;
+}
+
+uhdr_owned_buffer& uhdr_owned_buffer::operator=(uhdr_owned_buffer&& other) noexcept {
+  if (this != &other) {
+    free(m_data);
+    m_data = other.m_data;
+    m_size = other.m_size;
+    other.m_data = nullptr;
+    other.m_size = 0;
+  }
+  return *this;
+}
+
+void uhdr_owned_buffer::reset(uint8_t* data, size_t size) noexcept {
+  if (m_data != data) free(m_data);
+  m_data = data;
+  m_size = size;
+}
+
+uhdr_error_info_t invalidOutputDestination() {
+  uhdr_error_info_t status = g_no_error;
+  status.error_code = UHDR_CODEC_INVALID_PARAM;
+  status.has_detail = 1;
+  snprintf(status.detail, sizeof status.detail, "output destination is null");
+  return status;
+}
+
+uhdr_error_info_t copyOwnedBufferToCompressedImage(const uhdr_owned_buffer_t& source,
+                                                    uhdr_compressed_image_t* dest) {
+  uhdr_error_info_t status = g_no_error;
+  if (dest == nullptr || dest->data == nullptr) {
+    return invalidOutputDestination();
+  }
+  if (source.size() > dest->capacity) {
+    status.error_code = UHDR_CODEC_MEM_ERROR;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "destination buffer is too small, capacity is %zu, required size is %zu",
+             dest->capacity, source.size());
+    return status;
+  }
+  if (source.size() != 0) memcpy(dest->data, source.data(), source.size());
+  dest->data_sz = source.size();
+  return status;
+}
 
 uhdr_memory_block::uhdr_memory_block(size_t capacity) {
   m_buffer = std::make_unique<uint8_t[]>(capacity);
@@ -66,15 +129,17 @@ uhdr_raw_image_ext::uhdr_raw_image_ext(uhdr_img_fmt_t fmt_, uhdr_color_gamut_t c
   size_t plane_1_sz = bpp * aligned_width * h_;
   size_t plane_2_sz;
   size_t plane_3_sz;
+  const size_t chroma_width = aligned_width / 2 + aligned_width % 2;
+  const size_t chroma_height = h_ / 2 + h_ % 2;
   if (fmt_ == UHDR_IMG_FMT_24bppYCbCrP010) {
-    plane_2_sz = (2 /* planes */ * bpp * (aligned_width / 2) * (h_ / 2));
+    plane_2_sz = (2 /* planes */ * bpp * chroma_width * chroma_height);
     plane_3_sz = 0;
   } else if (fmt_ == UHDR_IMG_FMT_30bppYCbCr444 || fmt_ == UHDR_IMG_FMT_24bppYCbCr444) {
     plane_2_sz = bpp * aligned_width * h_;
     plane_3_sz = bpp * aligned_width * h_;
   } else if (fmt_ == UHDR_IMG_FMT_12bppYCbCr420) {
-    plane_2_sz = (bpp * (aligned_width / 2) * (h_ / 2));
-    plane_3_sz = (bpp * (aligned_width / 2) * (h_ / 2));
+    plane_2_sz = (bpp * chroma_width * chroma_height);
+    plane_3_sz = (bpp * chroma_width * chroma_height);
   } else {
     plane_2_sz = 0;
     plane_3_sz = 0;
@@ -87,7 +152,7 @@ uhdr_raw_image_ext::uhdr_raw_image_ext(uhdr_img_fmt_t fmt_, uhdr_color_gamut_t c
   this->stride[UHDR_PLANE_Y] = aligned_width;
   if (fmt_ == UHDR_IMG_FMT_24bppYCbCrP010) {
     this->planes[UHDR_PLANE_UV] = data + plane_1_sz;
-    this->stride[UHDR_PLANE_UV] = aligned_width;
+    this->stride[UHDR_PLANE_UV] = 2 * chroma_width;
     this->planes[UHDR_PLANE_V] = nullptr;
     this->stride[UHDR_PLANE_V] = 0;
   } else if (fmt_ == UHDR_IMG_FMT_30bppYCbCr444 || fmt_ == UHDR_IMG_FMT_24bppYCbCr444) {
@@ -97,9 +162,9 @@ uhdr_raw_image_ext::uhdr_raw_image_ext(uhdr_img_fmt_t fmt_, uhdr_color_gamut_t c
     this->stride[UHDR_PLANE_V] = aligned_width;
   } else if (fmt_ == UHDR_IMG_FMT_12bppYCbCr420) {
     this->planes[UHDR_PLANE_U] = data + plane_1_sz;
-    this->stride[UHDR_PLANE_U] = aligned_width / 2;
+    this->stride[UHDR_PLANE_U] = chroma_width;
     this->planes[UHDR_PLANE_V] = data + plane_1_sz + plane_2_sz;
-    this->stride[UHDR_PLANE_V] = aligned_width / 2;
+    this->stride[UHDR_PLANE_V] = chroma_width;
   } else {
     this->planes[UHDR_PLANE_U] = nullptr;
     this->stride[UHDR_PLANE_U] = 0;
@@ -115,6 +180,19 @@ uhdr_compressed_image_ext::uhdr_compressed_image_ext(uhdr_color_gamut_t cg_,
   this->data = this->m_block->m_buffer.get();
   this->capacity = size;
   this->data_sz = 0;
+  this->cg = cg_;
+  this->ct = ct_;
+  this->range = range_;
+}
+
+uhdr_compressed_image_ext::uhdr_compressed_image_ext(uhdr_color_gamut_t cg_,
+                                                     uhdr_color_transfer_t ct_,
+                                                     uhdr_color_range_t range_,
+                                                     uhdr_owned_buffer_t&& buffer)
+    : m_owned_buffer(std::move(buffer)) {
+  this->data = this->m_owned_buffer.data();
+  this->capacity = this->m_owned_buffer.size();
+  this->data_sz = this->m_owned_buffer.size();
   this->cg = cg_;
   this->ct = ct_;
   this->range = range_;
@@ -496,6 +574,240 @@ uhdr_error_info_t uhdr_validate_gainmap_metadata_descriptor(uhdr_gainmap_metadat
 
 }  // namespace ultrahdr
 
+namespace {
+
+bool inspect_jpeg_gainmap(const void* data, size_t size) {
+  uhdr_compressed_image_t image{};
+  image.data = const_cast<void*>(data);
+  image.data_sz = size;
+  image.capacity = size;
+  image.cg = UHDR_CG_UNSPECIFIED;
+  image.ct = UHDR_CT_UNSPECIFIED;
+  image.range = UHDR_CR_UNSPECIFIED;
+
+  ultrahdr::jpeg_info_struct primary;
+  ultrahdr::jpeg_info_struct gainmap;
+  ultrahdr::jpegr_info_struct info;
+  info.primaryImgInfo = &primary;
+  info.gainmapImgInfo = &gainmap;
+
+  ultrahdr::JpegR jpegr;
+  if (jpegr.getJPEGRInfoForProbe(&image, &info).error_code != UHDR_CODEC_OK) return false;
+
+  ultrahdr::uhdr_gainmap_metadata_ext_t metadata;
+  return jpegr
+             .parseGainMapMetadata(gainmap.isoData.data(), gainmap.isoData.size(),
+                                   gainmap.xmpData.data(), gainmap.xmpData.size(),
+                                   primary.exifData.data(), primary.exifData.size(), &metadata)
+             .error_code == UHDR_CODEC_OK;
+}
+
+#ifdef UHDR_ENABLE_HEIF
+bool is_supported_heif_dimensions(const heif_image_handle* handle) {
+  const int width = heif_image_handle_get_width(handle);
+  const int height = heif_image_handle_get_height(handle);
+  return width > 0 && height > 0 && width <= ultrahdr::kMaxWidth && height <= ultrahdr::kMaxHeight;
+}
+#endif
+
+#if defined(UHDR_ENABLE_HEIF) && defined(UHDR_HAS_HEIF_ITEM_API)
+
+constexpr size_t kMaxProbeMetadataSize = 64 * 1024;
+constexpr int kMaxProbeAuxiliaryImages = 16;
+
+struct HeifContextDeleter {
+  void operator()(heif_context* context) const { heif_context_free(context); }
+};
+
+struct HeifHandleDeleter {
+  void operator()(heif_image_handle* handle) const { heif_image_handle_release(handle); }
+};
+
+bool is_supported_heif_layout(const heif_image_handle* handle, bool allow_monochrome) {
+  heif_colorspace colorspace;
+  heif_chroma chroma;
+  const heif_error error =
+      heif_image_handle_get_preferred_decoding_colorspace(handle, &colorspace, &chroma);
+  if (error.code != heif_error_Ok) return false;
+  if (colorspace == heif_colorspace_monochrome) {
+    return allow_monochrome && chroma == heif_chroma_monochrome;
+  }
+  if (colorspace == heif_colorspace_RGB) return true;
+  return colorspace == heif_colorspace_YCbCr &&
+         (chroma == heif_chroma_420 || chroma == heif_chroma_422 || chroma == heif_chroma_444);
+}
+
+bool get_direct_image_decoder_format(const heif_context* context, const heif_image_handle* handle,
+                                     heif_compression_format* format) {
+  const uint32_t type = heif_item_get_item_type(context, heif_image_handle_get_item_id(handle));
+  if (type == heif_fourcc('a', 'v', '0', '1')) {
+    *format = heif_compression_AV1;
+    return true;
+  }
+  if (type == heif_fourcc('h', 'v', 'c', '1') || type == heif_fourcc('h', 'e', 'v', '1')) {
+    *format = heif_compression_HEVC;
+    return true;
+  }
+  return false;
+}
+
+bool is_known_alpha_auxiliary_type(const char* type) {
+  return type != nullptr &&
+         (strcmp(type, "urn:mpeg:avc:2015:auxid:1") == 0 ||
+          strcmp(type, "urn:mpeg:hevc:2015:auxid:1") == 0 ||
+          strcmp(type, "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha") == 0);
+}
+
+bool inspect_heif_alpha_dependencies(const heif_context* context,
+                                     const heif_image_handle* handle) {
+  if (!heif_image_handle_has_alpha_channel(handle)) return true;
+
+  const int auxiliary_count = heif_image_handle_get_number_of_auxiliary_images(handle, 0);
+  if (auxiliary_count <= 0 || auxiliary_count > kMaxProbeAuxiliaryImages) return false;
+
+  std::vector<heif_item_id> auxiliary_ids(auxiliary_count);
+  if (heif_image_handle_get_list_of_auxiliary_image_IDs(handle, 0, auxiliary_ids.data(),
+                                                        auxiliary_count) != auxiliary_count) {
+    return false;
+  }
+
+  bool found_alpha = false;
+  for (heif_item_id auxiliary_id : auxiliary_ids) {
+    heif_image_handle* auxiliary_raw = nullptr;
+    if (heif_image_handle_get_auxiliary_image_handle(handle, auxiliary_id, &auxiliary_raw).code !=
+            heif_error_Ok ||
+        auxiliary_raw == nullptr) {
+      return false;
+    }
+    std::unique_ptr<heif_image_handle, HeifHandleDeleter> auxiliary(auxiliary_raw);
+
+    const char* auxiliary_type = nullptr;
+    const heif_error type_error =
+        heif_image_handle_get_auxiliary_type(auxiliary.get(), &auxiliary_type);
+    const bool type_resolved = type_error.code == heif_error_Ok && auxiliary_type != nullptr;
+    const bool is_alpha = type_resolved && is_known_alpha_auxiliary_type(auxiliary_type);
+    heif_image_handle_release_auxiliary_type(auxiliary.get(), &auxiliary_type);
+    if (!type_resolved) return false;
+    if (!is_alpha) continue;
+    if (found_alpha) return false;
+    found_alpha = true;
+
+    heif_compression_format auxiliary_format;
+    if (!get_direct_image_decoder_format(context, auxiliary.get(), &auxiliary_format) ||
+        !heif_have_decoder_for_format(auxiliary_format)) {
+      return false;
+    }
+
+    // Alpha is supported as a direct independent dependency, allowing monochrome layouts. Do not
+    // follow an alpha dependency's own auxiliary graph.
+    if (heif_image_handle_has_alpha_channel(auxiliary.get()) ||
+        !is_supported_heif_dimensions(auxiliary.get()) ||
+        !is_supported_heif_layout(auxiliary.get(), true)) {
+      return false;
+    }
+  }
+
+  return found_alpha;
+}
+
+bool inspect_heif_gainmap(const void* data, size_t size) {
+  const int sniff_size =
+      static_cast<int>((std::min)(size, static_cast<size_t>((std::numeric_limits<int>::max)())));
+  const heif_filetype_result filetype =
+      heif_check_filetype(static_cast<const uint8_t*>(data), sniff_size);
+  if (filetype != heif_filetype_yes_supported && filetype != heif_filetype_maybe) return false;
+
+  std::unique_ptr<heif_context, HeifContextDeleter> context(heif_context_alloc());
+  if (context == nullptr) return false;
+  if (heif_context_read_from_memory_without_copy(context.get(), data, size, nullptr).code !=
+      heif_error_Ok) {
+    return false;
+  }
+
+  heif_image_handle* primary_raw = nullptr;
+  if (heif_context_get_primary_image_handle(context.get(), &primary_raw).code != heif_error_Ok ||
+      primary_raw == nullptr) {
+    return false;
+  }
+  std::unique_ptr<heif_image_handle, HeifHandleDeleter> primary(primary_raw);
+  if (!heif_image_handle_is_primary_image(primary.get())) return false;
+
+  heif_image_handle* gainmap_raw = nullptr;
+  if (heif_image_handle_get_gain_map_image_handle(primary.get(), &gainmap_raw).code !=
+          heif_error_Ok ||
+      gainmap_raw == nullptr) {
+    return false;
+  }
+  std::unique_ptr<heif_image_handle, HeifHandleDeleter> gainmap(gainmap_raw);
+
+  const size_t metadata_size = heif_image_handle_get_gain_map_metadata_size(primary.get());
+  if (metadata_size == 0 || metadata_size > kMaxProbeMetadataSize) return false;
+  std::vector<uint8_t> metadata_bytes(metadata_size);
+  if (heif_image_handle_get_gain_map_metadata(primary.get(), metadata_bytes.data()).code !=
+      heif_error_Ok) {
+    return false;
+  }
+  ultrahdr::uhdr_gainmap_metadata_frac metadata_fraction;
+  ultrahdr::uhdr_gainmap_metadata_ext_t metadata;
+  if (ultrahdr::uhdr_gainmap_metadata_frac::decodeGainmapMetadata(metadata_bytes,
+                                                                  &metadata_fraction)
+              .error_code != UHDR_CODEC_OK ||
+      ultrahdr::uhdr_gainmap_metadata_frac::gainmapMetadataFractionToFloat(&metadata_fraction,
+                                                                           &metadata)
+              .error_code != UHDR_CODEC_OK) {
+    return false;
+  }
+
+  if (!is_supported_heif_dimensions(primary.get()) ||
+      !is_supported_heif_dimensions(gainmap.get()) ||
+      !is_supported_heif_layout(primary.get(), false) ||
+      !is_supported_heif_layout(gainmap.get(), true)) {
+    return false;
+  }
+
+  heif_compression_format primary_format;
+  heif_compression_format gainmap_format;
+  if (!get_direct_image_decoder_format(context.get(), primary.get(), &primary_format) ||
+      !get_direct_image_decoder_format(context.get(), gainmap.get(), &gainmap_format)) {
+    return false;
+  }
+  if (!heif_have_decoder_for_format(primary_format) ||
+      !heif_have_decoder_for_format(gainmap_format)) {
+    return false;
+  }
+  return inspect_heif_alpha_dependencies(context.get(), primary.get()) &&
+         inspect_heif_alpha_dependencies(context.get(), gainmap.get());
+}
+
+#endif  // defined(UHDR_ENABLE_HEIF) && defined(UHDR_HAS_HEIF_ITEM_API)
+
+bool inspect_gainmap_image(const void* data, size_t size) {
+  if (data == nullptr || size == 0) return false;
+  const uint8_t* bytes = static_cast<const uint8_t*>(data);
+  if (size >= 3 && memcmp(bytes, "\377\330\377", 3) == 0) {
+    return inspect_jpeg_gainmap(data, size);
+  }
+#if defined(UHDR_ENABLE_HEIF) && defined(UHDR_HAS_HEIF_ITEM_API)
+  return inspect_heif_gainmap(data, size);
+#else
+  return false;
+#endif
+}
+
+int inspect_gainmap_image_for_c_api(const void* data, size_t size) {
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+  try {
+    return inspect_gainmap_image(data, size);
+  } catch (...) {
+    return 0;
+  }
+#else
+  return inspect_gainmap_image(data, size);
+#endif
+}
+
+}  // namespace
+
 uhdr_codec_private::~uhdr_codec_private() {
   for (auto it : m_effects) delete it;
   m_effects.clear();
@@ -800,6 +1112,7 @@ uhdr_error_info_t uhdr_enc_set_target_display_peak_brightness(uhdr_codec_private
         status.detail, sizeof status.detail,
         "unexpected target display peak brightness nits %f, expects to be with in range [%f, %f]",
         nits, ultrahdr::kSdrWhiteNits, ultrahdr::kPqMaxNits);
+    return status;
   }
 
   uhdr_encoder_private* handle = dynamic_cast<uhdr_encoder_private*>(enc);
@@ -1047,6 +1360,7 @@ uhdr_error_info_t uhdr_enc_set_compressed_image(uhdr_codec_private_t* enc,
     snprintf(status.detail, sizeof status.detail,
              "invalid intent %d, expects one of {UHDR_HDR_IMG, UHDR_SDR_IMG, UHDR_BASE_IMG}",
              intent);
+    return status;
   }
 
   return uhdr_enc_validate_and_set_compressed_img(enc, img, intent);
@@ -1153,12 +1467,25 @@ uhdr_error_info_t uhdr_enc_set_output_format(uhdr_codec_private_t* enc, uhdr_cod
     status.error_code = UHDR_CODEC_INVALID_PARAM;
     status.has_detail = 1;
     snprintf(status.detail, sizeof status.detail, "received nullptr for uhdr codec instance");
-  } else if (media_type != UHDR_CODEC_JPG) {
+  }
+#ifdef UHDR_ENABLE_HEIF
+  else if (media_type != UHDR_CODEC_JPG && media_type != UHDR_CODEC_AVIF &&
+           media_type != UHDR_CODEC_HEIF) {
+    status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "invalid output format %d, expects one of {UHDR_CODEC_JPG, UHDR_CODEC_AVIF, "
+             "UHDR_CODEC_HEIF}",
+             media_type);
+  }
+#else
+  else if (media_type != UHDR_CODEC_JPG) {
     status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
     status.has_detail = 1;
     snprintf(status.detail, sizeof status.detail,
              "invalid output format %d, expects {UHDR_CODEC_JPG}", media_type);
   }
+#endif
   if (status.error_code != UHDR_CODEC_OK) return status;
 
   uhdr_encoder_private* handle = dynamic_cast<uhdr_encoder_private*>(enc);
@@ -1240,13 +1567,13 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
     }
   }
 
-  if (handle->m_output_format == UHDR_CODEC_JPG) {
-    uhdr_mem_block_t exif{};
-    if (handle->m_exif.size() > 0) {
-      exif.data = handle->m_exif.data();
-      exif.capacity = exif.data_sz = handle->m_exif.size();
-    }
+  uhdr_mem_block_t exif{};
+  if (handle->m_exif.size() > 0) {
+    exif.data = handle->m_exif.data();
+    exif.capacity = exif.data_sz = handle->m_exif.size();
+  }
 
+  if (handle->m_output_format == UHDR_CODEC_JPG) {
     ultrahdr::JpegR jpegr(nullptr, handle->m_gainmap_scale_factor,
                           handle->m_quality.find(UHDR_GAIN_MAP_IMG)->second,
                           handle->m_use_multi_channel_gainmap, handle->m_gamma,
@@ -1311,6 +1638,114 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
                "resources required for uhdr_encode() operation are not present");
     }
   }
+#ifdef UHDR_ENABLE_HEIF
+  else if (handle->m_output_format == UHDR_CODEC_AVIF) {
+    ultrahdr::AvifUltraHdr avifultrahdr(
+        nullptr, handle->m_gainmap_scale_factor, handle->m_quality.find(UHDR_GAIN_MAP_IMG)->second,
+        handle->m_use_multi_channel_gainmap, handle->m_gamma, handle->m_enc_preset,
+        handle->m_min_content_boost, handle->m_max_content_boost,
+        handle->m_target_disp_max_brightness);
+    if (handle->m_compressed_images.find(UHDR_BASE_IMG) != handle->m_compressed_images.end() &&
+        handle->m_compressed_images.find(UHDR_GAIN_MAP_IMG) != handle->m_compressed_images.end()) {
+      status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "heif/avif encoding is supported only with raw intents");
+    } else if (handle->m_raw_images.find(UHDR_HDR_IMG) != handle->m_raw_images.end()) {
+      auto& hdr_raw_entry = handle->m_raw_images.find(UHDR_HDR_IMG)->second;
+
+      ultrahdr::uhdr_owned_buffer_t output;
+
+      if (handle->m_compressed_images.find(UHDR_SDR_IMG) == handle->m_compressed_images.end() &&
+          handle->m_raw_images.find(UHDR_SDR_IMG) == handle->m_raw_images.end()) {
+        // api - 0
+        status = avifultrahdr.encodeAvifUltraHdrToOwnedBuffer(
+            hdr_raw_entry.get(), &output, handle->m_quality.find(UHDR_BASE_IMG)->second,
+            handle->m_exif.size() > 0 ? &exif : nullptr);
+      } else if (handle->m_compressed_images.find(UHDR_SDR_IMG) !=
+                     handle->m_compressed_images.end() &&
+                 handle->m_raw_images.find(UHDR_SDR_IMG) == handle->m_raw_images.end()) {
+        status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+        status.has_detail = 1;
+        snprintf(status.detail, sizeof status.detail,
+                 "heif/avif encoding is supported only with raw intents");
+      } else if (handle->m_raw_images.find(UHDR_SDR_IMG) != handle->m_raw_images.end()) {
+        auto& sdr_raw_entry = handle->m_raw_images.find(UHDR_SDR_IMG)->second;
+        if (handle->m_compressed_images.find(UHDR_SDR_IMG) == handle->m_compressed_images.end()) {
+          // api - 1
+          status = avifultrahdr.encodeAvifUltraHdrToOwnedBuffer(
+              hdr_raw_entry.get(), sdr_raw_entry.get(), &output,
+              handle->m_quality.find(UHDR_BASE_IMG)->second,
+              handle->m_exif.size() > 0 ? &exif : nullptr);
+        } else {
+          status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+          status.has_detail = 1;
+          snprintf(status.detail, sizeof status.detail,
+                   "heif/avif encoding is supported only with raw intents");
+        }
+      }
+      if (status.error_code == UHDR_CODEC_OK) {
+        handle->m_compressed_output_buffer =
+            std::make_unique<ultrahdr::uhdr_compressed_image_ext_t>(
+                UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED,
+                std::move(output));
+      }
+    }
+  }
+  else if (handle->m_output_format == UHDR_CODEC_HEIF) {
+    ultrahdr::HeifUltraHdr heifultrahdr(
+        nullptr, handle->m_gainmap_scale_factor, handle->m_quality.find(UHDR_GAIN_MAP_IMG)->second,
+        handle->m_use_multi_channel_gainmap, handle->m_gamma, handle->m_enc_preset,
+        handle->m_min_content_boost, handle->m_max_content_boost,
+        handle->m_target_disp_max_brightness);
+    if (handle->m_compressed_images.find(UHDR_BASE_IMG) != handle->m_compressed_images.end() &&
+        handle->m_compressed_images.find(UHDR_GAIN_MAP_IMG) != handle->m_compressed_images.end()) {
+      status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "heif/avif encoding is supported only with raw intents");
+    } else if (handle->m_raw_images.find(UHDR_HDR_IMG) != handle->m_raw_images.end()) {
+      auto& hdr_raw_entry = handle->m_raw_images.find(UHDR_HDR_IMG)->second;
+
+      ultrahdr::uhdr_owned_buffer_t output;
+
+      if (handle->m_compressed_images.find(UHDR_SDR_IMG) == handle->m_compressed_images.end() &&
+          handle->m_raw_images.find(UHDR_SDR_IMG) == handle->m_raw_images.end()) {
+        // api - 0
+        status = heifultrahdr.encodeHeicUltraHdrToOwnedBuffer(
+            hdr_raw_entry.get(), &output, handle->m_quality.find(UHDR_BASE_IMG)->second,
+            handle->m_exif.size() > 0 ? &exif : nullptr);
+      } else if (handle->m_compressed_images.find(UHDR_SDR_IMG) !=
+                     handle->m_compressed_images.end() &&
+                 handle->m_raw_images.find(UHDR_SDR_IMG) == handle->m_raw_images.end()) {
+        status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+        status.has_detail = 1;
+        snprintf(status.detail, sizeof status.detail,
+                 "heif/avif encoding is supported only with raw intents");
+      } else if (handle->m_raw_images.find(UHDR_SDR_IMG) != handle->m_raw_images.end()) {
+        auto& sdr_raw_entry = handle->m_raw_images.find(UHDR_SDR_IMG)->second;
+        if (handle->m_compressed_images.find(UHDR_SDR_IMG) == handle->m_compressed_images.end()) {
+          // api - 1
+          status = heifultrahdr.encodeHeicUltraHdrToOwnedBuffer(
+              hdr_raw_entry.get(), sdr_raw_entry.get(), &output,
+              handle->m_quality.find(UHDR_BASE_IMG)->second,
+              handle->m_exif.size() > 0 ? &exif : nullptr);
+        } else {
+          status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+          status.has_detail = 1;
+          snprintf(status.detail, sizeof status.detail,
+                   "heif/avif encoding is supported only with raw intents");
+        }
+      }
+      if (status.error_code == UHDR_CODEC_OK) {
+        handle->m_compressed_output_buffer =
+            std::make_unique<ultrahdr::uhdr_compressed_image_ext_t>(
+                UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED,
+                std::move(output));
+      }
+    }
+  }
+#endif
 
   return status;
 }
@@ -1363,6 +1798,8 @@ void uhdr_reset_encoder(uhdr_codec_private_t* enc) {
 }
 
 int is_uhdr_image(void* data, int size) {
+  if (data == nullptr || size < 4) return 0;
+
 #define RET_IF_ERR(x)                         \
   {                                           \
     uhdr_error_info_t status = (x);           \
@@ -1388,6 +1825,10 @@ int is_uhdr_image(void* data, int size) {
   uhdr_release_decoder(obj);
 
   return 1;
+}
+
+UHDR_EXTERN int uhdr_is_supported_gainmap_image(const void* data, size_t size) {
+  return inspect_gainmap_image_for_c_api(data, size);
 }
 
 uhdr_codec_private_t* uhdr_create_decoder(void) {
@@ -1567,6 +2008,93 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
       return status;
     }
 
+#ifdef UHDR_ENABLE_HEIF
+    enum heif_filetype_result filetype = heif_check_filetype(
+        static_cast<const uint8_t*>(handle->m_uhdr_compressed_img->data),
+        handle->m_uhdr_compressed_img->data_sz);
+    if (filetype == heif_filetype_yes_supported || filetype == heif_filetype_maybe) {
+      struct heif_context* ctx = heif_context_alloc();
+      if (ctx) {
+        heif_error err = heif_context_read_from_memory_without_copy(
+            ctx, static_cast<const uint8_t*>(handle->m_uhdr_compressed_img->data),
+            handle->m_uhdr_compressed_img->data_sz, nullptr);
+        if (err.code == heif_error_Ok) {
+          struct heif_image_handle* base_handle = nullptr;
+          err = heif_context_get_primary_image_handle(ctx, &base_handle);
+          if (err.code == heif_error_Ok && base_handle != nullptr) {
+            handle->m_img_wd = heif_image_handle_get_width(base_handle);
+            handle->m_img_ht = heif_image_handle_get_height(base_handle);
+            if (!is_supported_heif_dimensions(base_handle)) {
+              status.error_code = UHDR_CODEC_ERROR;
+              status.has_detail = 1;
+              snprintf(status.detail, sizeof status.detail,
+                       "unsupported primary image dimensions %dx%d", handle->m_img_wd,
+                       handle->m_img_ht);
+            }
+
+            struct heif_image_handle* gainmap_handle = nullptr;
+            if (status.error_code == UHDR_CODEC_OK) {
+              err = heif_image_handle_get_gain_map_image_handle(base_handle, &gainmap_handle);
+            }
+            if (err.code == heif_error_Ok && gainmap_handle != nullptr) {
+              handle->m_gainmap_wd = heif_image_handle_get_width(gainmap_handle);
+              handle->m_gainmap_ht = heif_image_handle_get_height(gainmap_handle);
+              handle->m_gainmap_num_comp = 1;
+
+              size_t meta_len = heif_image_handle_get_gain_map_metadata_size(base_handle);
+              if (!is_supported_heif_dimensions(gainmap_handle)) {
+                status.error_code = UHDR_CODEC_ERROR;
+                status.has_detail = 1;
+                snprintf(status.detail, sizeof status.detail,
+                         "unsupported gain map image dimensions %dx%d", handle->m_gainmap_wd,
+                         handle->m_gainmap_ht);
+              } else if (meta_len > 0) {
+                std::vector<uint8_t> meta(meta_len);
+                err = heif_image_handle_get_gain_map_metadata(base_handle, meta.data());
+                if (err.code != heif_error_Ok) {
+                  status.error_code = UHDR_CODEC_ERROR;
+                  status.has_detail = 1;
+                  snprintf(status.detail, sizeof status.detail, "%s", err.message);
+                } else {
+                  ultrahdr::uhdr_gainmap_metadata_frac frac;
+                  status = ultrahdr::uhdr_gainmap_metadata_frac::decodeGainmapMetadata(meta, &frac);
+                  ultrahdr::uhdr_gainmap_metadata_ext_t metadata;
+                  if (status.error_code == UHDR_CODEC_OK) {
+                    status = ultrahdr::uhdr_gainmap_metadata_frac::gainmapMetadataFractionToFloat(
+                        &frac, &metadata);
+                  }
+                  if (status.error_code == UHDR_CODEC_OK) {
+                    std::copy(metadata.max_content_boost, metadata.max_content_boost + 3,
+                              handle->m_metadata.max_content_boost);
+                    std::copy(metadata.min_content_boost, metadata.min_content_boost + 3,
+                              handle->m_metadata.min_content_boost);
+                    std::copy(metadata.gamma, metadata.gamma + 3, handle->m_metadata.gamma);
+                    std::copy(metadata.offset_sdr, metadata.offset_sdr + 3,
+                              handle->m_metadata.offset_sdr);
+                    std::copy(metadata.offset_hdr, metadata.offset_hdr + 3,
+                              handle->m_metadata.offset_hdr);
+                    handle->m_metadata.hdr_capacity_min = metadata.hdr_capacity_min;
+                    handle->m_metadata.hdr_capacity_max = metadata.hdr_capacity_max;
+                    handle->m_metadata.use_base_cg = metadata.use_base_cg;
+                  }
+                }
+              } else {
+                status.error_code = UHDR_CODEC_INVALID_PARAM;
+                status.has_detail = 1;
+                snprintf(status.detail, sizeof status.detail, "gain map metadata is empty");
+              }
+              heif_image_handle_release(gainmap_handle);
+            }
+            heif_image_handle_release(base_handle);
+            heif_context_free(ctx);
+            return status;
+          }
+        }
+        heif_context_free(ctx);
+      }
+    }
+#endif
+
     ultrahdr::jpeg_info_struct primary_image;
     ultrahdr::jpeg_info_struct gainmap_image;
     ultrahdr::jpegr_info_struct jpegr_info;
@@ -1580,7 +2108,8 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
     ultrahdr::uhdr_gainmap_metadata_ext_t metadata;
     status = jpegr.parseGainMapMetadata(gainmap_image.isoData.data(), gainmap_image.isoData.size(),
                                         gainmap_image.xmpData.data(), gainmap_image.xmpData.size(),
-                                        &metadata);
+                                        primary_image.exifData.data(),
+                                        primary_image.exifData.size(), &metadata);
     if (status.error_code != UHDR_CODEC_OK) return status;
     std::copy(metadata.max_content_boost, metadata.max_content_boost + 3,
               handle->m_metadata.max_content_boost);
@@ -1701,7 +2230,8 @@ uhdr_mem_block_t* uhdr_dec_get_base_image(uhdr_codec_private_t* dec) {
   }
 
   uhdr_decoder_private* handle = dynamic_cast<uhdr_decoder_private*>(dec);
-  if (!handle->m_probed || handle->m_probe_call_status.error_code != UHDR_CODEC_OK) {
+  if (!handle->m_probed || handle->m_probe_call_status.error_code != UHDR_CODEC_OK ||
+      handle->m_base_img_block.data == nullptr || handle->m_base_img_block.data_sz == 0) {
     return nullptr;
   }
 
@@ -1714,7 +2244,8 @@ uhdr_mem_block_t* uhdr_dec_get_gainmap_image(uhdr_codec_private_t* dec) {
   }
 
   uhdr_decoder_private* handle = dynamic_cast<uhdr_decoder_private*>(dec);
-  if (!handle->m_probed || handle->m_probe_call_status.error_code != UHDR_CODEC_OK) {
+  if (!handle->m_probed || handle->m_probe_call_status.error_code != UHDR_CODEC_OK ||
+      handle->m_gainmap_img_block.data == nullptr || handle->m_gainmap_img_block.data_sz == 0) {
     return nullptr;
   }
 
@@ -1775,6 +2306,23 @@ uhdr_error_info_t uhdr_decode(uhdr_codec_private_t* dec) {
       handle->m_gainmap_num_comp == 1 ? UHDR_IMG_FMT_8bppYCbCr400 : UHDR_IMG_FMT_32bppRGBA8888,
       UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED, handle->m_gainmap_wd,
       handle->m_gainmap_ht, 1);
+
+#ifdef UHDR_ENABLE_HEIF
+  enum heif_filetype_result filetype = heif_check_filetype(
+      static_cast<const uint8_t*>(handle->m_uhdr_compressed_img->data),
+      handle->m_uhdr_compressed_img->data_sz);
+  if (filetype == heif_filetype_yes_supported || filetype == heif_filetype_maybe) {
+    ultrahdr::HeifUltraHdr heifApp;
+    status = heifApp.decodeHeicUltraHdr(
+        handle->m_uhdr_compressed_img.get(), handle->m_decoded_img_buffer.get(),
+        handle->m_output_max_disp_boost, handle->m_output_ct, handle->m_output_fmt,
+        handle->m_gainmap_img_buffer.get(), nullptr);
+    if (status.error_code == UHDR_CODEC_OK && dec->m_effects.size() != 0) {
+      status = ultrahdr::apply_effects(handle);
+    }
+    return status;
+  }
+#endif
 
 #ifdef UHDR_ENABLE_GLES
   ultrahdr::uhdr_opengl_ctxt_t* uhdrGLESCtxt = nullptr;

@@ -1,19 +1,14 @@
 /*
  * Copyright 2022 The Android Open Source Project
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+ * https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+ * <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+ * option. This file may not be copied, modified, or distributed
+ * except according to those terms.
  */
 
+#include <algorithm>
 #include <cmath>
 
 #include "ultrahdr/gainmapmath.h"
@@ -138,7 +133,13 @@ float srgbInvOetfLUT(float e_gamma) {
 }
 
 Color srgbInvOetfLUT(Color e_gamma) {
-  return {{{srgbInvOetfLUT(e_gamma.r), srgbInvOetfLUT(e_gamma.g), srgbInvOetfLUT(e_gamma.b)}}};
+  static LookUpTable kSrgbLut(kSrgbInvOETFNumEntries, static_cast<float (*)(float)>(srgbInvOetfLUT));
+  const std::vector<float>& lut = kSrgbLut.getTable();
+  const auto index = [](float value) {
+    int32_t lut_index = static_cast<int32_t>(value * (kSrgbInvOETFNumEntries - 1) + 0.5);
+    return CLIP3(lut_index, 0, kSrgbInvOETFNumEntries - 1);
+  };
+  return {{{lut[index(e_gamma.r)], lut[index(e_gamma.g)], lut[index(e_gamma.b)]}}};
 }
 
 // See IEC 61966-2-1/Amd 1:2003, Equations F.10 and F.11.
@@ -435,12 +436,23 @@ Color getP010Pixel(uhdr_raw_image_t* image, size_t x, size_t y) {
   size_t chroma_stride = image->stride[UHDR_PLANE_UV];
 
   size_t pixel_y_idx = y * luma_stride + x;
-  size_t pixel_u_idx = (y >> 1) * chroma_stride + (x & ~0x1);
+  // P010 stores complete interleaved UV pairs. The logical row width is ceil(w / 2)
+  // pairs, but a caller-provided stride can be tighter than that capacity.
+  const size_t logical_chroma_samples = 2 * (static_cast<size_t>(image->w) / 2 + image->w % 2);
+  const size_t available_chroma_samples = (std::min)(logical_chroma_samples, chroma_stride);
+  const size_t max_chroma_x =
+      available_chroma_samples >= 2 ? (available_chroma_samples - 2) & ~(size_t)0x1 : 0;
+  const size_t chroma_x = (std::min)(x & ~(size_t)0x1, max_chroma_x);
+  size_t pixel_u_idx = (y >> 1) * chroma_stride + chroma_x;
   size_t pixel_v_idx = pixel_u_idx + 1;
 
   uint16_t y_uint = luma_data[pixel_y_idx] >> 6;
-  uint16_t u_uint = chroma_data[pixel_u_idx] >> 6;
-  uint16_t v_uint = chroma_data[pixel_v_idx] >> 6;
+  uint16_t u_uint = 512;
+  uint16_t v_uint = 512;
+  if (available_chroma_samples >= 2) {
+    u_uint = chroma_data[pixel_u_idx] >> 6;
+    v_uint = chroma_data[pixel_v_idx] >> 6;
+  }
 
   if (image->range == UHDR_CR_FULL_RANGE) {
     return {{{static_cast<float>(y_uint) / 1023.0f, static_cast<float>(u_uint) / 1023.0f - 0.5f,
@@ -567,7 +579,7 @@ void putRgb888Pixel(uhdr_raw_image_t* image, size_t x, size_t y, Color& pixel) {
   pixel.g = CLIP3(pixel.g, 0.0f, 255.0f);
   pixel.b = CLIP3(pixel.b, 0.0f, 255.0f);
   rgbData[offset] = uint8_t(pixel.r);
-  rgbData[offset + 1] = uint8_t(pixel.r);
+  rgbData[offset + 1] = uint8_t(pixel.g);
   rgbData[offset + 2] = uint8_t(pixel.b);
 }
 
@@ -777,7 +789,11 @@ uint8_t encodeGain(float y_sdr, float y_hdr, uhdr_gainmap_metadata_ext_t* metada
 }
 
 float computeGain(float sdr, float hdr) {
-  float gain = log2((hdr + kHdrOffset) / (sdr + kSdrOffset));
+  return computeGain(sdr, hdr, kSdrOffset, kHdrOffset);
+}
+
+float computeGain(float sdr, float hdr, float sdr_offset_nits, float hdr_offset_nits) {
+  float gain = log2((hdr + hdr_offset_nits) / (sdr + sdr_offset_nits));
   if (sdr < 2.f / 255.0f) {
     // If sdr is zero and hdr is non zero, it can result in very large gain values. In compression -
     // decompression process, if the same sdr pixel increases to 1, the hdr recovered pixel will
@@ -788,7 +804,10 @@ float computeGain(float sdr, float hdr) {
 }
 
 uint8_t affineMapGain(float gainlog2, float mingainlog2, float maxgainlog2, float gamma) {
+  if (!(maxgainlog2 > mingainlog2) || !(gainlog2 > mingainlog2)) return 0;
+  if (gainlog2 >= maxgainlog2) return 255;
   float mappedVal = (gainlog2 - mingainlog2) / (maxgainlog2 - mingainlog2);
+  mappedVal = (std::clamp)(mappedVal, 0.0f, 1.0f);
   if (gamma != 1.0f) mappedVal = pow(mappedVal, gamma);
   mappedVal *= 255;
   return CLIP3(mappedVal + 0.5f, 0, 255);
@@ -925,6 +944,13 @@ float sampleMap(uhdr_raw_image_t* map, float map_scale_factor, size_t x, size_t 
 
 float sampleMap(uhdr_raw_image_t* map, size_t map_scale_factor, size_t x, size_t y,
                 ShepardsIDW& weightTables) {
+  if (map_scale_factor == 1) {
+    const size_t map_x = std::min(x, static_cast<size_t>(map->w - 1));
+    const size_t map_y = std::min(y, static_cast<size_t>(map->h - 1));
+    uint8_t* data = reinterpret_cast<uint8_t*>(map->planes[UHDR_PLANE_Y]);
+    return mapUintToFloat(data[map_x + map_y * map->stride[UHDR_PLANE_Y]]);
+  }
+
   // TODO: If map_scale_factor is guaranteed to be an integer power of 2, then optimize the
   // following by computing log2(map_scale_factor) once and then using >> log2(map_scale_factor)
   size_t x_lower = x / map_scale_factor;
@@ -1031,6 +1057,16 @@ Color sampleMap3Channel(uhdr_raw_image_t* map, float map_scale_factor, size_t x,
 
 Color sampleMap3Channel(uhdr_raw_image_t* map, size_t map_scale_factor, size_t x, size_t y,
                         ShepardsIDW& weightTables, bool has_alpha) {
+  if (map_scale_factor == 1) {
+    const size_t map_x = std::min(x, static_cast<size_t>(map->w - 1));
+    const size_t map_y = std::min(y, static_cast<size_t>(map->h - 1));
+    const size_t factor = has_alpha ? 4 : 3;
+    uint8_t* data = reinterpret_cast<uint8_t*>(map->planes[UHDR_PLANE_PACKED]);
+    const size_t offset = (map_x + map_y * map->stride[UHDR_PLANE_PACKED]) * factor;
+    return {{{mapUintToFloat(data[offset]), mapUintToFloat(data[offset + 1]),
+              mapUintToFloat(data[offset + 2])}}};
+  }
+
   // TODO: If map_scale_factor is guaranteed to be an integer power of 2, then optimize the
   // following by computing log2(map_scale_factor) once and then using >> log2(map_scale_factor)
   size_t x_lower = x / map_scale_factor;
@@ -1250,6 +1286,13 @@ PutPixelFn putPixelFn(uhdr_img_fmt_t format) {
   return nullptr;
 }
 
+static Color getPixelClamped(uhdr_raw_image_t* image, GetPixelFn get_pixel, size_t x, size_t y) {
+  // 4:2:0 processes complete 2x2 blocks; replicate the edge pixel for a partial block.
+  x = (std::min)(x, static_cast<size_t>(image->w - 1));
+  y = (std::min)(y, static_cast<size_t>(image->h - 1));
+  return get_pixel(image, x, y);
+}
+
 SamplePixelFn getSamplePixelFn(uhdr_img_fmt_t format) {
   switch (format) {
     case UHDR_IMG_FMT_24bppYCbCr444:
@@ -1299,7 +1342,8 @@ std::unique_ptr<uhdr_raw_image_ext_t> convert_raw_input_to_ycbcr(uhdr_raw_image_
   std::unique_ptr<uhdr_raw_image_ext_t> dst = nullptr;
   Color (*rgbToyuv)(Color) = nullptr;
 
-  if (src->fmt == UHDR_IMG_FMT_32bppRGBA1010102 || src->fmt == UHDR_IMG_FMT_32bppRGBA8888) {
+  if (src->fmt == UHDR_IMG_FMT_32bppRGBA1010102 || src->fmt == UHDR_IMG_FMT_32bppRGBA8888 ||
+      src->fmt == UHDR_IMG_FMT_24bppRGB888) {
     if (src->cg == UHDR_CG_BT_709) {
       rgbToyuv = srgbRgbToYuv;
     } else if (src->cg == UHDR_CG_BT_2100) {
@@ -1324,23 +1368,25 @@ std::unique_ptr<uhdr_raw_image_ext_t> convert_raw_input_to_ycbcr(uhdr_raw_image_
 
     for (size_t i = 0; i < dst->h; i += 2) {
       for (size_t j = 0; j < dst->w; j += 2) {
+        const size_t next_i = i + 1 < src->h ? i + 1 : i;
+        const size_t next_j = j + 1 < src->w ? j + 1 : j;
         Color pixel[4];
 
         pixel[0].r = float(rgbData[srcStride * i + j] & 0x3ff);
         pixel[0].g = float((rgbData[srcStride * i + j] >> 10) & 0x3ff);
         pixel[0].b = float((rgbData[srcStride * i + j] >> 20) & 0x3ff);
 
-        pixel[1].r = float(rgbData[srcStride * i + j + 1] & 0x3ff);
-        pixel[1].g = float((rgbData[srcStride * i + j + 1] >> 10) & 0x3ff);
-        pixel[1].b = float((rgbData[srcStride * i + j + 1] >> 20) & 0x3ff);
+        pixel[1].r = float(rgbData[srcStride * i + next_j] & 0x3ff);
+        pixel[1].g = float((rgbData[srcStride * i + next_j] >> 10) & 0x3ff);
+        pixel[1].b = float((rgbData[srcStride * i + next_j] >> 20) & 0x3ff);
 
-        pixel[2].r = float(rgbData[srcStride * (i + 1) + j] & 0x3ff);
-        pixel[2].g = float((rgbData[srcStride * (i + 1) + j] >> 10) & 0x3ff);
-        pixel[2].b = float((rgbData[srcStride * (i + 1) + j] >> 20) & 0x3ff);
+        pixel[2].r = float(rgbData[srcStride * next_i + j] & 0x3ff);
+        pixel[2].g = float((rgbData[srcStride * next_i + j] >> 10) & 0x3ff);
+        pixel[2].b = float((rgbData[srcStride * next_i + j] >> 20) & 0x3ff);
 
-        pixel[3].r = float(rgbData[srcStride * (i + 1) + j + 1] & 0x3ff);
-        pixel[3].g = float((rgbData[srcStride * (i + 1) + j + 1] >> 10) & 0x3ff);
-        pixel[3].b = float((rgbData[srcStride * (i + 1) + j + 1] >> 20) & 0x3ff);
+        pixel[3].r = float(rgbData[srcStride * next_i + next_j] & 0x3ff);
+        pixel[3].g = float((rgbData[srcStride * next_i + next_j] >> 10) & 0x3ff);
+        pixel[3].b = float((rgbData[srcStride * next_i + next_j] >> 20) & 0x3ff);
 
         for (int k = 0; k < 4; k++) {
           // Now we only support the RGB input being full range
@@ -1352,9 +1398,15 @@ std::unique_ptr<uhdr_raw_image_ext_t> convert_raw_input_to_ycbcr(uhdr_raw_image_
         }
 
         yData[dst->stride[UHDR_PLANE_Y] * i + j] = uint16_t(pixel[0].y) << 6;
-        yData[dst->stride[UHDR_PLANE_Y] * i + j + 1] = uint16_t(pixel[1].y) << 6;
-        yData[dst->stride[UHDR_PLANE_Y] * (i + 1) + j] = uint16_t(pixel[2].y) << 6;
-        yData[dst->stride[UHDR_PLANE_Y] * (i + 1) + j + 1] = uint16_t(pixel[3].y) << 6;
+        if (j + 1 < dst->w) {
+          yData[dst->stride[UHDR_PLANE_Y] * i + j + 1] = uint16_t(pixel[1].y) << 6;
+        }
+        if (i + 1 < dst->h) {
+          yData[dst->stride[UHDR_PLANE_Y] * (i + 1) + j] = uint16_t(pixel[2].y) << 6;
+          if (j + 1 < dst->w) {
+            yData[dst->stride[UHDR_PLANE_Y] * (i + 1) + j + 1] = uint16_t(pixel[3].y) << 6;
+          }
+        }
 
         pixel[0].u = (pixel[0].u + pixel[1].u + pixel[2].u + pixel[3].u) / 4;
         pixel[0].v = (pixel[0].v + pixel[1].v + pixel[2].v + pixel[3].v) / 4;
@@ -1407,47 +1459,40 @@ std::unique_ptr<uhdr_raw_image_ext_t> convert_raw_input_to_ycbcr(uhdr_raw_image_
         vData[dst->stride[UHDR_PLANE_V] * i + j] = uint16_t(pixel.v);
       }
     }
-  } else if (src->fmt == UHDR_IMG_FMT_32bppRGBA8888 && chroma_sampling_enabled) {
+  } else if ((src->fmt == UHDR_IMG_FMT_32bppRGBA8888 || src->fmt == UHDR_IMG_FMT_24bppRGB888) &&
+             chroma_sampling_enabled) {
     dst = std::make_unique<uhdr_raw_image_ext_t>(UHDR_IMG_FMT_12bppYCbCr420, src->cg, src->ct,
                                                  UHDR_CR_FULL_RANGE, src->w, src->h, 64);
-    uint32_t* rgbData = static_cast<uint32_t*>(src->planes[UHDR_PLANE_PACKED]);
-    unsigned int srcStride = src->stride[UHDR_PLANE_PACKED];
-
+    GetPixelFn getPixel = getPixelFn(src->fmt);
     uint8_t* yData = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_Y]);
     uint8_t* uData = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_U]);
     uint8_t* vData = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_V]);
     for (size_t i = 0; i < dst->h; i += 2) {
       for (size_t j = 0; j < dst->w; j += 2) {
-        Color pixel[4];
-
-        pixel[0].r = float(rgbData[srcStride * i + j] & 0xff);
-        pixel[0].g = float((rgbData[srcStride * i + j] >> 8) & 0xff);
-        pixel[0].b = float((rgbData[srcStride * i + j] >> 16) & 0xff);
-
-        pixel[1].r = float(rgbData[srcStride * i + (j + 1)] & 0xff);
-        pixel[1].g = float((rgbData[srcStride * i + (j + 1)] >> 8) & 0xff);
-        pixel[1].b = float((rgbData[srcStride * i + (j + 1)] >> 16) & 0xff);
-
-        pixel[2].r = float(rgbData[srcStride * (i + 1) + j] & 0xff);
-        pixel[2].g = float((rgbData[srcStride * (i + 1) + j] >> 8) & 0xff);
-        pixel[2].b = float((rgbData[srcStride * (i + 1) + j] >> 16) & 0xff);
-
-        pixel[3].r = float(rgbData[srcStride * (i + 1) + (j + 1)] & 0xff);
-        pixel[3].g = float((rgbData[srcStride * (i + 1) + (j + 1)] >> 8) & 0xff);
-        pixel[3].b = float((rgbData[srcStride * (i + 1) + (j + 1)] >> 16) & 0xff);
+        Color pixel[4] = {
+            getPixelClamped(src, getPixel, j, i),
+            getPixelClamped(src, getPixel, j + 1, i),
+            getPixelClamped(src, getPixel, j, i + 1),
+            getPixelClamped(src, getPixel, j + 1, i + 1),
+        };
 
         for (int k = 0; k < 4; k++) {
           // Now we only support the RGB input being full range
-          pixel[k] /= 255.0f;
           pixel[k] = (*rgbToyuv)(pixel[k]);
 
           pixel[k].y = pixel[k].y * 255.0f + 0.5f;
           pixel[k].y = CLIP3(pixel[k].y, 0.0f, 255.0f);
         }
         yData[dst->stride[UHDR_PLANE_Y] * i + j] = uint8_t(pixel[0].y);
-        yData[dst->stride[UHDR_PLANE_Y] * i + j + 1] = uint8_t(pixel[1].y);
-        yData[dst->stride[UHDR_PLANE_Y] * (i + 1) + j] = uint8_t(pixel[2].y);
-        yData[dst->stride[UHDR_PLANE_Y] * (i + 1) + j + 1] = uint8_t(pixel[3].y);
+        if (j + 1 < dst->w) {
+          yData[dst->stride[UHDR_PLANE_Y] * i + j + 1] = uint8_t(pixel[1].y);
+        }
+        if (i + 1 < dst->h) {
+          yData[dst->stride[UHDR_PLANE_Y] * (i + 1) + j] = uint8_t(pixel[2].y);
+          if (j + 1 < dst->w) {
+            yData[dst->stride[UHDR_PLANE_Y] * (i + 1) + j + 1] = uint8_t(pixel[3].y);
+          }
+        }
 
         pixel[0].u = (pixel[0].u + pixel[1].u + pixel[2].u + pixel[3].u) / 4;
         pixel[0].v = (pixel[0].v + pixel[1].v + pixel[2].v + pixel[3].v) / 4;
@@ -1462,25 +1507,18 @@ std::unique_ptr<uhdr_raw_image_ext_t> convert_raw_input_to_ycbcr(uhdr_raw_image_
         vData[dst->stride[UHDR_PLANE_V] * (i / 2) + (j / 2)] = uint8_t(pixel[0].v);
       }
     }
-  } else if (src->fmt == UHDR_IMG_FMT_32bppRGBA8888) {
+  } else if (src->fmt == UHDR_IMG_FMT_32bppRGBA8888 || src->fmt == UHDR_IMG_FMT_24bppRGB888) {
     dst = std::make_unique<uhdr_raw_image_ext_t>(UHDR_IMG_FMT_24bppYCbCr444, src->cg, src->ct,
                                                  UHDR_CR_FULL_RANGE, src->w, src->h, 64);
-    uint32_t* rgbData = static_cast<uint32_t*>(src->planes[UHDR_PLANE_PACKED]);
-    unsigned int srcStride = src->stride[UHDR_PLANE_PACKED];
-
+    GetPixelFn getPixel = getPixelFn(src->fmt);
     uint8_t* yData = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_Y]);
     uint8_t* uData = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_U]);
     uint8_t* vData = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_V]);
     for (size_t i = 0; i < dst->h; i++) {
       for (size_t j = 0; j < dst->w; j++) {
-        Color pixel;
-
-        pixel.r = float(rgbData[srcStride * i + j] & 0xff);
-        pixel.g = float((rgbData[srcStride * i + j] >> 8) & 0xff);
-        pixel.b = float((rgbData[srcStride * i + j] >> 16) & 0xff);
+        Color pixel = getPixel(src, j, i);
 
         // Now we only support the RGB input being full range
-        pixel /= 255.0f;
         pixel = (*rgbToyuv)(pixel);
 
         pixel.y = pixel.y * 255.0f + 0.5f;
@@ -1529,9 +1567,27 @@ uhdr_error_info_t copy_raw_image(uhdr_raw_image_t* src, uhdr_raw_image_t* dst) {
   dst->cg = src->cg;
   dst->ct = src->ct;
   dst->range = src->range;
+  auto invalid_chroma_stride = [](const char* image, size_t stride, size_t required) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "%s chroma stride %zu is smaller than the required row width %zu", image, stride,
+             required);
+    return status;
+  };
   if (dst->fmt == src->fmt) {
     if (src->fmt == UHDR_IMG_FMT_24bppYCbCrP010) {
       size_t bpp = 2;
+      const size_t chroma_height = src->h / 2 + src->h % 2;
+      const size_t chroma_width = src->w / 2 + src->w % 2;
+      const size_t chroma_row_samples = 2 * chroma_width;
+      if (src->stride[UHDR_PLANE_UV] < chroma_row_samples) {
+        return invalid_chroma_stride("source", src->stride[UHDR_PLANE_UV], chroma_row_samples);
+      }
+      if (dst->stride[UHDR_PLANE_UV] < chroma_row_samples) {
+        return invalid_chroma_stride("destination", dst->stride[UHDR_PLANE_UV], chroma_row_samples);
+      }
       uint8_t* y_dst = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_Y]);
       uint8_t* y_src = static_cast<uint8_t*>(src->planes[UHDR_PLANE_Y]);
       uint8_t* uv_dst = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_UV]);
@@ -1544,13 +1600,25 @@ uhdr_error_info_t copy_raw_image(uhdr_raw_image_t* src, uhdr_raw_image_t* dst) {
         y_src += (src->stride[UHDR_PLANE_Y] * bpp);
       }
       // copy cbcr
-      for (size_t i = 0; i < src->h / 2; i++) {
-        memcpy(uv_dst, uv_src, src->w * bpp);
+      for (size_t i = 0; i < chroma_height; i++) {
+        memcpy(uv_dst, uv_src, chroma_row_samples * bpp);
         uv_dst += (dst->stride[UHDR_PLANE_UV] * bpp);
         uv_src += (src->stride[UHDR_PLANE_UV] * bpp);
       }
       return g_no_error;
     } else if (src->fmt == UHDR_IMG_FMT_12bppYCbCr420) {
+      const size_t chroma_height = src->h / 2 + src->h % 2;
+      const size_t chroma_width = src->w / 2 + src->w % 2;
+      if (src->stride[UHDR_PLANE_U] < chroma_width || src->stride[UHDR_PLANE_V] < chroma_width) {
+        return invalid_chroma_stride(
+            "source", (std::min)(src->stride[UHDR_PLANE_U], src->stride[UHDR_PLANE_V]),
+            chroma_width);
+      }
+      if (dst->stride[UHDR_PLANE_U] < chroma_width || dst->stride[UHDR_PLANE_V] < chroma_width) {
+        return invalid_chroma_stride(
+            "destination", (std::min)(dst->stride[UHDR_PLANE_U], dst->stride[UHDR_PLANE_V]),
+            chroma_width);
+      }
       uint8_t* y_dst = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_Y]);
       uint8_t* y_src = static_cast<uint8_t*>(src->planes[UHDR_PLANE_Y]);
       uint8_t* u_dst = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_U]);
@@ -1565,9 +1633,9 @@ uhdr_error_info_t copy_raw_image(uhdr_raw_image_t* src, uhdr_raw_image_t* dst) {
         y_src += src->stride[UHDR_PLANE_Y];
       }
       // copy cb & cr
-      for (size_t i = 0; i < src->h / 2; i++) {
-        memcpy(u_dst, u_src, src->w / 2);
-        memcpy(v_dst, v_src, src->w / 2);
+      for (size_t i = 0; i < chroma_height; i++) {
+        memcpy(u_dst, u_src, chroma_width);
+        memcpy(v_dst, v_src, chroma_width);
         u_dst += dst->stride[UHDR_PLANE_U];
         v_dst += dst->stride[UHDR_PLANE_V];
         u_src += src->stride[UHDR_PLANE_U];
@@ -1608,6 +1676,21 @@ uhdr_error_info_t copy_raw_image(uhdr_raw_image_t* src, uhdr_raw_image_t* dst) {
         }
         plane_dst += dst->stride[UHDR_PLANE_PACKED];
         plane_src += (size_t)3 * src->stride[UHDR_PLANE_PACKED];
+      }
+      return g_no_error;
+    } else if (src->fmt == UHDR_IMG_FMT_32bppRGBA8888 && dst->fmt == UHDR_IMG_FMT_8bppYCbCr400) {
+      uint8_t* plane_dst = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_Y]);
+      const uint8_t* plane_src = static_cast<const uint8_t*>(src->planes[UHDR_PLANE_PACKED]);
+      for (size_t i = 0; i < src->h; i++) {
+        uint8_t* pixel_dst = plane_dst;
+        const uint8_t* pixel_src = plane_src;
+        for (size_t j = 0; j < src->w; j++) {
+          *pixel_dst = pixel_src[0];
+          pixel_src += 4;
+          pixel_dst += 1;
+        }
+        plane_dst += dst->stride[UHDR_PLANE_Y];
+        plane_src += (size_t)4 * src->stride[UHDR_PLANE_PACKED];
       }
       return g_no_error;
     }

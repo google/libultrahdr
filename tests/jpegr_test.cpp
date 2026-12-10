@@ -1,17 +1,11 @@
 /*
  * Copyright 2022 The Android Open Source Project
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+ * https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+ * <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+ * option. This file may not be copied, modified, or distributed
+ * except according to those terms.
  */
 
 #ifdef _WIN32
@@ -21,6 +15,9 @@
 #endif
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 
@@ -39,10 +36,14 @@ namespace ultrahdr {
 const char* kYCbCrP010FileName = "/data/local/tmp/raw_p010_image.p010";
 const char* kYCbCr420FileName = "/data/local/tmp/raw_yuv420_image.yuv420";
 const char* kSdrJpgFileName = "/data/local/tmp/jpeg_image.jpg";
+const char* kOldAppleFileName = "/data/local/tmp/apple_gainmap_old.jpg";
+const char* kNewAppleFileName = "/data/local/tmp/apple_gainmap_new.jpg";
 #else
-const char* kYCbCrP010FileName = "./data/raw_p010_image.p010";
-const char* kYCbCr420FileName = "./data/raw_yuv420_image.yuv420";
-const char* kSdrJpgFileName = "./data/jpeg_image.jpg";
+const char* kYCbCrP010FileName = "raw_p010_image.p010";
+const char* kYCbCr420FileName = "raw_yuv420_image.yuv420";
+const char* kSdrJpgFileName = "jpeg_image.jpg";
+const char* kOldAppleFileName = "apple_gainmap_old.jpg";
+const char* kNewAppleFileName = "apple_gainmap_new.jpg";
 #endif
 const size_t kImageWidth = 1280;
 const size_t kImageHeight = 720;
@@ -199,13 +200,31 @@ bool UhdrUnCompressedStructWrapper::allocateMemory() {
   return true;
 }
 
+static bool openFileHelper(const char* filename, std::ifstream& ifd,
+                           std::ios_base::openmode mode = std::ios::binary | std::ios::ate) {
+  std::vector<std::string> candidates = {
+      filename,
+      std::string("tests/data/") + filename,
+      std::string("./data/") + filename,
+      std::string("data/") + filename,
+      std::string("../tests/data/") + filename,
+      std::string("third_party/libultrahdr/tests/data/") + filename,
+  };
+  for (const auto& path : candidates) {
+    ifd.open(path, mode);
+    if (ifd.good()) return true;
+    ifd.clear();
+  }
+  return false;
+}
+
 bool UhdrUnCompressedStructWrapper::loadRawResource(const char* fileName) {
   if (!mImg.data) {
     std::cerr << "memory is not allocated, read not possible" << std::endl;
     return false;
   }
-  std::ifstream ifd(fileName, std::ios::binary | std::ios::ate);
-  if (ifd.good()) {
+  std::ifstream ifd;
+  if (openFileHelper(fileName, ifd, std::ios::binary | std::ios::ate)) {
     int bpp = mFormat == YCbCr_p010 ? 2 : 1;
     int size = ifd.tellg();
     int length = mImg.width * mImg.height * bpp * 3 / 2;  // 2x2 subsampling
@@ -290,8 +309,8 @@ static bool writeFile(const char* filename, void*& result, int length) {
 #endif
 
 static bool readFile(const char* fileName, void*& result, size_t maxLength, size_t& length) {
-  std::ifstream ifd(fileName, std::ios::binary | std::ios::ate);
-  if (ifd.good()) {
+  std::ifstream ifd;
+  if (openFileHelper(fileName, ifd, std::ios::binary | std::ios::ate)) {
     length = ifd.tellg();
     if (length > maxLength) {
       std::cerr << "not enough space to read file" << std::endl;
@@ -303,6 +322,58 @@ static bool readFile(const char* fileName, void*& result, size_t maxLength, size
   }
   std::cerr << "unable to read file : " << fileName << std::endl;
   return false;
+}
+
+static std::vector<std::vector<uint8_t>> getApp13Payloads(const void* image, size_t length) {
+  const auto* data = static_cast<const uint8_t*>(image);
+  std::vector<std::vector<uint8_t>> payloads;
+  size_t pos = 2;  // skip SOI
+  while (pos + 1 < length && data[pos] == 0xff) {
+    const uint8_t marker = data[pos + 1];
+    if (marker == 0xda || marker == 0xd9) break;
+    if (marker == 0xd8 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      pos += 2;
+      continue;
+    }
+    if (pos + 4 > length) break;
+    const size_t segment_length = (static_cast<size_t>(data[pos + 2]) << 8) | data[pos + 3];
+    if (segment_length < 2 || segment_length > length - pos - 2) break;
+    if (marker == 0xed) {
+      payloads.emplace_back(data + pos + 4, data + pos + 2 + segment_length);
+    }
+    pos += 2 + segment_length;
+  }
+  return payloads;
+}
+
+static std::vector<uint8_t> insertApp13Payloads(const std::vector<uint8_t>& image,
+                                                const std::vector<std::vector<uint8_t>>& payloads,
+                                                bool before_exif) {
+  if (image.size() < 4 || image[0] != 0xff || image[1] != 0xd8) return {};
+  size_t insert_pos = 2;
+  while (insert_pos + 4 <= image.size() && image[insert_pos] == 0xff &&
+         image[insert_pos + 1] >= 0xe0 && image[insert_pos + 1] <= 0xef) {
+    const size_t segment_length = (static_cast<size_t>(image[insert_pos + 2]) << 8) |
+                                  image[insert_pos + 3];
+    if (segment_length < 2 || segment_length > image.size() - insert_pos - 2) return {};
+    insert_pos += 2 + segment_length;
+    if (before_exif) break;
+  }
+
+  std::vector<uint8_t> result;
+  result.reserve(image.size());
+  result.insert(result.end(), image.begin(), image.begin() + insert_pos);
+  for (const auto& payload : payloads) {
+    const size_t segment_length = payload.size() + 2;
+    if (segment_length > 0xffff) return {};
+    result.push_back(0xff);
+    result.push_back(0xed);  // APP13
+    result.push_back(static_cast<uint8_t>(segment_length >> 8));
+    result.push_back(static_cast<uint8_t>(segment_length));
+    result.insert(result.end(), payload.begin(), payload.end());
+  }
+  result.insert(result.end(), image.begin() + insert_pos, image.end());
+  return result;
 }
 
 uhdr_color_gamut_t map_internal_cg_to_cg(ultrahdr::ultrahdr_color_gamut cg) {
@@ -1360,6 +1431,78 @@ TEST(JpegRTest, EncodeAPI4WithInvalidArgs) {
       << "fail, API allows bad metadata hdr capacity min";
 }
 
+TEST(JpegRTest, EncodeAPI4PreservesApp13Payloads) {
+  std::ifstream ifd;
+  ASSERT_TRUE(openFileHelper(kSdrJpgFileName, ifd, std::ios::binary | std::ios::ate));
+  const size_t source_size = static_cast<size_t>(ifd.tellg());
+  ASSERT_GT(source_size, 0u);
+  ifd.seekg(0, std::ios::beg);
+  std::vector<uint8_t> source(source_size);
+  ASSERT_TRUE(ifd.read(reinterpret_cast<char*>(source.data()), source_size));
+
+  // Photoshop IPTC resource: "APP13 caption" in dataset 0x0278.
+  const std::vector<uint8_t> iptc_payload = {
+      'P', 'h', 'o', 't', 'o', 's', 'h', 'o', 'p', ' ', '3', '.', '0', 0,
+      '8', 'B', 'I', 'M', 0x04, 0x04, 0, 0, 0, 0, 0, 18, 0x1c, 0x02, 0x78, 0, 13,
+      'A', 'P', 'P', '1', '3', ' ', 'c', 'a', 'p', 't', 'i', 'o', 'n'};
+
+  std::vector<uint8_t> opaque_payload(4097);
+  for (size_t i = 0; i < opaque_payload.size(); ++i) {
+    opaque_payload[i] = static_cast<uint8_t>((i * 17 + 3) % 253);
+  }
+  const std::vector<std::vector<uint8_t>> expected_payloads = {iptc_payload, opaque_payload};
+  ASSERT_TRUE(getApp13Payloads(source.data(), source.size()).empty());
+  JpegDecoderHelper source_decoder;
+  ASSERT_EQ(source_decoder.parseImage(source.data(), source.size()).error_code, UHDR_CODEC_OK);
+  ASSERT_GT(source_decoder.getEXIFSize(), 0u);
+  const auto* source_exif = static_cast<const uint8_t*>(source_decoder.getEXIFPtr());
+  const size_t source_exif_size = source_decoder.getEXIFSize();
+
+  UhdrCompressedStructWrapper dest(kImageWidth, kImageHeight);
+  ASSERT_TRUE(dest.allocateMemory());
+  auto* dest_image = dest.getImageHandle();
+  uhdr_compressed_image_t gainmap_input{
+      source.data(), source.size(), source.size(), UHDR_CG_BT_709, UHDR_CT_UNSPECIFIED,
+      UHDR_CR_UNSPECIFIED};
+
+  uhdr_compressed_image_t output{dest_image->data, 0, dest_image->maxLength, UHDR_CG_UNSPECIFIED,
+                                 UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
+  uhdr_gainmap_metadata_ext_t metadata("1.0");
+  std::fill_n(metadata.max_content_boost, 3, 2.0f);
+  std::fill_n(metadata.min_content_boost, 3, 1.0f);
+  std::fill_n(metadata.gamma, 3, 1.0f);
+  std::fill_n(metadata.offset_sdr, 3, 0.0f);
+  std::fill_n(metadata.offset_hdr, 3, 0.0f);
+  metadata.hdr_capacity_min = 1.0f;
+  metadata.hdr_capacity_max = 2.0f;
+  metadata.use_base_cg = true;
+  JpegR uHdrLib;
+
+  for (const bool before_exif : {false, true}) {
+    std::vector<uint8_t> source_with_app13 =
+        insertApp13Payloads(source, expected_payloads, before_exif);
+    ASSERT_FALSE(source_with_app13.empty());
+    ASSERT_EQ(getApp13Payloads(source_with_app13.data(), source_with_app13.size()),
+              expected_payloads);
+    uhdr_compressed_image_t base_input{
+        source_with_app13.data(), source_with_app13.size(), source_with_app13.size(),
+        UHDR_CG_BT_709, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
+    output.data_sz = 0;
+    const uhdr_error_info_t status =
+        uHdrLib.encodeJPEGR(&base_input, &gainmap_input, &metadata, &output);
+    ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+    dest_image->length = output.data_sz;
+    EXPECT_EQ(getApp13Payloads(dest_image->data, dest_image->length), expected_payloads);
+    JpegDecoderHelper output_decoder;
+    ASSERT_EQ(output_decoder.parseImage(dest_image->data, dest_image->length).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_GT(output_decoder.getEXIFSize(), 0u);
+    ASSERT_EQ(output_decoder.getEXIFSize(), source_exif_size);
+    ASSERT_EQ(memcmp(output_decoder.getEXIFPtr(), source_exif, source_exif_size), 0);
+    ASSERT_NO_FATAL_FAILURE(decodeJpegRImg(dest_image, "decode_api4_app13_output.rgb"));
+  }
+}
+
 /* Test Decode API invalid arguments */
 TEST(JpegRTest, DecodeAPIWithInvalidArgs) {
   JpegR uHdrLib;
@@ -1400,6 +1543,137 @@ TEST(JpegRTest, DecodeAPIWithInvalidArgs) {
       << "fail, API allows invalid output format";
 }
 
+TEST(JpegRTest, DecodeLegacyApiWithGainMapOutputKeepsPrimaryDescriptor) {
+  UhdrUnCompressedStructWrapper rawImg(kImageWidth, kImageHeight, YCbCr_p010);
+  ASSERT_TRUE(rawImg.setImageColorGamut(ULTRAHDR_COLORGAMUT_BT2100));
+  ASSERT_TRUE(rawImg.allocateMemory());
+  ASSERT_TRUE(rawImg.loadRawResource(kYCbCrP010FileName));
+
+  UhdrCompressedStructWrapper jpgImg(kImageWidth, kImageHeight);
+  ASSERT_TRUE(jpgImg.allocateMemory());
+
+  JpegR uHdrLib;
+  ASSERT_EQ(JPEGR_NO_ERROR,
+            uHdrLib.encodeJPEGR(rawImg.getImageHandle(), ULTRAHDR_TF_HLG,
+                                jpgImg.getImageHandle(), kQuality, nullptr));
+
+  std::vector<uint8_t> primaryData(kImageWidth * kImageHeight * 8);
+  jpegr_uncompressed_struct primaryImage{};
+  primaryImage.data = primaryData.data();
+
+  std::vector<uint8_t> gainmapData(kImageWidth * kImageHeight * 3);
+  jpegr_uncompressed_struct gainmapImage{};
+  gainmapImage.data = gainmapData.data();
+
+  ultrahdr_metadata_struct metadata{};
+  ASSERT_EQ(JPEGR_NO_ERROR,
+            uHdrLib.decodeJPEGR(jpgImg.getImageHandle(), &primaryImage, FLT_MAX, nullptr,
+                                ULTRAHDR_OUTPUT_HDR_LINEAR, &gainmapImage, &metadata));
+
+  EXPECT_EQ(kImageWidth, primaryImage.width);
+  EXPECT_EQ(kImageHeight, primaryImage.height);
+  EXPECT_EQ(UHDR_IMG_FMT_64bppRGBAHalfFloat, primaryImage.pixelFormat);
+  EXPECT_GT(gainmapImage.width, 0u);
+  EXPECT_GT(gainmapImage.height, 0u);
+  EXPECT_LE(gainmapImage.width, kImageWidth);
+  EXPECT_LE(gainmapImage.height, kImageHeight);
+  EXPECT_GT(metadata.hdrCapacityMax, 1.0f);
+}
+
+class TestJpegR : public JpegR {
+ public:
+  using JpegR::applyGainMap;
+};
+
+TEST(JpegRTest, ApplyGainMapInvalidArgs) {
+  TestJpegR uHdrLib;
+  uhdr_raw_image_t sdr_intent{};
+  sdr_intent.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+  sdr_intent.w = 16;
+  sdr_intent.h = 16;
+  sdr_intent.stride[0] = 16;
+  std::vector<uint8_t> sdr_buf(16 * 16 * 4, 128);
+  sdr_intent.planes[0] = sdr_buf.data();
+
+  uhdr_raw_image_t gainmap_img{};
+  gainmap_img.fmt = UHDR_IMG_FMT_8bppYCbCr400;
+  gainmap_img.w = 16;
+  gainmap_img.h = 16;
+  gainmap_img.stride[0] = 16;
+  std::vector<uint8_t> gm_buf(16 * 16, 128);
+  gainmap_img.planes[0] = gm_buf.data();
+
+  uhdr_gainmap_metadata_ext_t metadata("1.0");
+  std::fill_n(metadata.max_content_boost, 3, 2.0f);
+  std::fill_n(metadata.min_content_boost, 3, 1.0f);
+  std::fill_n(metadata.gamma, 3, 1.0f);
+  std::fill_n(metadata.offset_sdr, 3, 0.0f);
+  std::fill_n(metadata.offset_hdr, 3, 0.0f);
+  metadata.hdr_capacity_min = 1.0f;
+  metadata.hdr_capacity_max = 2.0f;
+
+  uhdr_raw_image_t dest{};
+  dest.fmt = UHDR_IMG_FMT_64bppRGBAHalfFloat;
+  dest.w = 16;
+  dest.h = 16;
+  dest.stride[0] = 16;
+  std::vector<uint8_t> dest_buf(32 * 16 * 8);
+  dest.planes[0] = dest_buf.data();
+
+  // Test nullptr dest or plane pointer
+  EXPECT_NE(uHdrLib.applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, nullptr).error_code, UHDR_CODEC_OK);
+  dest.planes[0] = nullptr;
+  EXPECT_EQ(uHdrLib.applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest).error_code, UHDR_CODEC_INVALID_PARAM);
+
+  dest.planes[0] = dest_buf.data();
+
+  // Test stride < width
+  dest.stride[0] = 8;
+  EXPECT_EQ(uHdrLib.applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest).error_code, UHDR_CODEC_INVALID_PARAM);
+  dest.stride[0] = 16;
+
+  // Test destination dimensions that do not match the output dimensions
+  dest.w = 8;
+  EXPECT_EQ(
+      uHdrLib
+          .applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
+          .error_code,
+      UHDR_CODEC_INVALID_PARAM);
+  dest.w = 16;
+
+  dest.h = 8;
+  EXPECT_EQ(
+      uHdrLib
+          .applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
+          .error_code,
+      UHDR_CODEC_INVALID_PARAM);
+  dest.h = 16;
+
+  dest.w = 32;
+  dest.stride[0] = 32;
+  EXPECT_EQ(
+      uHdrLib
+          .applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
+          .error_code,
+      UHDR_CODEC_INVALID_PARAM);
+  dest.w = 16;
+
+  // Test valid row padding
+  EXPECT_EQ(
+      uHdrLib
+          .applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
+          .error_code,
+      UHDR_CODEC_OK);
+  dest.stride[0] = 16;
+
+  // Test invalid output_ct
+  EXPECT_EQ(uHdrLib.applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_UNSPECIFIED, dest.fmt, 2.0f, &dest).error_code, UHDR_CODEC_INVALID_PARAM);
+
+  // Test format mismatch (LINEAR ct with non-64bpp format)
+  dest.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
+  EXPECT_EQ(uHdrLib.applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest).error_code, UHDR_CODEC_INVALID_PARAM);
+}
+
 TEST(JpegRTest, writeXmpThenRead) {
   uhdr_gainmap_metadata_ext_t metadata_expected("1.0");
   std::fill_n(metadata_expected.max_content_boost, 3, 1.25f);
@@ -1424,7 +1698,9 @@ TEST(JpegRTest, writeXmpThenRead) {
                  reinterpret_cast<const uint8_t*>(xmp.c_str()) + xmp.size());
 
   uhdr_gainmap_metadata_ext_t metadata_read;
-  EXPECT_EQ(getMetadataFromXMP(xmpData.data(), xmpData.size(), &metadata_read).error_code,
+  EXPECT_EQ(getMetadataFromXMP(xmpData.data(), xmpData.size(), /*exif_data=*/nullptr,
+                               /*exif_size=*/0, &metadata_read)
+                .error_code,
             UHDR_CODEC_OK);
   EXPECT_FLOAT_EQ(metadata_expected.max_content_boost[0], metadata_read.max_content_boost[0]);
   EXPECT_FLOAT_EQ(metadata_expected.min_content_boost[0], metadata_read.min_content_boost[0]);
@@ -1436,11 +1712,173 @@ TEST(JpegRTest, writeXmpThenRead) {
   EXPECT_TRUE(metadata_read.use_base_cg);
 }
 
+// Apple XMP without HDRGainMapHeadroom, so that the headroom is read from EXIF.
+static std::vector<uint8_t> appleXmpWithoutHeadroom() {
+  const std::string nameSpace = "http://ns.adobe.com/xap/1.0/\0";
+  const size_t nameSpaceLength = nameSpace.size() + 1;
+  const std::string xmp =
+      "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+      "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description "
+      "xmlns:HDRGainMap=\"http://ns.apple.com/HDRGainMap/1.0/\">"
+      "<HDRGainMap:HDRGainMapVersion>65536</HDRGainMap:HDRGainMapVersion>"
+      "</rdf:Description></rdf:RDF></x:xmpmeta>";
+  std::vector<uint8_t> xmpData;
+  xmpData.insert(xmpData.end(), reinterpret_cast<const uint8_t*>(nameSpace.c_str()),
+                 reinterpret_cast<const uint8_t*>(nameSpace.c_str()) + nameSpaceLength);
+  xmpData.insert(xmpData.end(), xmp.begin(), xmp.end());
+  return xmpData;
+}
+
+static void putU16(std::vector<uint8_t>& v, size_t pos, uint16_t x, bool bigEndian) {
+  v[pos + (bigEndian ? 0 : 1)] = x >> 8;
+  v[pos + (bigEndian ? 1 : 0)] = x & 0xff;
+}
+
+static void putU32(std::vector<uint8_t>& v, size_t pos, uint32_t x, bool bigEndian) {
+  putU16(v, pos + (bigEndian ? 0 : 2), x >> 16, bigEndian);
+  putU16(v, pos + (bigEndian ? 2 : 0), x & 0xffff, bigEndian);
+}
+
+// EXIF with little endian TIFF data: IFD0 holds an Exif sub-IFD pointer, the sub-IFD
+// holds the Maker Notes, which are Apple Maker Notes with tags 33 and 48 (rationals).
+// Offsets of the IFDs and rationals are parameters, relative to the TIFF header and the
+// Maker Notes respectively.
+struct AppleExifOffsets {
+  uint32_t ifd0 = 8;
+  uint32_t exifIfd = 26;
+  uint32_t makerNotes = 44;
+  uint32_t tag33 = 46;
+  uint32_t tag48 = 54;
+};
+
+static std::vector<uint8_t> appleExif(const AppleExifOffsets& o) {
+  const size_t kTiff = 6;
+  std::vector<uint8_t> exif(kTiff + 44 + 62, 0);
+  memcpy(exif.data(), "Exif\0\0II*\0", 10);
+  putU32(exif, kTiff + 4, o.ifd0, false);
+  // IFD0 at TIFF + 8: one entry, the Exif sub-IFD pointer.
+  putU16(exif, kTiff + 8, 1, false);
+  putU16(exif, kTiff + 10, 0x8769, false);
+  putU16(exif, kTiff + 12, 4, false);
+  putU32(exif, kTiff + 14, 1, false);
+  putU32(exif, kTiff + 18, o.exifIfd, false);
+  // Exif sub-IFD at TIFF + 26: one entry, the Maker Notes.
+  putU16(exif, kTiff + 26, 1, false);
+  putU16(exif, kTiff + 28, 0x927c, false);
+  putU16(exif, kTiff + 30, 7, false);
+  putU32(exif, kTiff + 32, 62, false);
+  putU32(exif, kTiff + 36, o.makerNotes, false);
+  // Apple Maker Notes at TIFF + 44, big endian, offsets relative to their start.
+  const size_t kMaker = kTiff + 44;
+  const uint8_t kHeader[] = {'A', 'p', 'p', 'l', 'e', ' ', 'i', 'O', 'S', 0, 0, 1, 'M', 'M'};
+  memcpy(&exif[kMaker], kHeader, sizeof(kHeader));
+  putU16(exif, kMaker + 14, 2, true);
+  putU16(exif, kMaker + 16, 33, true);
+  putU16(exif, kMaker + 18, 10, true);
+  putU32(exif, kMaker + 20, 1, true);
+  putU32(exif, kMaker + 24, o.tag33, true);
+  putU16(exif, kMaker + 28, 48, true);
+  putU16(exif, kMaker + 30, 10, true);
+  putU32(exif, kMaker + 32, 1, true);
+  putU32(exif, kMaker + 36, o.tag48, true);
+  // Rationals: tag 33 = 1/2, tag 48 = 5/1000.
+  putU32(exif, kMaker + 46, 1, true);
+  putU32(exif, kMaker + 50, 2, true);
+  putU32(exif, kMaker + 54, 5, true);
+  putU32(exif, kMaker + 58, 1000, true);
+  return exif;
+}
+
+TEST(JpegRTest, readAppleHeadroomFromExif) {
+  std::vector<uint8_t> xmpData = appleXmpWithoutHeadroom();
+  std::vector<uint8_t> exif = appleExif(AppleExifOffsets());
+  uhdr_gainmap_metadata_ext_t metadata;
+  ASSERT_EQ(getMetadataFromXMP(xmpData.data(), xmpData.size(), exif.data(), exif.size(), &metadata)
+                .error_code,
+            UHDR_CODEC_OK);
+  // maker33 < 1 and maker48 <= 0.01: stops = -20 * maker48 + 1.8.
+  EXPECT_FLOAT_EQ(metadata.hdr_capacity_max, (float)pow(2.0, 1.7));
+  EXPECT_FLOAT_EQ(metadata.max_content_boost[0], (float)pow(2.0, 1.7));
+}
+
+// Every offset read from the EXIF data must be rejected when it points past the end of the
+// data, including values that would wrap around when added to the position of the TIFF
+// header or of the Maker Notes.
+TEST(JpegRTest, rejectAppleExifOffsetsPastEnd) {
+  std::vector<uint8_t> xmpData = appleXmpWithoutHeadroom();
+  const size_t exifSize = appleExif(AppleExifOffsets()).size();
+  const uint32_t kBadOffsets[] = {(uint32_t)exifSize, (uint32_t)exifSize - 1,
+                                  0xffffffffu,        0xfffffffau,
+                                  0xfffffff2u,        0xffffffe0u,
+                                  0xffffffd2u,        0x80000000u};
+  for (uint32_t bad : kBadOffsets) {
+    for (int field = 0; field < 5; ++field) {
+      AppleExifOffsets o;
+      uint32_t* fields[] = {&o.ifd0, &o.exifIfd, &o.makerNotes, &o.tag33, &o.tag48};
+      *fields[field] = bad;
+      std::vector<uint8_t> exif = appleExif(o);
+      uhdr_gainmap_metadata_ext_t metadata;
+      EXPECT_EQ(
+          getMetadataFromXMP(xmpData.data(), xmpData.size(), exif.data(), exif.size(), &metadata)
+              .error_code,
+          UHDR_CODEC_ERROR)
+          << "field " << field << " offset " << bad;
+    }
+  }
+}
+
+TEST(JpegRTest, decodeApple) {
+  JpegR decoder;
+  uhdr_compressed_image_t uhdrCompressedImg;
+  for (const auto& fileName : {kOldAppleFileName, kNewAppleFileName}) {
+    std::ifstream ifs;
+    ASSERT_TRUE(openFileHelper(fileName, ifs, std::ios::binary))
+        << "Failed to open test image: " << fileName;
+    std::string content((std::istreambuf_iterator<char>(ifs)), (std::istreambuf_iterator<char>()));
+    ASSERT_GT(content.size(), 4u);
+    ASSERT_EQ(is_uhdr_image(content.data(), content.size()), 1);
+    ASSERT_EQ(uhdr_is_supported_gainmap_image(content.data(), content.size()), 1);
+
+    uhdrCompressedImg.data = content.data();
+    uhdrCompressedImg.data_sz = content.size();
+    uhdrCompressedImg.capacity = content.size();
+    uhdrCompressedImg.cg = UHDR_CG_UNSPECIFIED;
+    uhdrCompressedImg.ct = UHDR_CT_UNSPECIFIED;
+    uhdrCompressedImg.range = UHDR_CR_UNSPECIFIED;
+
+    uhdr_codec_private_t* dec = uhdr_create_decoder();
+    ASSERT_NE(dec, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(dec, &uhdrCompressedImg).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_decode(dec).error_code, UHDR_CODEC_OK);
+
+    const uhdr_mem_block_t* gainMapImg = uhdr_dec_get_gainmap_image(dec);
+    ASSERT_NE(gainMapImg, nullptr);
+    EXPECT_EQ(uhdr_dec_get_gainmap_width(dec), 192u);
+    EXPECT_EQ(uhdr_dec_get_gainmap_height(dec), 256u);
+
+    const uhdr_gainmap_metadata_t* gainmapMetadata = uhdr_dec_get_gainmap_metadata(dec);
+    ASSERT_NE(gainmapMetadata, nullptr);
+
+    const double headroom = fileName == kOldAppleFileName ? 8.0 : 23.1474762;
+    for (int c = 0; c < 3; ++c) {
+      EXPECT_EQ(gainmapMetadata->gamma[c], 1.0f);
+      EXPECT_EQ(gainmapMetadata->offset_sdr[c], 0.0f);
+      EXPECT_EQ(gainmapMetadata->offset_hdr[c], 0.0f);
+      EXPECT_EQ(gainmapMetadata->min_content_boost[c], 1.0f);
+      EXPECT_FLOAT_EQ(gainmapMetadata->max_content_boost[c], headroom);
+    }
+    EXPECT_EQ(gainmapMetadata->hdr_capacity_min, 1.0f);
+    EXPECT_FLOAT_EQ(gainmapMetadata->hdr_capacity_max, headroom);
+
+    uhdr_release_decoder(dec);
+  }
+}
+
 class JpegRAPIEncodeAndDecodeTest
     : public ::testing::TestWithParam<std::tuple<ultrahdr_color_gamut, ultrahdr_color_gamut>> {
  public:
   JpegRAPIEncodeAndDecodeTest()
-      : mP010ColorGamut(std::get<0>(GetParam())), mYuv420ColorGamut(std::get<1>(GetParam())){};
+      : mP010ColorGamut(std::get<0>(GetParam())), mYuv420ColorGamut(std::get<1>(GetParam())) {};
 
   const ultrahdr_color_gamut mP010ColorGamut;
   const ultrahdr_color_gamut mYuv420ColorGamut;
