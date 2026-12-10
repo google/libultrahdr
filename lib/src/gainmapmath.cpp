@@ -42,16 +42,19 @@ float ShepardsIDW::euclideanDistance(float x1, float x2, float y1, float y2) {
 }
 
 void ShepardsIDW::fillShepardsIDW(float* weights, int incR, int incB) {
-  for (int y = 0; y < mMapScaleFactor; y++) {
-    for (int x = 0; x < mMapScaleFactor; x++) {
-      float pos_x = ((float)x) / mMapScaleFactor;
-      float pos_y = ((float)y) / mMapScaleFactor;
-      int curr_x = floor(pos_x);
-      int curr_y = floor(pos_y);
+  if (weights == nullptr || mMapScaleFactor <= 0) return;
+  const size_t scale = static_cast<size_t>(mMapScaleFactor);
+  for (size_t y = 0; y < scale; y++) {
+    for (size_t x = 0; x < scale; x++) {
+      float pos_x = static_cast<float>(x) / static_cast<float>(scale);
+      float pos_y = static_cast<float>(y) / static_cast<float>(scale);
+      int curr_x = static_cast<int>(std::floor(pos_x));
+      int curr_y = static_cast<int>(std::floor(pos_y));
       int next_x = curr_x + incR;
       int next_y = curr_y + incB;
-      float e1_distance = euclideanDistance(pos_x, curr_x, pos_y, curr_y);
-      int index = y * mMapScaleFactor * 4 + x * 4;
+      float e1_distance =
+          euclideanDistance(pos_x, static_cast<float>(curr_x), pos_y, static_cast<float>(curr_y));
+      size_t index = y * scale * 4 + x * 4;
       if (e1_distance == 0) {
         weights[index++] = 1.f;
         weights[index++] = 0.f;
@@ -60,13 +63,16 @@ void ShepardsIDW::fillShepardsIDW(float* weights, int incR, int incB) {
       } else {
         float e1_weight = 1.f / e1_distance;
 
-        float e2_distance = euclideanDistance(pos_x, curr_x, pos_y, next_y);
+        float e2_distance =
+            euclideanDistance(pos_x, static_cast<float>(curr_x), pos_y, static_cast<float>(next_y));
         float e2_weight = 1.f / e2_distance;
 
-        float e3_distance = euclideanDistance(pos_x, next_x, pos_y, curr_y);
+        float e3_distance =
+            euclideanDistance(pos_x, static_cast<float>(next_x), pos_y, static_cast<float>(curr_y));
         float e3_weight = 1.f / e3_distance;
 
-        float e4_distance = euclideanDistance(pos_x, next_x, pos_y, next_y);
+        float e4_distance =
+            euclideanDistance(pos_x, static_cast<float>(next_x), pos_y, static_cast<float>(next_y));
         float e4_weight = 1.f / e4_distance;
 
         float total_weight = e1_weight + e2_weight + e3_weight + e4_weight;
@@ -889,7 +895,7 @@ static size_t clamp(const size_t& val, const size_t& low, const size_t& high) {
 static float mapUintToFloat(uint8_t map_uint) { return static_cast<float>(map_uint) / 255.0f; }
 
 static float pythDistance(float x_diff, float y_diff) {
-  return sqrt(pow(x_diff, 2.0f) + pow(y_diff, 2.0f));
+  return std::sqrt(x_diff * x_diff + y_diff * y_diff);
 }
 
 // TODO: If map_scale_factor is guaranteed to be an integer, then remove the following.
@@ -930,7 +936,7 @@ float sampleMap(uhdr_raw_image_t* map, float map_scale_factor, size_t x, size_t 
   float e4 = mapUintToFloat(data[x_upper + y_upper * stride]);
   float e4_dist =
       pythDistance(x_map - static_cast<float>(x_upper), y_map - static_cast<float>(y_upper));
-  if (e4_dist == 0.0f) return e2;
+  if (e4_dist == 0.0f) return e4;
 
   float e1_weight = 1.0f / e1_dist;
   float e2_weight = 1.0f / e2_dist;
@@ -949,6 +955,10 @@ float sampleMap(uhdr_raw_image_t* map, size_t map_scale_factor, size_t x, size_t
     const size_t map_y = std::min(y, static_cast<size_t>(map->h - 1));
     uint8_t* data = reinterpret_cast<uint8_t*>(map->planes[UHDR_PLANE_Y]);
     return mapUintToFloat(data[map_x + map_y * map->stride[UHDR_PLANE_Y]]);
+  }
+  if (weightTables.mWeights == nullptr || weightTables.mMapScaleFactor <= 0 ||
+      static_cast<size_t>(weightTables.mMapScaleFactor) != map_scale_factor) {
+    return sampleMap(map, static_cast<float>(map_scale_factor), x, y);
   }
 
   // TODO: If map_scale_factor is guaranteed to be an integer power of 2, then optimize the
@@ -1065,6 +1075,10 @@ Color sampleMap3Channel(uhdr_raw_image_t* map, size_t map_scale_factor, size_t x
     const size_t offset = (map_x + map_y * map->stride[UHDR_PLANE_PACKED]) * factor;
     return {{{mapUintToFloat(data[offset]), mapUintToFloat(data[offset + 1]),
               mapUintToFloat(data[offset + 2])}}};
+  }
+  if (weightTables.mWeights == nullptr || weightTables.mMapScaleFactor <= 0 ||
+      static_cast<size_t>(weightTables.mMapScaleFactor) != map_scale_factor) {
+    return sampleMap3Channel(map, static_cast<float>(map_scale_factor), x, y, has_alpha);
   }
 
   // TODO: If map_scale_factor is guaranteed to be an integer power of 2, then optimize the

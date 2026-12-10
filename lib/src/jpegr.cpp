@@ -1667,6 +1667,24 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
                                       uhdr_color_transfer_t output_ct,
                                       [[maybe_unused]] uhdr_img_fmt_t output_format,
                                       float max_display_boost, uhdr_raw_image_t* dest) {
+  if (sdr_intent == nullptr || gainmap_img == nullptr || gainmap_metadata == nullptr) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "apply gainmap method received nullptr for input image or metadata");
+    return status;
+  }
+  if (sdr_intent->w == 0 || sdr_intent->h == 0 || gainmap_img->w == 0 || gainmap_img->h == 0) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(
+        status.detail, sizeof status.detail,
+        "apply gainmap method received zero-sized image dimensions (sdr: %ux%u, gainmap: %ux%u)",
+        sdr_intent->w, sdr_intent->h, gainmap_img->w, gainmap_img->h);
+    return status;
+  }
   if (dest == nullptr || dest->planes[UHDR_PLANE_PACKED] == nullptr) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_INVALID_PARAM;
@@ -1932,9 +1950,12 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
   // the sampler above always reads the original gain map dimensions.
   const float map_scale_for_scheduling =
       relative_aspect_delta > 0.01f ? 1.0f : static_cast<float>(sdr_intent->w) / gainmap_img->w;
-  const unsigned int rowStep =
-      threads == 1 ? sdr_intent->h
-                   : (std::max)(1, static_cast<int>(std::roundf(map_scale_for_scheduling)));
+  const unsigned int clamped_scale =
+      (map_scale_for_scheduling >= static_cast<float>(kMapDimensionScaleFactorMax))
+          ? static_cast<unsigned int>(kMapDimensionScaleFactorMax)
+          : static_cast<unsigned int>(
+                (std::max)(1, static_cast<int>(std::roundf(map_scale_for_scheduling))));
+  const unsigned int rowStep = threads == 1 ? sdr_intent->h : clamped_scale;
   for (unsigned int rowStart = 0; rowStart < sdr_intent->h;) {
     unsigned int rowEnd = (std::min)(rowStart + rowStep, sdr_intent->h);
     jobQueue.enqueueJob(rowStart, rowEnd);

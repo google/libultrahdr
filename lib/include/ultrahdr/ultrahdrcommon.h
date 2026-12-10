@@ -450,6 +450,7 @@ namespace ultrahdr {
 // gainmap image downscale factor
 static const int kMapDimensionScaleFactorDefault = 1;
 static const int kMapDimensionScaleFactorAndroidDefault = 4;
+static constexpr int kMapDimensionScaleFactorMax = 128;
 
 // JPEG compress quality (0 ~ 100) for base image
 static const int kBaseCompressQualityDefault = 95;

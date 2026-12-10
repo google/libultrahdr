@@ -542,4 +542,27 @@ TEST(OpenGLContextTest, TextureUploadOfTightlyPackedRows) {
 }
 #endif
 
+TEST(EditorHelperInvalidArgsTest, ResizeImageRejectsNullOrNonPositiveDims) {
+  EXPECT_EQ(resize_image(nullptr, 16, 16), nullptr);
+
+  std::vector<uint8_t> buf(16, 128);
+  uhdr_raw_image_t img{};
+  img.fmt = UHDR_IMG_FMT_8bppYCbCr400;
+  img.w = 4;
+  img.h = 4;
+  img.planes[UHDR_PLANE_Y] = buf.data();
+  img.stride[UHDR_PLANE_Y] = 4;
+
+  EXPECT_EQ(resize_image(&img, 0, 16), nullptr);
+  EXPECT_EQ(resize_image(&img, 16, 0), nullptr);
+  EXPECT_EQ(resize_image(&img, -4, 16), nullptr);
+  EXPECT_EQ(resize_image(&img, 16, -4), nullptr);
+
+  img.w = 0;
+  EXPECT_EQ(resize_image(&img, 16, 16), nullptr);
+  img.w = 4;
+  img.h = 0;
+  EXPECT_EQ(resize_image(&img, 16, 16), nullptr);
+}
+
 }  // namespace ultrahdr

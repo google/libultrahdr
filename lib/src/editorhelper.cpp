@@ -98,6 +98,10 @@ double bicubic_interpolate(double p0, double p1, double p2, double p3, double x)
 }
 
 std::unique_ptr<uhdr_raw_image_ext_t> resize_image(uhdr_raw_image_t* src, int dst_w, int dst_h) {
+  if (src == nullptr || src->w == 0 || src->h == 0 || dst_w <= 0 || dst_h <= 0) {
+    return nullptr;
+  }
+
   GetPixelFn get_pixel_fn = getPixelFn(src->fmt);
   if (get_pixel_fn == nullptr) {
     return nullptr;
