@@ -1489,6 +1489,30 @@ void ClassifyPrimaryDescription(const vector<XmpElementSpan>& elements, size_t d
   }
 }
 
+enum class PrimaryXmpKind { kStructural, kDescriptive, kOther };
+
+PrimaryXmpKind ClassifyPrimaryXmp(const string& xml, bool moving_descriptions = false) {
+  ParsedXmpPacket packet;
+  if (!ParseXmpPacket(xml, &packet)) return PrimaryXmpKind::kOther;
+  bool structural = false;
+  bool descriptive = packet.all_descriptions.size() != packet.primary_descriptions.size();
+  for (const auto& node : packet.elements()) {
+    if (node.parent == packet.rdf_root &&
+        (node.uri != kRdfUri || node.local_name != "Description")) {
+      if (moving_descriptions) return PrimaryXmpKind::kOther;
+      descriptive = true;
+    }
+  }
+  for (size_t index : packet.primary_descriptions) {
+    bool has_structure, has_properties;
+    ClassifyPrimaryDescription(packet.elements(), index, &has_structure, &has_properties);
+    structural = structural || has_structure;
+    descriptive = descriptive || has_properties;
+  }
+  if (structural == descriptive) return PrimaryXmpKind::kOther;
+  return structural ? PrimaryXmpKind::kStructural : PrimaryXmpKind::kDescriptive;
+}
+
 bool IsExtendedXmpGuid(const string& guid) {
   if (guid.size() != 32) return false;
   for (char value : guid) {
@@ -1834,15 +1858,17 @@ bool stripGainMapFromXmp(std::string_view xmp_data, std::string* stripped_xmp) {
   return true;
 }
 
-bool mergeStandardAndExtendedXmp(const std::string& standard_xmp, const std::string& extended_xmp,
-                                 std::string* merged_xmp) {
+static bool MergeXmpDescriptions(const std::string& standard_xmp, const std::string& extended_xmp,
+                                 std::string* merged_xmp, bool retain_structure) {
   if (merged_xmp == nullptr) return false;
   const std::string_view clean_ext = TrimTrailingNulls(extended_xmp);
 
   string std_without_guid;
   string std_user_only;
-  if (!replaceExtendedXmpGuidInXmp(standard_xmp, "", &std_without_guid) ||
-      !stripGainMapFromXmp(std_without_guid, &std_user_only)) {
+  if (!replaceExtendedXmpGuidInXmp(standard_xmp, "", &std_without_guid)) return false;
+  if (retain_structure) {
+    std_user_only = std::move(std_without_guid);
+  } else if (!stripGainMapFromXmp(std_without_guid, &std_user_only)) {
     return false;
   }
   if (std_user_only.empty()) {
@@ -1864,7 +1890,8 @@ bool mergeStandardAndExtendedXmp(const std::string& standard_xmp, const std::str
     if (is_primary) {
       ClassifyPrimaryDescription(std_elements, desc_idx, &has_removable, &has_user);
     }
-    if (!is_primary || has_user) retained_descriptions.push_back(desc_idx);
+    if (!is_primary || has_user || (retain_structure && has_removable))
+      retained_descriptions.push_back(desc_idx);
   }
 
   if (retained_descriptions.empty()) {
@@ -1978,6 +2005,12 @@ bool mergeStandardAndExtendedXmp(const std::string& standard_xmp, const std::str
       }
     }
 
+    // Each moved description may inherit namespace declarations from the same ancestor.
+    if (retain_structure && static_cast<uint64_t>(descriptions_to_insert.size()) +
+                                    extra_attrs.size() + (desc.end_end - desc.start_begin) >
+                                static_cast<uint64_t>(standard_xmp.size()) + extended_xmp.size()) {
+      return false;
+    }
     if (extra_attrs.empty()) {
       descriptions_to_insert.append(std_pkt.parse_xml, desc.start_begin,
                                     desc.end_end - desc.start_begin);
@@ -2004,6 +2037,30 @@ bool mergeStandardAndExtendedXmp(const std::string& standard_xmp, const std::str
   result.append(clean_ext.data() + insert_pos, clean_ext.size() - insert_pos);
   *merged_xmp = std::move(result);
   return true;
+}
+
+bool mergeStandardAndExtendedXmp(const std::string& standard_xmp, const std::string& extended_xmp,
+                                 std::string* merged_xmp) {
+  return MergeXmpDescriptions(standard_xmp, extended_xmp, merged_xmp, false);
+}
+
+bool resolveLinkedPrimaryXmp(const std::string& standard, const std::string& extension,
+                             std::string* resolved) {
+  return ClassifyPrimaryXmp(standard, /*moving_descriptions=*/true) == PrimaryXmpKind::kDescriptive &&
+         mergeStandardAndExtendedXmp(standard, extension, resolved) &&
+         ClassifyPrimaryXmp(*resolved) == PrimaryXmpKind::kDescriptive;
+}
+
+bool mergePrimaryXmpPair(const std::string& first, const std::string& second, std::string* output) {
+  const auto first_kind = ClassifyPrimaryXmp(first);
+  const auto second_kind = ClassifyPrimaryXmp(second);
+  if (first_kind == PrimaryXmpKind::kStructural && second_kind == PrimaryXmpKind::kDescriptive) {
+    return MergeXmpDescriptions(first, second, output, true);
+  }
+  if (second_kind == PrimaryXmpKind::kStructural && first_kind == PrimaryXmpKind::kDescriptive) {
+    return MergeXmpDescriptions(second, first, output, true);
+  }
+  return false;
 }
 
 string generateXmpForPrimaryImage(size_t secondary_image_length,

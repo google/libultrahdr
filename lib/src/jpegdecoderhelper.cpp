@@ -265,6 +265,47 @@ static long find_marker_payload_offset(const uint8_t* image, size_t length, uint
   }
   return -1;
 }
+
+// Photoshop may write separate standard APP1 packets for gain-map structure and user metadata.
+static bool collectPrimaryXmpPair(j_decompress_ptr cinfo, std::vector<JOCTET>& destination) {
+  std::string_view packets[2];
+  size_t count = 0;
+  for (auto* marker = cinfo->marker_list; marker; marker = marker->next) {
+    if (marker->marker != kAPP1Marker || marker->data_length <= sizeof kXmpNameSpace ||
+        memcmp(marker->data, kXmpNameSpace, sizeof kXmpNameSpace) != 0)
+      continue;
+    auto xml = stripXmpApp1HeaderView(marker->data, marker->data_length, true);
+    if (xml.empty() || xml == packets[0] || xml == packets[1]) continue;
+    if (count == 2) return false;
+    packets[count++] = xml;
+  }
+  if (count < 2) return true;
+
+  std::string xml[2];
+  for (size_t i = 0; i < count; ++i) {
+    xml[i] = std::string(packets[i]);
+    std::string guid;
+    if (!getExtendedXmpGuidFromXmp(xml[i], &guid)) return false;
+    if (!guid.empty()) {
+      std::vector<JOCTET> extension;
+      jpeg_extract_extended_xmp(cinfo, guid, extension);
+      std::string resolved;
+      if (extension.empty() ||
+          !resolveLinkedPrimaryXmp(xml[i], std::string(extension.begin(), extension.end()),
+                                   &resolved)) {
+        return false;
+      }
+      if (!getExtendedXmpGuidFromXmp(resolved, &guid) || !guid.empty()) return false;
+      xml[i] = std::move(resolved);
+    }
+  }
+  std::string merged;
+  if (!mergePrimaryXmpPair(xml[0], xml[1], &merged)) return false;
+  destination.assign(std::begin(kXmpNameSpace), std::end(kXmpNameSpace));
+  destination.insert(destination.end(), merged.begin(), merged.end());
+  return true;
+}
+
 static uhdr_img_fmt_t getOutputSamplingFormat(const j_decompress_ptr cinfo) {
   if (cinfo->num_components == 1)
     return UHDR_IMG_FMT_8bppYCbCr400;
@@ -382,6 +423,16 @@ uhdr_error_info_t JpegDecoderHelper::decode(const void* image, size_t length, de
     jpeg_extract_marker_payload(&cinfo, kAPP2Marker, kIsoMetadataNameSpace,
                                 sizeof kIsoMetadataNameSpace / sizeof kIsoMetadataNameSpace[0],
                                 mIsoMetadataBuffer, payloadOffset);
+
+    if (mode == PARSE_PRIMARY && !mXMPBuffer.empty() &&
+        !collectPrimaryXmpPair(&cinfo, mXMPBuffer)) {
+      jpeg_destroy_decompress(&cinfo);
+      status.error_code = UHDR_CODEC_INVALID_PARAM;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "unable to combine distinct primary XMP packets");
+      return status;
+    }
 
     // Scope all temporary heap-owning XMP objects (std::string, std::vector) so their destructors
     // run before jpeg_start_decompress() / scanline reads, which may longjmp via jpegrerror_exit.
@@ -511,7 +562,7 @@ uhdr_error_info_t JpegDecoderHelper::decode(const void* image, size_t length, de
       }
     }
 
-    if (PARSE_STREAM == mode) {
+    if (PARSE_STREAM == mode || PARSE_PRIMARY == mode) {
       jpeg_destroy_decompress(&cinfo);
       return status;
     }
