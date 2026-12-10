@@ -143,7 +143,7 @@ jobs:
           }
           Copy-Item "vcpkg_installed\x64-windows\share\libheif" "$package\licenses\libheif" -Recurse
           $dlls = (Get-ChildItem "$package\bin" -Filter *.dll).Name
-          foreach ($required in @("heif.dll", "jpeg*.dll", "x265*.dll", "libde265*.dll", "aom*.dll", "dav1d*.dll")) {
+          foreach ($required in @("heif.dll", "jpeg*.dll", "*x265*.dll", "libde265*.dll", "aom*.dll", "dav1d*.dll")) {
             if (-not ($dlls -like $required)) {
               throw "Required runtime DLL is missing: $required"
             }
