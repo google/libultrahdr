@@ -888,8 +888,24 @@ Color applyGainLUT(Color e, Color gain, GainLUT& gainLUT, uhdr_gainmap_metadata_
 // TODO: do we need something more clever for filtering either the map or images
 // to generate the map?
 
-static size_t clamp(const size_t& val, const size_t& low, const size_t& high) {
-  return val < low ? low : (high < val ? high : val);
+static bool isValidSampleMap(const uhdr_raw_image_t* map, size_t plane) {
+  return map != nullptr && map->w > 0 && map->h > 0 && map->planes[plane] != nullptr &&
+         map->stride[plane] >= map->w;
+}
+
+static bool hasValidWeightTables(const ShepardsIDW& weightTables, size_t map_scale_factor) {
+  return weightTables.mWeights != nullptr && weightTables.mWeightsNR != nullptr &&
+         weightTables.mWeightsNB != nullptr && weightTables.mWeightsC != nullptr &&
+         weightTables.mMapScaleFactor > 0 &&
+         weightTables.mMapScaleFactor <= kMapDimensionScaleFactorMax &&
+         static_cast<size_t>(weightTables.mMapScaleFactor) == map_scale_factor;
+}
+
+static size_t clampSampleIndex(float coord, size_t max_index) {
+  if (!std::isfinite(coord) || static_cast<double>(coord) >= static_cast<double>(max_index)) {
+    return max_index;
+  }
+  return coord <= 0.0f ? 0 : static_cast<size_t>(std::floor(coord));
 }
 
 static float mapUintToFloat(uint8_t map_uint) { return static_cast<float>(map_uint) / 255.0f; }
@@ -900,18 +916,20 @@ static float pythDistance(float x_diff, float y_diff) {
 
 // TODO: If map_scale_factor is guaranteed to be an integer, then remove the following.
 float sampleMap(uhdr_raw_image_t* map, float map_scale_factor, size_t x, size_t y) {
+  if (!isValidSampleMap(map, UHDR_PLANE_Y) ||
+      !(std::isfinite(map_scale_factor) && map_scale_factor > 0.0f)) {
+    return 0.0f;
+  }
+
   float x_map = static_cast<float>(x) / map_scale_factor;
   float y_map = static_cast<float>(y) / map_scale_factor;
 
-  size_t x_lower = static_cast<size_t>(floor(x_map));
-  size_t x_upper = x_lower + 1;
-  size_t y_lower = static_cast<size_t>(floor(y_map));
-  size_t y_upper = y_lower + 1;
-
-  x_lower = clamp(x_lower, 0, map->w - 1);
-  x_upper = clamp(x_upper, 0, map->w - 1);
-  y_lower = clamp(y_lower, 0, map->h - 1);
-  y_upper = clamp(y_upper, 0, map->h - 1);
+  const size_t max_x = static_cast<size_t>(map->w - 1);
+  const size_t max_y = static_cast<size_t>(map->h - 1);
+  const size_t x_lower = clampSampleIndex(x_map, max_x);
+  const size_t x_upper = x_lower < max_x ? x_lower + 1 : max_x;
+  const size_t y_lower = clampSampleIndex(y_map, max_y);
+  const size_t y_upper = y_lower < max_y ? y_lower + 1 : max_y;
 
   // Use Shepard's method for inverse distance weighting. For more information:
   // en.wikipedia.org/wiki/Inverse_distance_weighting#Shepard's_method
@@ -943,6 +961,7 @@ float sampleMap(uhdr_raw_image_t* map, float map_scale_factor, size_t x, size_t 
   float e3_weight = 1.0f / e3_dist;
   float e4_weight = 1.0f / e4_dist;
   float total_weight = e1_weight + e2_weight + e3_weight + e4_weight;
+  if (!std::isfinite(total_weight) || total_weight <= 0.0f) return e1;
 
   return e1 * (e1_weight / total_weight) + e2 * (e2_weight / total_weight) +
          e3 * (e3_weight / total_weight) + e4 * (e4_weight / total_weight);
@@ -950,14 +969,16 @@ float sampleMap(uhdr_raw_image_t* map, float map_scale_factor, size_t x, size_t 
 
 float sampleMap(uhdr_raw_image_t* map, size_t map_scale_factor, size_t x, size_t y,
                 ShepardsIDW& weightTables) {
+  if (!isValidSampleMap(map, UHDR_PLANE_Y) || map_scale_factor == 0) {
+    return 0.0f;
+  }
   if (map_scale_factor == 1) {
     const size_t map_x = std::min(x, static_cast<size_t>(map->w - 1));
     const size_t map_y = std::min(y, static_cast<size_t>(map->h - 1));
     uint8_t* data = reinterpret_cast<uint8_t*>(map->planes[UHDR_PLANE_Y]);
     return mapUintToFloat(data[map_x + map_y * map->stride[UHDR_PLANE_Y]]);
   }
-  if (weightTables.mWeights == nullptr || weightTables.mMapScaleFactor <= 0 ||
-      static_cast<size_t>(weightTables.mMapScaleFactor) != map_scale_factor) {
+  if (!hasValidWeightTables(weightTables, map_scale_factor)) {
     return sampleMap(map, static_cast<float>(map_scale_factor), x, y);
   }
 
@@ -999,18 +1020,20 @@ float sampleMap(uhdr_raw_image_t* map, size_t map_scale_factor, size_t x, size_t
 
 Color sampleMap3Channel(uhdr_raw_image_t* map, float map_scale_factor, size_t x, size_t y,
                         bool has_alpha) {
+  if (!isValidSampleMap(map, UHDR_PLANE_PACKED) ||
+      !(std::isfinite(map_scale_factor) && map_scale_factor > 0.0f)) {
+    return Color{{{0.0f, 0.0f, 0.0f}}};
+  }
+
   float x_map = static_cast<float>(x) / map_scale_factor;
   float y_map = static_cast<float>(y) / map_scale_factor;
 
-  size_t x_lower = static_cast<size_t>(floor(x_map));
-  size_t x_upper = x_lower + 1;
-  size_t y_lower = static_cast<size_t>(floor(y_map));
-  size_t y_upper = y_lower + 1;
-
-  x_lower = std::min(x_lower, (size_t)map->w - 1);
-  x_upper = std::min(x_upper, (size_t)map->w - 1);
-  y_lower = std::min(y_lower, (size_t)map->h - 1);
-  y_upper = std::min(y_upper, (size_t)map->h - 1);
+  const size_t max_x = static_cast<size_t>(map->w - 1);
+  const size_t max_y = static_cast<size_t>(map->h - 1);
+  const size_t x_lower = clampSampleIndex(x_map, max_x);
+  const size_t x_upper = x_lower < max_x ? x_lower + 1 : max_x;
+  const size_t y_lower = clampSampleIndex(y_map, max_y);
+  const size_t y_upper = y_lower < max_y ? y_lower + 1 : max_y;
 
   int factor = has_alpha ? 4 : 3;
 
@@ -1060,6 +1083,7 @@ Color sampleMap3Channel(uhdr_raw_image_t* map, float map_scale_factor, size_t x,
   float e3_weight = 1.0f / e3_dist;
   float e4_weight = 1.0f / e4_dist;
   float total_weight = e1_weight + e2_weight + e3_weight + e4_weight;
+  if (!std::isfinite(total_weight) || total_weight <= 0.0f) return rgb1;
 
   return rgb1 * (e1_weight / total_weight) + rgb2 * (e2_weight / total_weight) +
          rgb3 * (e3_weight / total_weight) + rgb4 * (e4_weight / total_weight);
@@ -1067,6 +1091,9 @@ Color sampleMap3Channel(uhdr_raw_image_t* map, float map_scale_factor, size_t x,
 
 Color sampleMap3Channel(uhdr_raw_image_t* map, size_t map_scale_factor, size_t x, size_t y,
                         ShepardsIDW& weightTables, bool has_alpha) {
+  if (!isValidSampleMap(map, UHDR_PLANE_PACKED) || map_scale_factor == 0) {
+    return Color{{{0.0f, 0.0f, 0.0f}}};
+  }
   if (map_scale_factor == 1) {
     const size_t map_x = std::min(x, static_cast<size_t>(map->w - 1));
     const size_t map_y = std::min(y, static_cast<size_t>(map->h - 1));
@@ -1076,8 +1103,7 @@ Color sampleMap3Channel(uhdr_raw_image_t* map, size_t map_scale_factor, size_t x
     return {{{mapUintToFloat(data[offset]), mapUintToFloat(data[offset + 1]),
               mapUintToFloat(data[offset + 2])}}};
   }
-  if (weightTables.mWeights == nullptr || weightTables.mMapScaleFactor <= 0 ||
-      static_cast<size_t>(weightTables.mMapScaleFactor) != map_scale_factor) {
+  if (!hasValidWeightTables(weightTables, map_scale_factor)) {
     return sampleMap3Channel(map, static_cast<float>(map_scale_factor), x, y, has_alpha);
   }
 
