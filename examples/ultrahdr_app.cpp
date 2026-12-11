@@ -590,7 +590,8 @@ bool UltraHdrAppInput::fillGainMapMetadataDescriptor() {
   char argument[128];
   float value[3];
   while (std::getline(file, line)) {
-    int count = sscanf(line.c_str(), "--%s %f %f %f", argument, &value[0], &value[1], &value[2]);
+    // %s has no implicit length cap, bound the conversion to argument[].
+    int count = sscanf(line.c_str(), "--%127s %f %f %f", argument, &value[0], &value[1], &value[2]);
     if (count == 2) value[1] = value[2] = value[0];
     if (count == 2 || count == 4)
       parse_argument(&mGainMapMetadata, argument, value);
