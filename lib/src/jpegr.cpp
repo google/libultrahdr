@@ -15,6 +15,7 @@
 #include <unistd.h>
 #endif
 
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -1662,11 +1663,73 @@ uhdr_error_info_t JpegR::decodeJPEGR(uhdr_compressed_image_t* uhdr_compressed_im
   return g_no_error;
 }
 
+static uhdr_error_info_t validateApplyGainMapImagePlanes(const uhdr_raw_image_t* img,
+                                                         const char* label) {
+  if (img->planes[0] == nullptr) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "apply gainmap method received nullptr for %s image plane 0", label);
+    return status;
+  }
+  if (img->stride[0] < img->w) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "%s image stride (%u) cannot be less than width (%u)", label, img->stride[0], img->w);
+    return status;
+  }
+  if (img->fmt == UHDR_IMG_FMT_24bppYCbCr444 || img->fmt == UHDR_IMG_FMT_16bppYCbCr422 ||
+      img->fmt == UHDR_IMG_FMT_12bppYCbCr420) {
+    if (img->planes[UHDR_PLANE_U] == nullptr || img->planes[UHDR_PLANE_V] == nullptr) {
+      uhdr_error_info_t status;
+      status.error_code = UHDR_CODEC_INVALID_PARAM;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "apply gainmap method received nullptr for %s image chroma plane(s)", label);
+      return status;
+    }
+    const unsigned int min_chroma_stride =
+        img->fmt == UHDR_IMG_FMT_24bppYCbCr444 ? img->w : (img->w / 2 + img->w % 2);
+    if (img->stride[UHDR_PLANE_U] < min_chroma_stride ||
+        img->stride[UHDR_PLANE_V] < min_chroma_stride) {
+      uhdr_error_info_t status;
+      status.error_code = UHDR_CODEC_INVALID_PARAM;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "%s image chroma stride (u=%u, v=%u) cannot be less than %u", label,
+               img->stride[UHDR_PLANE_U], img->stride[UHDR_PLANE_V], min_chroma_stride);
+      return status;
+    }
+  }
+  return g_no_error;
+}
+
 uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_image_t* gainmap_img,
                                       uhdr_gainmap_metadata_ext_t* gainmap_metadata,
                                       uhdr_color_transfer_t output_ct,
                                       [[maybe_unused]] uhdr_img_fmt_t output_format,
                                       float max_display_boost, uhdr_raw_image_t* dest) {
+  if (sdr_intent == nullptr || gainmap_img == nullptr || gainmap_metadata == nullptr) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "apply gainmap method received nullptr for input image or metadata");
+    return status;
+  }
+  if (sdr_intent->w == 0 || sdr_intent->h == 0 || gainmap_img->w == 0 || gainmap_img->h == 0) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(
+        status.detail, sizeof status.detail,
+        "apply gainmap method received zero-sized image dimensions (sdr: %ux%u, gainmap: %ux%u)",
+        sdr_intent->w, sdr_intent->h, gainmap_img->w, gainmap_img->h);
+    return status;
+  }
   if (dest == nullptr || dest->planes[UHDR_PLANE_PACKED] == nullptr) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_INVALID_PARAM;
@@ -1691,6 +1754,14 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
     snprintf(status.detail, sizeof status.detail,
              "destination stride (%u) cannot be less than output width (%u)",
              dest->stride[UHDR_PLANE_PACKED], sdr_intent->w);
+    return status;
+  }
+  if (!std::isfinite(max_display_boost) || max_display_boost < 1.0f) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "invalid max_display_boost %f, expects finite value >= 1.0f", max_display_boost);
     return status;
   }
   if (output_ct != UHDR_CT_LINEAR && output_ct != UHDR_CT_HLG && output_ct != UHDR_CT_PQ) {
@@ -1753,6 +1824,8 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
              gainmap_img->fmt);
     return status;
   }
+  UHDR_ERR_CHECK(validateApplyGainMapImagePlanes(sdr_intent, "base"));
+  UHDR_ERR_CHECK(validateApplyGainMapImagePlanes(gainmap_img, "gainmap"));
 
   uhdr_color_gamut_t sdr_cg =
       sdr_intent->cg == UHDR_CG_UNSPECIFIED ? UHDR_CG_BT_709 : sdr_intent->cg;
@@ -1932,9 +2005,12 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
   // the sampler above always reads the original gain map dimensions.
   const float map_scale_for_scheduling =
       relative_aspect_delta > 0.01f ? 1.0f : static_cast<float>(sdr_intent->w) / gainmap_img->w;
-  const unsigned int rowStep =
-      threads == 1 ? sdr_intent->h
-                   : (std::max)(1, static_cast<int>(std::roundf(map_scale_for_scheduling)));
+  const unsigned int clamped_scale =
+      (map_scale_for_scheduling >= static_cast<float>(kMapDimensionScaleFactorMax))
+          ? static_cast<unsigned int>(kMapDimensionScaleFactorMax)
+          : static_cast<unsigned int>(
+                (std::max)(1, static_cast<int>(std::roundf(map_scale_for_scheduling))));
+  const unsigned int rowStep = threads == 1 ? sdr_intent->h : clamped_scale;
   for (unsigned int rowStart = 0; rowStart < sdr_intent->h;) {
     unsigned int rowEnd = (std::min)(rowStart + rowStep, sdr_intent->h);
     jobQueue.enqueueJob(rowStart, rowEnd);

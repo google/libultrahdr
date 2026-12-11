@@ -21,6 +21,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include "ultrahdr_api.h"
 
 #include "ultrahdr/gainmapmath.h"
@@ -1666,6 +1667,161 @@ TEST(JpegRTest, ApplyGainMapInvalidArgs) {
   // Test invalid output_ct
   EXPECT_EQ(uHdrLib.applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_UNSPECIFIED, dest.fmt, 2.0f, &dest).error_code, UHDR_CODEC_INVALID_PARAM);
 
+  // Test nullptr input arguments
+  EXPECT_EQ(
+      uHdrLib.applyGainMap(nullptr, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
+          .error_code,
+      UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(
+      uHdrLib.applyGainMap(&sdr_intent, nullptr, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
+          .error_code,
+      UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(
+      uHdrLib
+          .applyGainMap(&sdr_intent, &gainmap_img, nullptr, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
+          .error_code,
+      UHDR_CODEC_INVALID_PARAM);
+
+  // Test zero-sized input dimensions
+  sdr_intent.w = 0;
+  EXPECT_EQ(
+      uHdrLib
+          .applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
+          .error_code,
+      UHDR_CODEC_INVALID_PARAM);
+  sdr_intent.w = 16;
+  gainmap_img.h = 0;
+  EXPECT_EQ(
+      uHdrLib
+          .applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
+          .error_code,
+      UHDR_CODEC_INVALID_PARAM);
+  gainmap_img.h = 16;
+
+  // Test invalid max_display_boost values (while keeping 1.0f and FLT_MAX valid)
+  for (float bad_boost :
+       {0.0f, -1.0f, 0.5f, std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()}) {
+    EXPECT_EQ(uHdrLib
+                  .applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt,
+                                bad_boost, &dest)
+                  .error_code,
+              UHDR_CODEC_INVALID_PARAM)
+        << "boost=" << bad_boost;
+  }
+  EXPECT_EQ(
+      uHdrLib
+          .applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 1.0f, &dest)
+          .error_code,
+      UHDR_CODEC_OK);
+  EXPECT_EQ(uHdrLib
+                .applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt,
+                              FLT_MAX, &dest)
+                .error_code,
+            UHDR_CODEC_OK);
+
+  // Test null input planes and insufficient strides on packed sdr_intent and gainmap_img
+  sdr_intent.planes[0] = nullptr;
+  EXPECT_EQ(
+      uHdrLib
+          .applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
+          .error_code,
+      UHDR_CODEC_INVALID_PARAM);
+  sdr_intent.planes[0] = sdr_buf.data();
+
+  sdr_intent.stride[0] = sdr_intent.w - 1;
+  EXPECT_EQ(
+      uHdrLib
+          .applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
+          .error_code,
+      UHDR_CODEC_INVALID_PARAM);
+  sdr_intent.stride[0] = 16;
+
+  gainmap_img.planes[0] = nullptr;
+  EXPECT_EQ(
+      uHdrLib
+          .applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
+          .error_code,
+      UHDR_CODEC_INVALID_PARAM);
+  gainmap_img.planes[0] = gm_buf.data();
+
+  gainmap_img.stride[0] = gainmap_img.w - 1;
+  EXPECT_EQ(
+      uHdrLib
+          .applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
+          .error_code,
+      UHDR_CODEC_INVALID_PARAM);
+  gainmap_img.stride[0] = 16;
+
+  // Test multi-plane YUV sdr_intent chroma planes and odd-width ceil-divided strides
+  {
+    constexpr unsigned int kOddW = 5;
+    constexpr unsigned int kOddH = 5;
+    std::vector<uint8_t> y_buf(kOddW * kOddH, 128);
+    std::vector<uint8_t> u_buf(kOddW * kOddH, 128);
+    std::vector<uint8_t> v_buf(kOddW * kOddH, 128);
+    std::vector<uint64_t> odd_dest_buf(kOddW * kOddH, 0);
+    uhdr_raw_image_t odd_dest{};
+    odd_dest.fmt = UHDR_IMG_FMT_64bppRGBAHalfFloat;
+    odd_dest.w = kOddW;
+    odd_dest.h = kOddH;
+    odd_dest.planes[UHDR_PLANE_PACKED] = odd_dest_buf.data();
+    odd_dest.stride[UHDR_PLANE_PACKED] = kOddW;
+
+    for (uhdr_img_fmt_t fmt :
+         {UHDR_IMG_FMT_24bppYCbCr444, UHDR_IMG_FMT_16bppYCbCr422, UHDR_IMG_FMT_12bppYCbCr420}) {
+      const unsigned int min_chroma_stride =
+          fmt == UHDR_IMG_FMT_24bppYCbCr444 ? kOddW : (kOddW / 2 + kOddW % 2);
+      uhdr_raw_image_t yuv{};
+      yuv.fmt = fmt;
+      yuv.w = kOddW;
+      yuv.h = kOddH;
+      yuv.planes[UHDR_PLANE_Y] = y_buf.data();
+      yuv.planes[UHDR_PLANE_U] = u_buf.data();
+      yuv.planes[UHDR_PLANE_V] = v_buf.data();
+      yuv.stride[UHDR_PLANE_Y] = kOddW;
+      yuv.stride[UHDR_PLANE_U] = min_chroma_stride;
+      yuv.stride[UHDR_PLANE_V] = min_chroma_stride;
+
+      EXPECT_EQ(uHdrLib
+                    .applyGainMap(&yuv, &gainmap_img, &metadata, UHDR_CT_LINEAR, odd_dest.fmt, 2.0f,
+                                  &odd_dest)
+                    .error_code,
+                UHDR_CODEC_OK);
+
+      yuv.planes[UHDR_PLANE_U] = nullptr;
+      EXPECT_EQ(uHdrLib
+                    .applyGainMap(&yuv, &gainmap_img, &metadata, UHDR_CT_LINEAR, odd_dest.fmt, 2.0f,
+                                  &odd_dest)
+                    .error_code,
+                UHDR_CODEC_INVALID_PARAM);
+      yuv.planes[UHDR_PLANE_U] = u_buf.data();
+
+      yuv.planes[UHDR_PLANE_V] = nullptr;
+      EXPECT_EQ(uHdrLib
+                    .applyGainMap(&yuv, &gainmap_img, &metadata, UHDR_CT_LINEAR, odd_dest.fmt, 2.0f,
+                                  &odd_dest)
+                    .error_code,
+                UHDR_CODEC_INVALID_PARAM);
+      yuv.planes[UHDR_PLANE_V] = v_buf.data();
+
+      yuv.stride[UHDR_PLANE_U] = min_chroma_stride - 1;
+      EXPECT_EQ(uHdrLib
+                    .applyGainMap(&yuv, &gainmap_img, &metadata, UHDR_CT_LINEAR, odd_dest.fmt, 2.0f,
+                                  &odd_dest)
+                    .error_code,
+                UHDR_CODEC_INVALID_PARAM);
+      yuv.stride[UHDR_PLANE_U] = min_chroma_stride;
+
+      yuv.stride[UHDR_PLANE_V] = min_chroma_stride - 1;
+      EXPECT_EQ(uHdrLib
+                    .applyGainMap(&yuv, &gainmap_img, &metadata, UHDR_CT_LINEAR, odd_dest.fmt, 2.0f,
+                                  &odd_dest)
+                    .error_code,
+                UHDR_CODEC_INVALID_PARAM);
+    }
+  }
+
   // Test format mismatch (LINEAR ct with non-64bpp format)
   dest.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
   EXPECT_EQ(
@@ -1673,6 +1829,81 @@ TEST(JpegRTest, ApplyGainMapInvalidArgs) {
           .applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
           .error_code,
       UHDR_CODEC_INVALID_PARAM);
+}
+
+TEST(JpegRTest, ApplyGainMapExtremeRatios) {
+  TestJpegR uHdrLib;
+
+  uhdr_gainmap_metadata_ext_t metadata("1.0");
+  std::fill_n(metadata.max_content_boost, 3, 2.0f);
+  std::fill_n(metadata.min_content_boost, 3, 1.0f);
+  std::fill_n(metadata.gamma, 3, 1.0f);
+  std::fill_n(metadata.offset_sdr, 3, 0.0f);
+  std::fill_n(metadata.offset_hdr, 3, 0.0f);
+  metadata.hdr_capacity_min = 1.0f;
+  metadata.hdr_capacity_max = 2.0f;
+  metadata.use_base_cg = true;
+
+  const uint64_t expected_white_boosted_f16 = colorToRgbaF16(Color{{{2.0f, 2.0f, 2.0f}}});
+
+  struct ScaleCase {
+    const char* name;
+    unsigned int sdr_w;
+    unsigned int sdr_h;
+    unsigned int gm_w;
+    unsigned int gm_h;
+    uhdr_img_fmt_t gm_fmt;
+  };
+  const ScaleCase cases[] = {
+      {"Scale128Gray", 128, 128, 1, 1, UHDR_IMG_FMT_8bppYCbCr400},
+      {"Scale129Gray", 129, 129, 1, 1, UHDR_IMG_FMT_8bppYCbCr400},
+      {"Scale129Rgba", 129, 129, 1, 1, UHDR_IMG_FMT_32bppRGBA8888},
+      {"NonIntegerScale128Point4", 1284, 1284, 10, 10, UHDR_IMG_FMT_8bppYCbCr400},
+      {"HeightScaleExceeds128", 1280, 1290, 10, 10, UHDR_IMG_FMT_8bppYCbCr400},
+      {"ExtremeScale4096x4096To1x1", 4096, 4096, 1, 1, UHDR_IMG_FMT_8bppYCbCr400},
+      {"GainmapLargerThanPrimary", 32, 32, 64, 64, UHDR_IMG_FMT_8bppYCbCr400},
+  };
+
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    std::vector<uint8_t> sdr_buf(static_cast<size_t>(tc.sdr_w) * tc.sdr_h * 4, 255);
+    uhdr_raw_image_t sdr_intent{};
+    sdr_intent.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+    sdr_intent.cg = UHDR_CG_BT_709;
+    sdr_intent.ct = UHDR_CT_SRGB;
+    sdr_intent.range = UHDR_CR_FULL_RANGE;
+    sdr_intent.w = tc.sdr_w;
+    sdr_intent.h = tc.sdr_h;
+    sdr_intent.planes[UHDR_PLANE_PACKED] = sdr_buf.data();
+    sdr_intent.stride[UHDR_PLANE_PACKED] = tc.sdr_w;
+
+    const size_t gm_bpp = (tc.gm_fmt == UHDR_IMG_FMT_8bppYCbCr400)
+                              ? 1
+                              : ((tc.gm_fmt == UHDR_IMG_FMT_24bppRGB888) ? 3 : 4);
+    std::vector<uint8_t> gm_buf(static_cast<size_t>(tc.gm_w) * tc.gm_h * gm_bpp, 255);
+    uhdr_raw_image_t gainmap_img{};
+    gainmap_img.fmt = tc.gm_fmt;
+    gainmap_img.cg = UHDR_CG_BT_709;
+    gainmap_img.w = tc.gm_w;
+    gainmap_img.h = tc.gm_h;
+    gainmap_img.planes[0] = gm_buf.data();
+    gainmap_img.stride[0] = tc.gm_w;
+
+    std::vector<uint64_t> dest_buf(static_cast<size_t>(tc.sdr_w) * tc.sdr_h, 0);
+    uhdr_raw_image_t dest{};
+    dest.fmt = UHDR_IMG_FMT_64bppRGBAHalfFloat;
+    dest.w = tc.sdr_w;
+    dest.h = tc.sdr_h;
+    dest.planes[UHDR_PLANE_PACKED] = dest_buf.data();
+    dest.stride[UHDR_PLANE_PACKED] = tc.sdr_w;
+
+    const uhdr_error_info_t status = uHdrLib.applyGainMap(&sdr_intent, &gainmap_img, &metadata,
+                                                          UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest);
+    ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << (status.has_detail ? status.detail : "");
+    EXPECT_EQ(dest_buf.front(), expected_white_boosted_f16);
+    EXPECT_EQ(dest_buf[dest_buf.size() / 2], expected_white_boosted_f16);
+    EXPECT_EQ(dest_buf.back(), expected_white_boosted_f16);
+  }
 }
 
 TEST(JpegRTest, ApplyGainMapSamplesAtCenteredGainMapTexelCoordinates) {

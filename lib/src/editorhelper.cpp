@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cstdint>
 #include <cmath>
+#include <limits>
 
 #include "ultrahdr/editorhelper.h"
 #include "ultrahdr/gainmapmath.h"
@@ -97,7 +98,45 @@ double bicubic_interpolate(double p0, double p1, double p2, double p3, double x)
   return w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3;
 }
 
+static bool hasValidImagePlanes(const uhdr_raw_image_t* img) {
+  if (img->planes[0] == nullptr || img->stride[0] < img->w) {
+    return false;
+  }
+  switch (img->fmt) {
+    case UHDR_IMG_FMT_8bppYCbCr400:
+    case UHDR_IMG_FMT_24bppRGB888:
+    case UHDR_IMG_FMT_32bppRGBA8888:
+    case UHDR_IMG_FMT_32bppRGBA1010102:
+    case UHDR_IMG_FMT_64bppRGBAHalfFloat:
+      return true;
+    case UHDR_IMG_FMT_24bppYCbCr444:
+    case UHDR_IMG_FMT_30bppYCbCr444:
+      return img->planes[UHDR_PLANE_U] != nullptr && img->planes[UHDR_PLANE_V] != nullptr &&
+             img->stride[UHDR_PLANE_U] >= img->w && img->stride[UHDR_PLANE_V] >= img->w;
+    case UHDR_IMG_FMT_16bppYCbCr422:
+    case UHDR_IMG_FMT_12bppYCbCr420: {
+      const unsigned int chroma_w = img->w / 2 + img->w % 2;
+      return img->planes[UHDR_PLANE_U] != nullptr && img->planes[UHDR_PLANE_V] != nullptr &&
+             img->stride[UHDR_PLANE_U] >= chroma_w && img->stride[UHDR_PLANE_V] >= chroma_w;
+    }
+    case UHDR_IMG_FMT_24bppYCbCrP010: {
+      const unsigned int chroma_w = img->w / 2 + img->w % 2;
+      return img->planes[UHDR_PLANE_UV] != nullptr && img->stride[UHDR_PLANE_UV] / 2 >= chroma_w;
+    }
+    default:
+      return false;
+  }
+}
+
 std::unique_ptr<uhdr_raw_image_ext_t> resize_image(uhdr_raw_image_t* src, int dst_w, int dst_h) {
+  constexpr int kAlignStride = 64;
+  constexpr int kMaxInt = (std::numeric_limits<int>::max)();
+  if (src == nullptr || src->w == 0 || src->h == 0 || dst_w <= 0 || dst_h <= 0 ||
+      src->w > static_cast<unsigned int>(kMaxInt) || src->h > static_cast<unsigned int>(kMaxInt) ||
+      dst_w > kMaxInt - (kAlignStride - 1)) {
+    return nullptr;
+  }
+
   GetPixelFn get_pixel_fn = getPixelFn(src->fmt);
   if (get_pixel_fn == nullptr) {
     return nullptr;
@@ -108,11 +147,18 @@ std::unique_ptr<uhdr_raw_image_ext_t> resize_image(uhdr_raw_image_t* src, int ds
     return nullptr;
   }
 
-  std::unique_ptr<uhdr_raw_image_ext_t> dst = std::make_unique<uhdr_raw_image_ext_t>(
-      src->fmt, src->cg, src->ct, src->range, dst_w, dst_h, 64);
+  if (!hasValidImagePlanes(src)) {
+    return nullptr;
+  }
 
-  int src_w = src->w;
-  int src_h = src->h;
+  std::unique_ptr<uhdr_raw_image_ext_t> dst = std::make_unique<uhdr_raw_image_ext_t>(
+      src->fmt, src->cg, src->ct, src->range, dst_w, dst_h, kAlignStride);
+  if (!hasValidImagePlanes(dst.get())) {
+    return nullptr;
+  }
+
+  int src_w = static_cast<int>(src->w);
+  int src_h = static_cast<int>(src->h);
   double scale_x = (double)src_w / dst_w;
   double scale_y = (double)src_h / dst_h;
   for (int y = 0; y < dst_h; y++) {
