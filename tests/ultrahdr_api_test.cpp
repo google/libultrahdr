@@ -1855,6 +1855,66 @@ static bool dropItemProperty(std::vector<uint8_t>& data, uint16_t item_id, uint8
   return false;
 }
 
+TEST_F(UltraHdrApiTest, HeicIccOnlyDisplayP3AtProfileSizeLimit) {
+  if (!heif_have_decoder_for_format(heif_compression_HEVC)) GTEST_SKIP() << "No HEVC decoder";
+  std::vector<uint8_t> fixture;
+  ASSERT_TRUE(loadFile(kHevcGainmapFileName, fixture));
+  // Item 1 has a Display P3 ICC profile and NCLX (property 3). Keep only its ICC.
+  ASSERT_TRUE(dropItemProperty(fixture, 1, 3));
+  auto boxSize = [](const std::vector<uint8_t>& data, size_t payload) -> uint32_t {
+    uint32_t size;
+    memcpy(&size, &data[payload - 8], sizeof(size));
+    return Endian_SwapBE32(size);
+  };
+  const size_t meta = findBoxPayload(fixture, "meta");
+  ASSERT_GE(meta, 8u);
+  const size_t metaSize = boxSize(fixture, meta);
+  ASSERT_GE(metaSize, 8u);
+  ASSERT_LE(metaSize, fixture.size() - (meta - 8));
+  // Relocate meta to the end so growing the ICC leaves coded item offsets intact.
+  std::vector<uint8_t> metaBox(fixture.begin() + meta - 8, fixture.begin() + meta - 8 + metaSize);
+  memcpy(&fixture[meta - 4], "free", 4);
+  const size_t colr = findBoxPayload(metaBox, "colr");
+  ASSERT_GE(colr, 8u);
+  ASSERT_LE(colr + 8, metaBox.size());
+  ASSERT_EQ(memcmp(&metaBox[colr], "prof", 4), 0);
+  const uint32_t colrSize = boxSize(metaBox, colr);
+  ASSERT_GE(colrSize, 16u);
+  ASSERT_LE(colrSize, metaBox.size() - (colr - 8));
+  const uint32_t originalSize = colrSize - 12;
+  ASSERT_LT(originalSize, 65536u);
+  for (uint32_t profileSize : {65536u, 65537u}) {
+    SCOPED_TRACE(profileSize);
+    auto properties = metaBox;
+    const uint32_t padding = profileSize - originalSize;
+    for (const char* type : {"meta", "iprp", "ipco", "colr"}) {
+      const size_t payload = findBoxPayload(properties, type);
+      ASSERT_GE(payload, 8u);
+      writeBigEndian32(properties, payload - 8, boxSize(properties, payload) + padding);
+    }
+    writeBigEndian32(properties, colr + 4, profileSize);
+    properties.insert(properties.begin() + colr + 4 + originalSize, padding, 0);
+    auto data = fixture;
+    data.insert(data.end(), properties.begin(), properties.end());
+    uhdr_compressed_image_t image{};
+    image.data = data.data();
+    image.data_sz = image.capacity = data.size();
+    std::unique_ptr<uhdr_codec_private_t, decltype(&uhdr_release_decoder)> decoder(
+        uhdr_create_decoder(), uhdr_release_decoder);
+    ASSERT_NE(decoder, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &image).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder.get(), UHDR_CT_SRGB).error_code,
+              UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_32bppRGBA8888).error_code,
+              UHDR_CODEC_OK);
+    auto status = uhdr_decode(decoder.get());
+    ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+    auto* decoded = uhdr_get_decoded_image(decoder.get());
+    ASSERT_NE(decoded, nullptr);
+    EXPECT_EQ(decoded->cg, profileSize == 65536 ? UHDR_CG_DISPLAY_P3 : UHDR_CG_BT_709);
+  }
+}
+
 // The image size is read from the container. An image item without an 'ispe' property has no size
 // and one with a huge 'ispe' cannot be decoded; both must be rejected instead of being allocated,
 // copied or sampled with that size.

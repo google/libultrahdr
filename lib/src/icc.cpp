@@ -8,6 +8,8 @@
  * except according to those terms.
  */
 
+#include <algorithm>
+#include <iterator>
 #include <cstring>
 #include <cmath>
 
@@ -635,6 +637,73 @@ bool IccHelper::tagsEqualToMatrix(const Matrix3x3& matrix, const uint8_t* red_ta
   }
 
   return true;
+}
+
+static uint32_t readBigEndian32(const uint8_t* data) {
+  uint32_t value;
+  memcpy(&value, data, sizeof(value));
+  return Endian_SwapBE32(value);
+}
+
+static bool isSrgbCurve(const uint8_t* tag, size_t size) {
+  if (size < 12 || readBigEndian32(tag) != kTAG_ParaCurveType) return false;
+  const uint32_t function = readBigEndian32(tag + 8);
+  // Types 3 and 4 differ only by the two additive constants (zero for sRGB).
+  if (!((function == 0x30000 && size == 32) || (function == 0x40000 && size == 40))) return false;
+  const auto& f = kSRGB_TransFun;
+  const float expected[] = {f.g, f.a, f.b, f.c, f.d, f.e, f.f};
+  for (size_t i = 0; i < (size - 12) / 4; ++i) {
+    if (readBigEndian32(tag + 12 + i * 4) !=
+        static_cast<uint32_t>(float_round_to_fixed(expected[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IccHelper::isDisplayP3Profile(const uint8_t* profile, size_t size) {
+  if (!profile || size < kICCHeaderSize || readBigEndian32(profile) != size || profile[8] != 4 ||
+      readBigEndian32(profile + 12) != kDisplay_Profile ||
+      readBigEndian32(profile + 16) != kRGB_ColorSpace ||
+      readBigEndian32(profile + 20) != kXYZ_PCSSpace ||
+      readBigEndian32(profile + 36) != kACSP_Signature)
+    return false;
+
+  const size_t count = readBigEndian32(profile + 128);
+  if (count > (size - kICCHeaderSize) / kICCTagTableEntrySize) return false;
+  const size_t tableEnd = kICCHeaderSize + count * kICCTagTableEntrySize;
+  const uint32_t required[] = {kTAG_rXYZ, kTAG_gXYZ, kTAG_bXYZ, kTAG_rTRC,
+                               kTAG_gTRC, kTAG_bTRC, kTAG_wtpt};
+  bool seen[std::size(required)] = {};
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t* entry = profile + kICCHeaderSize + i * kICCTagTableEntrySize;
+    const uint32_t signature = readBigEndian32(entry);
+    const size_t offset = readBigEndian32(entry + 4);
+    const size_t length = readBigEndian32(entry + 8);
+    if (offset < tableEnd || offset > size || length > size - offset) return false;
+    // Other transform tags can override the matrix and curves.
+    if (signature == kTAG_desc || signature == kTAG_cprt ||
+        signature == SetFourByteTag('c', 'h', 'a', 'd'))
+      continue;
+    const auto* match = std::find(std::begin(required), std::end(required), signature);
+    if (match == std::end(required)) return false;
+    const size_t index = match - required;
+    if (seen[index]) return false;
+    seen[index] = true;
+    const uint8_t* tag = profile + offset;
+    if (signature == kTAG_rTRC || signature == kTAG_gTRC || signature == kTAG_bTRC) {
+      if (!isSrgbCurve(tag, length)) return false;
+    } else {
+      if (length != kColorantTagSize || readBigEndian32(tag) != kXYZ_PCSSpace) return false;
+      const float white[] = {kD50_x, kD50_y, kD50_z};
+      for (size_t row = 0; row < 3; ++row) {
+        const float expected = signature == kTAG_wtpt ? white[row] : kDisplayP3.vals[row][index];
+        const float value = FixedToFloat(static_cast<int32_t>(readBigEndian32(tag + 8 + row * 4)));
+        if (fabs(value - expected) > 0.001f) return false;
+      }
+    }
+  }
+  return std::all_of(std::begin(seen), std::end(seen), [](bool present) { return present; });
 }
 
 uhdr_color_gamut_t IccHelper::readIccColorGamut(void* icc_data, size_t icc_size) {
