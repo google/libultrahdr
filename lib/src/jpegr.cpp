@@ -17,9 +17,13 @@
 
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
+#include <future>
 #include <mutex>
+#include <new>
+#include <system_error>
 #include <thread>
 
 #include "ultrahdr/editorhelper.h"
@@ -1609,15 +1613,43 @@ uhdr_error_info_t JpegR::decodeJPEGR(uhdr_compressed_image_t* uhdr_compressed_im
       extractPrimaryImageAndGainMap(uhdr_compressed_img, &primary_jpeg_image, &gainmap_jpeg_image))
 
   JpegDecoderHelper jpeg_dec_obj_sdr;
+  JpegDecoderHelper jpeg_dec_obj_gm;
+  uhdr_raw_image_t gainmap;
+  auto decodeGainmap = [&] {
+    return jpeg_dec_obj_gm.decompressImage(gainmap_jpeg_image.data, gainmap_jpeg_image.data_sz,
+                                           DECODE_STREAM);
+  };
+
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+  constexpr uint64_t kMinParallelGainmapPixels = 1'000'000;
+  const bool requested_full_size_rgb_gainmap =
+      gainmap_img != nullptr && dest != nullptr &&
+      (gainmap_img->fmt == UHDR_IMG_FMT_24bppRGB888 ||
+       gainmap_img->fmt == UHDR_IMG_FMT_32bppRGBA8888) &&
+      gainmap_img->w == dest->w && gainmap_img->h == dest->h &&
+      static_cast<uint64_t>(gainmap_img->w) * gainmap_img->h >= kMinParallelGainmapPixels;
+  std::future<uhdr_error_info_t> gainmap_future;
+  if (output_ct == UHDR_CT_SRGB && requested_full_size_rgb_gainmap && GetCPUCoreCount() >= 2) {
+    // If async startup fails for either recoverable reason, the serial path below runs.
+    try {
+      gainmap_future = std::async(std::launch::async, decodeGainmap);
+    } catch (const std::system_error&) {
+    } catch (const std::bad_alloc&) {
+    }
+  }
+#endif
+
+  // Destroying the async future waits for the gainmap worker if primary decoding returns early.
   UHDR_ERR_CHECK(jpeg_dec_obj_sdr.decompressImage(
       primary_jpeg_image.data, primary_jpeg_image.data_sz,
       (output_ct == UHDR_CT_SRGB) ? DECODE_TO_RGB_CS : DECODE_TO_YCBCR_CS));
 
-  JpegDecoderHelper jpeg_dec_obj_gm;
-  uhdr_raw_image_t gainmap;
   if (gainmap_img != nullptr || output_ct != UHDR_CT_SRGB) {
-    UHDR_ERR_CHECK(jpeg_dec_obj_gm.decompressImage(gainmap_jpeg_image.data,
-                                                   gainmap_jpeg_image.data_sz, DECODE_STREAM));
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+    UHDR_ERR_CHECK(gainmap_future.valid() ? gainmap_future.get() : decodeGainmap());
+#else
+    UHDR_ERR_CHECK(decodeGainmap());
+#endif
     gainmap = jpeg_dec_obj_gm.getDecompressedImage();
     if (gainmap_img != nullptr) {
       UHDR_ERR_CHECK(copy_raw_image(&gainmap, gainmap_img));
