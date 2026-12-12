@@ -16,7 +16,7 @@
 
 The library offers a way to skip installing dependencies manually by passing `UHDR_BUILD_DEPS=1`
 at configure time. That is, `cmake -DUHDR_BUILD_DEPS=1` will clone [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo.git)
-and [libheif](https://github.com/strukturag/libheif.git) (with the ISO 21496-1 gain map patch applied) and build them statically.
+and [libheif](https://github.com/strukturag/libheif.git) and build them statically.
 
 If jpeg is included in the build process then,
 - C compiler
@@ -56,7 +56,7 @@ Following is a list of available options:
 | `UHDR_BUILD_TESTS` | OFF | Build Unit Tests. Mostly for Devs. During development, different modules of libuhdr library are validated using GoogleTest framework. Developers after making changes to library are expected to run these tests to ensure every thing is functional. |
 | `UHDR_BUILD_BENCHMARK` | OFF | Build Benchmark Tests. These are for profiling libuhdr encode/decode API. Resources used by benchmark tests are shared [here](https://storage.googleapis.com/android_media/external/libultrahdr/benchmark/UltrahdrBenchmarkTestRes-1.1.zip). These are downloaded and extracted automatically during the build process for later benchmarking. |
 | `UHDR_BUILD_FUZZERS` | OFF | Build Fuzz Test Applications. Mostly for Devs. <ul><li> Fuzz applications are built by instrumenting the entire software suite. This includes dependency libraries. This is done by forcing `UHDR_BUILD_DEPS` to **ON** internally. </li></ul> |
-| `UHDR_BUILD_DEPS` | OFF | Clone and Build project dependencies (libjpeg-turbo, libheif with ISO 21496-1 patch, googletest, benchmark) and not use pre-installed packages. |
+| `UHDR_BUILD_DEPS` | OFF | Clone and Build project dependencies (libjpeg-turbo, libheif, googletest, benchmark) and not use pre-installed packages. |
 | `UHDR_BUILD_JAVA` | OFF | Build JNI wrapper, Java front-end classes and Java sample application. |
 | `UHDR_ENABLE_LOGS` | OFF | Build with verbose logging. |
 | `UHDR_ENABLE_INSTALL` | ON | Enable install and uninstall targets for libuhdr package. <ul><li> For system wide installation it is best if dependencies are acquired from OS package manager instead of building from source. This is to avoid conflicts with software that is using a different version of the said dependency and also links to libuhdr. So if `UHDR_BUILD_DEPS` is **ON** then `UHDR_ENABLE_INSTALL` is forced to **OFF** internally. |
@@ -64,7 +64,7 @@ Following is a list of available options:
 | `UHDR_ENABLE_GLES` | OFF | Build with GPU acceleration. |
 | `UHDR_ENABLE_WERROR` | OFF | Enable -Werror when building. |
 | `UHDR_ENABLE_SMPTE2094_50` | OFF | Build with SMPTE 2094-50 dynamic metadata support. |
-| `UHDR_ENABLE_HEIF` | ON | Build with HEIF and AVIF container support via `libheif`. <ul><li> If `UHDR_BUILD_DEPS` is **OFF**, CMake looks for a system `libheif` that provides ISO 21496-1 gain map APIs. If system `libheif` lacks the gain map APIs or is missing, HEIF support is gracefully disabled with a warning. </li><li> If `UHDR_BUILD_DEPS` is **ON**, CMake automatically clones bundled `libheif` with the ISO 21496-1 patch and builds it statically. </li></ul> |
+| `UHDR_ENABLE_HEIF` | ON | Build with HEIF and AVIF container support via `libheif`. <ul><li> If `UHDR_BUILD_DEPS` is **OFF**, CMake looks for a system `libheif` that provides the required item property, visibility and group APIs. If system `libheif` lacks the gain map APIs or is missing, HEIF support is gracefully disabled with a warning. </li><li> If `UHDR_BUILD_DEPS` is **ON**, CMake automatically clones bundled `libheif` and builds it statically. </li></ul> |
 | `UHDR_MAX_DIMENSION` | 8192 | Maximum dimension supported by the library. The library defaults to handling images upto resolution 8192x8192. For different resolution needs use this option. For example, `-DUHDR_MAX_DIMENSION=4096`. |
 | `UHDR_WRITE_XMP` | OFF | Enable writing gainmap metadata in XMP packet. <ul><li> Current implementation of XMP format supports writing only single channel gainmap metadata. To support encoding multi channel gainmap metadata, XMP format encoding is disabled by default. If enabled, metadata of all channels of gainmap image is merged into one and signalled. </li></ul> |
 | `UHDR_WRITE_ISO` | ON | Enable writing gainmap metadata in ISO 21496-1 format. |
@@ -133,11 +133,11 @@ cmake -G Ninja -DUHDR_BUILD_DEPS=1 -DUHDR_BUILD_TESTS=1 ../
 ninja
 ```
 
-This automatically downloads bundled `libheif` source and applies the ISO 21496-1 gain map patch ([PR #1503](https://github.com/strukturag/libheif/pull/1503)).
+This builds a pinned public libheif revision with the item-property reader from [#1892](https://github.com/strukturag/libheif/pull/1892) and the item visibility and group writers from [#1893](https://github.com/strukturag/libheif/pull/1893). Both patches are included in `cmake/patches`.
 
 #### 2. Building with System libheif
 
-If you have a system-installed `libheif` that provides ISO 21496-1 gain map APIs:
+A system libheif must support reading item NCLX properties, setting item visibility and writing alternative entity groups. To use a compatible installation:
 
 ```sh
 cmake -G Ninja -DUHDR_BUILD_TESTS=1 ../

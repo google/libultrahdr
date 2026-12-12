@@ -1,0 +1,153 @@
+diff --git a/libheif/api/libheif/heif_properties.cc b/libheif/api/libheif/heif_properties.cc
+index 59544ecbca9945f7ce18c910c3de003544fac862..e4625faa0be3463230c82df9eb1a9011d2a3e6ca 100644
+--- a/libheif/api/libheif/heif_properties.cc
++++ b/libheif/api/libheif/heif_properties.cc
+@@ -23,10 +23,12 @@
+ #include "api_structs.h"
+ #include "file.h"
+ #include "image/pixelimage.h"
++#include "nclx.h"
+
+ #include <array>
+ #include <cstring>
+ #include <memory>
++#include <utility>
+ #include <vector>
+ #include <string>
+ #include <algorithm>
+@@ -658,6 +660,35 @@ heif_error heif_item_get_property_raw_data(const heif_context* context,
+ }
+
+
++heif_error heif_item_get_property_nclx_color_profile(
++    const heif_context* context,
++    heif_item_id itemId,
++    heif_property_id propertyId,
++    heif_color_profile_nclx** out_profile)
++{
++  if (out_profile) {
++    *out_profile = nullptr;
++  }
++  if (!context || !out_profile) {
++    return heif_error_null_pointer_argument;
++  }
++
++  auto colr = context->context->find_property<Box_colr>(itemId, propertyId);
++  if (!colr) {
++    return colr.error_struct(context->context.get());
++  }
++
++  auto nclx = std::dynamic_pointer_cast<const color_profile_nclx>((*colr)->get_color_profile());
++  if (!nclx) {
++    return {heif_error_Color_profile_does_not_exist, heif_suberror_Unspecified,
++            "Item property does not contain an NCLX profile"};
++  }
++
++  return nclx->get_nclx_color_profile().get_nclx_color_profile(out_profile)
++      .error_struct(context->context.get());
++}
++
++
+ heif_error heif_item_get_property_uuid_type(const heif_context* context,
+                                             heif_item_id itemId,
+                                             heif_property_id propertyId,
+diff --git a/libheif/api/libheif/heif_properties.h b/libheif/api/libheif/heif_properties.h
+index d5afa9d6289968da2d934bb281bd37604a04651f..a35a1a72c4b60ca97dab4b66806d35f228751a3d 100644
+--- a/libheif/api/libheif/heif_properties.h
++++ b/libheif/api/libheif/heif_properties.h
+@@ -294,6 +294,22 @@ heif_error heif_item_get_property_raw_data(const heif_context* context,
+                                            heif_property_id propertyId,
+                                            uint8_t* out_data);
+
++/**
++ * Read an NCLX color profile from a `colr` item property.
++ *
++ * The returned profile is allocated by libheif and must be released with
++ * heif_nclx_color_profile_free().
++ *
++ * @param propertyId the property index (1-based), or 0 to read the first `colr` property
++ * @param out_profile output profile; set to NULL when the call returns an error
++ */
++LIBHEIF_API
++heif_error heif_item_get_property_nclx_color_profile(
++    const heif_context* context,
++    heif_item_id itemId,
++    heif_property_id propertyId,
++    heif_color_profile_nclx** out_profile);
++
+ /**
+  * Get the extended type for an extended "uuid" box.
+  *
+diff --git a/tests/item_properties.cc b/tests/item_properties.cc
+index a164adb45e7208b7b67cca3c5196cc177b6aa54e..dc1a9c6077ea5ed18397ae643f7924abf75687f1 100644
+--- a/tests/item_properties.cc
++++ b/tests/item_properties.cc
+@@ -4,6 +4,7 @@
+   MIT License
+
+   Copyright (c) 2026 Dirk Farin <dirk.farin@gmail.com>
++  Copyright (c) 2026 Greg Benz Photography LLC
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+@@ -28,6 +29,7 @@
+ #include "libheif/heif.h"
+ #include "libheif/heif_items.h"
+ #include "libheif/heif_properties.h"
++#include "test-config.h"
+ #include "test_utils.h"
+ #include <cstdint>
+ #include <vector>
+@@ -211,3 +213,52 @@ TEST_CASE("adding a property to a loaded context is refused") {
+   heif_context_free(read_ctx);
+   heif_deinit();
+ }
++
++
++TEST_CASE("item properties: read NCLX from a parsed colr property")
++{
++  heif_context* ctx = get_context_for_local_file(
++      tests_data_directory + "/../../examples/example.avif");
++  REQUIRE(ctx != nullptr);
++
++  heif_item_id item_id = 0;
++  REQUIRE(heif_context_get_primary_image_ID(ctx, &item_id).code == heif_error_Ok);
++
++  const auto colr_type = static_cast<heif_item_property_type>(heif_fourcc('c', 'o', 'l', 'r'));
++  heif_property_id property_id = 0;
++  REQUIRE(heif_item_get_properties_of_type(ctx, item_id, colr_type, &property_id, 1) == 1);
++
++  // Recognized properties are parsed into typed boxes and cannot be accessed through the
++  // existing Box_other-only raw-property getter.
++  size_t raw_size = 0;
++  REQUIRE(heif_item_get_property_raw_size(ctx, item_id, property_id, &raw_size).code ==
++          heif_error_Usage_error);
++
++  heif_color_profile_nclx* profile = nullptr;
++  REQUIRE(heif_item_get_property_nclx_color_profile(ctx, item_id, property_id,
++                                                    &profile).code == heif_error_Ok);
++  REQUIRE(profile != nullptr);
++  REQUIRE(profile->color_primaries == heif_color_primaries_unspecified);
++  REQUIRE(profile->transfer_characteristics == heif_transfer_characteristic_unspecified);
++  REQUIRE(profile->matrix_coefficients == heif_matrix_coefficients_ITU_R_BT_601_6);
++  REQUIRE(profile->full_range_flag);
++  heif_nclx_color_profile_free(profile);
++
++  heif_property_id non_colr_property_id = 0;
++  REQUIRE(heif_item_get_properties_of_type(ctx, item_id, heif_item_property_type_image_size,
++                                           &non_colr_property_id, 1) == 1);
++
++  profile = reinterpret_cast<heif_color_profile_nclx*>(1);
++  REQUIRE(heif_item_get_property_nclx_color_profile(ctx, item_id, non_colr_property_id,
++                                                    &profile).code == heif_error_Usage_error);
++  REQUIRE(profile == nullptr);
++
++  profile = reinterpret_cast<heif_color_profile_nclx*>(1);
++  heif_error out_of_range_error =
++      heif_item_get_property_nclx_color_profile(ctx, item_id, 999, &profile);
++  REQUIRE(out_of_range_error.code == heif_error_Usage_error);
++  REQUIRE(out_of_range_error.subcode == heif_suberror_Invalid_property);
++  REQUIRE(profile == nullptr);
++
++  heif_context_free(ctx);
++}

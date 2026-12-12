@@ -27,6 +27,7 @@
 #include "ultrahdr/avifultrahdr.h"
 #if defined(UHDR_ENABLE_HEIF)
 #include "libheif/heif.h"
+#include "../lib/src/heifgainmap.h"
 #endif
 
 namespace ultrahdr {
@@ -410,7 +411,7 @@ static bool encodeGainmapSideAlphaAvif(std::vector<uint8_t>& output) {
   options->output_nclx_profile = gainmap_profile.get();
   if (heif_encoder_set_lossy_quality(encoder.get(), 100).code != heif_error_Ok) return false;
   heif_image_handle* gainmap_handle_raw = nullptr;
-  if (heif_context_encode_gain_map_image(
+  if (ultrahdr::encode_heif_gainmap(
           context.get(), base_handle.get(), encoder.get(), gainmap.get(), options.get(),
           iso_metadata.data(), static_cast<int>(iso_metadata.size()), derived_profile.get(),
           &gainmap_handle_raw)
@@ -869,11 +870,14 @@ static bool setBackwardDirectionFlag(const uhdr_compressed_image_t* image,
       raw_base_handle, heif_image_handle_release);
   if (error.code != heif_error_Ok || base_handle == nullptr) return false;
 
-  const size_t metadata_size = heif_image_handle_get_gain_map_metadata_size(base_handle.get());
-  if (metadata_size <= 4) return false;
-  std::vector<uint8_t> metadata(metadata_size);
-  error = heif_image_handle_get_gain_map_metadata(base_handle.get(), metadata.data());
+  heif_item_id tmap_id = 0;
+  heif_image_handle* map = nullptr;
+  error = ultrahdr::find_heif_gainmap(context.get(), base_handle.get(), &map, &tmap_id);
   if (error.code != heif_error_Ok) return false;
+  heif_image_handle_release(map);
+  std::vector<uint8_t> metadata;
+  error = ultrahdr::get_heif_gainmap_metadata(context.get(), tmap_id, &metadata);
+  if (error.code != heif_error_Ok || metadata.size() <= 4) return false;
 
   modified_image.assign(static_cast<const uint8_t*>(image->data),
                         static_cast<const uint8_t*>(image->data) + image->data_sz);
@@ -955,7 +959,7 @@ TEST(UltraHdrRoutingTest, GainmapSideAlphaIsSupported) {
   ASSERT_NE(primary, nullptr);
 
   heif_image_handle* gainmap_raw = nullptr;
-  ASSERT_EQ(heif_image_handle_get_gain_map_image_handle(primary.get(), &gainmap_raw).code,
+  ASSERT_EQ(ultrahdr::find_heif_gainmap(context.get(), primary.get(), &gainmap_raw, nullptr).code,
             heif_error_Ok);
   HeifHandlePtr gainmap(gainmap_raw, heif_image_handle_release);
   ASSERT_NE(gainmap, nullptr);
@@ -1513,6 +1517,30 @@ TEST_F(UltraHdrApiTest, HeicCompressedIntentsUnsupported) {
 // AVIF Tests (API-0, API-1, and Unsupported APIs)
 // ============================================================================
 
+TEST_F(UltraHdrApiTest, AvifKeepsPreferredEncoderAndAomSsimTuning) {
+  const heif_encoder_descriptor* preferred = nullptr;
+  if (!heif_get_encoder_descriptors(heif_compression_AV1, nullptr, &preferred, 1)) {
+    GTEST_SKIP() << "No AV1 encoder";
+  }
+  HeifContextPtr ctx(heif_context_alloc(), heif_context_free);
+  ASSERT_NE(ctx, nullptr);
+  heif_encoder* raw = nullptr;
+  auto err = get_heif_gainmap_encoder(ctx.get(), heif_compression_AV1, &raw);
+  HeifEncoderPtr encoder(raw, heif_encoder_release);
+  ASSERT_EQ(err.code, heif_error_Ok);
+  ASSERT_NE(encoder, nullptr);
+  EXPECT_STREQ(heif_encoder_get_name(encoder.get()), heif_encoder_descriptor_get_name(preferred));
+  if (std::strcmp(heif_encoder_descriptor_get_id_name(preferred), "aom") != 0) return;
+
+  for (int quality : {90, 85}) {
+    ASSERT_EQ(heif_encoder_set_lossy_quality(encoder.get(), quality).code, heif_error_Ok);
+    char tune[32] = {};
+    ASSERT_EQ(heif_encoder_get_parameter_string(encoder.get(), "tune", tune, sizeof(tune)).code,
+              heif_error_Ok);
+    EXPECT_STREQ(tune, "ssim");
+  }
+}
+
 TEST_F(UltraHdrApiTest, AvifEncodeApi0AndDecode) {
   uhdr_codec_private_t* enc = uhdr_create_encoder();
   ASSERT_NE(enc, nullptr);
@@ -1583,6 +1611,41 @@ TEST_F(UltraHdrApiTest, AvifEncodeApi0AndDecode) {
   uhdr_release_encoder(enc);
 }
 
+// A reader choosing the first alternative should see the tone-mapped image;
+// ordinary readers should see the SDR primary without a separate gain-map image.
+static void expectAvifAlternatives(const uhdr_compressed_image_t* output) {
+  HeifContextPtr ctx(heif_context_alloc(), heif_context_free);
+  ASSERT_NE(ctx, nullptr);
+  ASSERT_EQ(heif_context_read_from_memory_without_copy(ctx.get(), output->data, output->data_sz,
+                                                       nullptr).code, heif_error_Ok);
+  heif_item_id primary = 0;
+  ASSERT_EQ(heif_context_get_primary_image_ID(ctx.get(), &primary).code, heif_error_Ok);
+  int count = 0;
+  heif_entity_group* groups = heif_context_get_entity_groups(ctx.get(), heif_entity_group_altr,
+                                                              primary, &count);
+  EXPECT_EQ(count, 1);
+  if (groups && count == 1) {
+    EXPECT_EQ(groups[0].num_entities, 2u);
+    if (groups[0].num_entities == 2) {
+      const heif_item_id tmap = groups[0].entities[0];
+      EXPECT_EQ(groups[0].entities[1], primary);
+      EXPECT_EQ(heif_item_get_item_type(ctx.get(), tmap), heif_fourcc('t', 'm', 'a', 'p'));
+      EXPECT_EQ(heif_item_is_item_hidden(ctx.get(), tmap), 0);
+      heif_item_id* refs = nullptr;
+      uint32_t type = 0;
+      const size_t n = heif_context_get_item_references(ctx.get(), tmap, 0, &type, &refs);
+      EXPECT_EQ(type, heif_fourcc('d', 'i', 'm', 'g'));
+      EXPECT_EQ(n, 2u);
+      if (n == 2) {
+        EXPECT_EQ(refs[0], primary);
+        EXPECT_EQ(heif_item_is_item_hidden(ctx.get(), refs[1]), 1);
+      }
+      heif_release_item_references(ctx.get(), &refs);
+    }
+  }
+  heif_entity_groups_release(groups, count);
+}
+
 TEST_F(UltraHdrApiTest, AvifEncodeApi1AndDecode) {
   uhdr_codec_private_t* enc = uhdr_create_encoder();
   ASSERT_NE(enc, nullptr);
@@ -1605,6 +1668,7 @@ TEST_F(UltraHdrApiTest, AvifEncodeApi1AndDecode) {
   uhdr_compressed_image_t* output = uhdr_get_encoded_stream(enc);
   ASSERT_NE(output, nullptr);
   ASSERT_GT(output->data_sz, 0u);
+  expectAvifAlternatives(output);
   EXPECT_EQ(getPrimaryImageTransfer(output), heif_transfer_characteristic_IEC_61966_2_1);
   EXPECT_EQ(is_uhdr_image(output->data, static_cast<int>(output->data_sz)), 1);
   expectSupportedHeifGainmap(output->data, output->data_sz,
@@ -1979,7 +2043,7 @@ TEST_P(OddMultichannelGainMapCodecTest, PreservesOddGainMapEdges) {
   heif_image_handle* base_handle = nullptr;
   ASSERT_EQ(heif_context_get_primary_image_handle(heif_ctx, &base_handle).code, heif_error_Ok);
   heif_image_handle* gainmap_handle = nullptr;
-  ASSERT_EQ(heif_image_handle_get_gain_map_image_handle(base_handle, &gainmap_handle).code,
+  ASSERT_EQ(ultrahdr::find_heif_gainmap(heif_ctx, base_handle, &gainmap_handle, nullptr).code,
             heif_error_Ok);
   EXPECT_EQ(heif_image_handle_get_width(gainmap_handle), static_cast<int>(gainmap_width));
   EXPECT_EQ(heif_image_handle_get_height(gainmap_handle), static_cast<int>(gainmap_height));

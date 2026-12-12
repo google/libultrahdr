@@ -1,0 +1,2 @@
+# Keep empty context lines readable by git apply on CRLF checkouts.
+/cmake/patches/libheif-*.patch text eol=lf
