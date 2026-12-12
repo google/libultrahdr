@@ -24,6 +24,7 @@
 
 #ifdef UHDR_ENABLE_HEIF
 #include "ultrahdr/heifultrahdr.h"
+#include "heifgainmap.h"
 #include "ultrahdr/avifultrahdr.h"
 #include "ultrahdr/gainmapmetadata.h"
 #if defined(UHDR_HAS_HEIF_ITEM_API)
@@ -765,18 +766,17 @@ bool inspect_heif_gainmap(const void* data, size_t size) {
   if (!heif_image_handle_is_primary_image(primary.get())) return false;
 
   heif_image_handle* gainmap_raw = nullptr;
-  if (heif_image_handle_get_gain_map_image_handle(primary.get(), &gainmap_raw).code !=
+  heif_item_id tmap_id = 0;
+  if (ultrahdr::find_heif_gainmap(context.get(), primary.get(), &gainmap_raw, &tmap_id).code !=
           heif_error_Ok ||
       gainmap_raw == nullptr) {
     return false;
   }
   std::unique_ptr<heif_image_handle, HeifHandleDeleter> gainmap(gainmap_raw);
 
-  const size_t metadata_size = heif_image_handle_get_gain_map_metadata_size(primary.get());
-  if (metadata_size == 0 || metadata_size > kMaxProbeMetadataSize) return false;
-  std::vector<uint8_t> metadata_bytes(metadata_size);
-  if (heif_image_handle_get_gain_map_metadata(primary.get(), metadata_bytes.data()).code !=
-      heif_error_Ok) {
+  std::vector<uint8_t> metadata_bytes;
+  if (ultrahdr::get_heif_gainmap_metadata(context.get(), tmap_id, &metadata_bytes,
+                                          kMaxProbeMetadataSize).code != heif_error_Ok) {
     return false;
   }
   ultrahdr::uhdr_gainmap_metadata_frac metadata_fraction;
@@ -2064,25 +2064,25 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
                        handle->m_img_ht);
             }
 
+            heif_item_id tmap_id = 0;
             struct heif_image_handle* gainmap_handle = nullptr;
             if (status.error_code == UHDR_CODEC_OK) {
-              err = heif_image_handle_get_gain_map_image_handle(base_handle, &gainmap_handle);
+              err = ultrahdr::find_heif_gainmap(ctx, base_handle, &gainmap_handle, &tmap_id);
             }
             if (err.code == heif_error_Ok && gainmap_handle != nullptr) {
               handle->m_gainmap_wd = heif_image_handle_get_width(gainmap_handle);
               handle->m_gainmap_ht = heif_image_handle_get_height(gainmap_handle);
               handle->m_gainmap_num_comp = 1;
 
-              size_t meta_len = heif_image_handle_get_gain_map_metadata_size(base_handle);
               if (!is_supported_heif_dimensions(gainmap_handle)) {
                 status.error_code = UHDR_CODEC_ERROR;
                 status.has_detail = 1;
                 snprintf(status.detail, sizeof status.detail,
                          "unsupported gain map image dimensions %dx%d", handle->m_gainmap_wd,
                          handle->m_gainmap_ht);
-              } else if (meta_len > 0) {
-                std::vector<uint8_t> meta(meta_len);
-                err = heif_image_handle_get_gain_map_metadata(base_handle, meta.data());
+              } else {
+                std::vector<uint8_t> meta;
+                err = ultrahdr::get_heif_gainmap_metadata(ctx, tmap_id, &meta);
                 if (err.code != heif_error_Ok) {
                   status.error_code = UHDR_CODEC_ERROR;
                   status.has_detail = 1;
@@ -2110,10 +2110,6 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
                     handle->m_metadata.use_base_cg = metadata.use_base_cg;
                   }
                 }
-              } else {
-                status.error_code = UHDR_CODEC_INVALID_PARAM;
-                status.has_detail = 1;
-                snprintf(status.detail, sizeof status.detail, "gain map metadata is empty");
               }
               heif_image_handle_release(gainmap_handle);
             }

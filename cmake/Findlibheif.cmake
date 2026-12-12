@@ -13,7 +13,6 @@
 #   LIBHEIF_INCLUDE_DIRS      - Include directories for libheif
 #   LIBHEIF_LIBRARIES         - Libraries needed to link against libheif
 
-include(CheckCXXSymbolExists)
 include(CheckCXXSourceCompiles)
 include(FindPackageHandleStandardArgs)
 
@@ -84,6 +83,7 @@ endif()
 if(LIBHEIF_TARGET)
   get_target_property(LIBHEIF_INCLUDES ${LIBHEIF_TARGET} INTERFACE_INCLUDE_DIRECTORIES)
   get_target_property(LIBHEIF_DEFS ${LIBHEIF_TARGET} INTERFACE_COMPILE_DEFINITIONS)
+  set(LIBHEIF_INCLUDE_DIRS ${LIBHEIF_INCLUDES})
   
   set(CMAKE_REQUIRED_INCLUDES "")
   if(LIBHEIF_INCLUDES)
@@ -102,11 +102,20 @@ if(LIBHEIF_TARGET)
   set(_saved_try_compile_target_type ${CMAKE_TRY_COMPILE_TARGET_TYPE})
   set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 
-  check_cxx_symbol_exists(
-    heif_image_handle_get_gain_map_image_handle
-    "libheif/heif.h"
-    LIBHEIF_HAS_GAIN_MAP
+  check_cxx_source_compiles(
+    [=[
+#include <libheif/heif_items.h>
+#include <libheif/heif_entity_groups.h>
+#include <libheif/heif_properties.h>
+int main() {
+  (void)&heif_item_set_item_hidden;
+  (void)&heif_context_add_alternative_entity_group;
+  (void)&heif_item_get_property_nclx_color_profile;
+}
+]=]
+    LIBHEIF_HAS_GENERIC_GAIN_MAP_API
   )
+  set(LIBHEIF_HAS_GAIN_MAP ${LIBHEIF_HAS_GENERIC_GAIN_MAP_API})
   check_cxx_source_compiles(
     [=[
 #include "libheif/heif.h"
