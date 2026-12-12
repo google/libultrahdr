@@ -9,7 +9,9 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <iterator>
 
 #include "ultrahdr/ultrahdrcommon.h"
 #include "ultrahdr/jpegr.h"
@@ -105,17 +107,43 @@ uhdr_error_info_t Write(uhdr_compressed_image_t* destination, const void* source
   return g_no_error;
 }
 
-// Extremely simple XML Handler - just searches for interesting elements
 class XMPXmlHandler : public XmlHandler {
+  // A single Real or a one-item sequence applies to all three channels.
+  struct ChannelValues {
+    std::array<string, 3> values;
+    int count = 0;
+    bool sequence = false;
+
+    bool present() const { return sequence || count != 0; }
+
+    bool read(float (&out)[3], bool logarithmic) const {
+      if (count != 1 && count != 3) return false;
+      int i = 0;
+      for (float& channel : out) {
+        stringstream ss(values[i++]);
+        float value;
+        if (!(ss >> value) || !(ss >> ws).eof()) return false;
+        channel = logarithmic ? exp2(value) : value;
+        if (count == 1) {
+          std::fill(std::begin(out), std::end(out), channel);
+          break;
+        }
+      }
+      return true;
+    }
+
+    bool readOrDefault(float (&out)[3], bool logarithmic, float fallback) const {
+      if (present()) return read(out, logarithmic);
+      std::fill(std::begin(out), std::end(out), fallback);
+      return true;
+    }
+  };
+
  public:
   XMPXmlHandler() : XmlHandler() {
     state = NotStrarted;
     versionFound = false;
-    minContentBoostFound = false;
     maxContentBoostFound = false;
-    gammaFound = false;
-    offsetSdrFound = false;
-    offsetHdrFound = false;
     hdrCapacityMinFound = false;
     hdrCapacityMaxFound = false;
     baseRenditionIsHdrFound = false;
@@ -127,19 +155,30 @@ class XMPXmlHandler : public XmlHandler {
   virtual DataMatchResult StartElement(const XmlTokenContext& context) {
     string val;
     if (context.BuildTokenValue(&val)) {
-      if (!val.compare(containerName)) {
-        state = Started;
-      } else if (state == Started) {
+      if (state != Started) {
+        if (val == containerName) state = Started;
+      } else if (++depth == 1) {
+        // Only direct children of rdf:Description can supply gain map properties.
+        current = channelProperty(val);
+        if (current) {
+          if (current->present()) invalid = true;
+          current->count = 1;
+        }
         if (val.find(kAppleMapVersion) != string::npos) {
           lastElementName = kAppleMapVersion;
         } else if (val.find(kAppleMapHeadroom) != string::npos) {
           lastElementName = kAppleMapHeadroom;
-        } else {
-          lastElementName = "Unknown";
         }
-      } else {
-        if (state != Done) {
-          state = NotStrarted;
+      } else if (current && !invalid) {
+        if (depth == 2 && val == "rdf:Seq" && !current->sequence &&
+            current->values[0].find_first_not_of(" \t\r\n") == string::npos) {
+          current->sequence = true;
+          current->values[0].clear();
+          current->count = 0;
+        } else if (depth == 3 && val == "rdf:li" && current->count < 3) {
+          ++current->count;
+        } else {
+          invalid = true;
         }
       }
     }
@@ -148,11 +187,33 @@ class XMPXmlHandler : public XmlHandler {
 
   virtual DataMatchResult FinishElement(const XmlTokenContext& context) {
     if (state == Started) {
-      if (lastElementName.empty()) {
+      if (current && !invalid) {
+        string name;
+        if (!context.BuildTokenValue(&name) || (depth == 1 && channelProperty(name) != current) ||
+            (depth == 2 && name != "rdf:Seq") || (depth == 3 && name != "rdf:li")) {
+          invalid = true;
+        }
+      }
+      if (depth == 0) {
         state = Done;
-        lastAttributeName = "";
+        lastAttributeName.clear();
+      } else if (--depth == 0) {
+        current = nullptr;
+        lastElementName.clear();
+      }
+    }
+    return context.GetResult();
+  }
+
+  virtual DataMatchResult Cdata(const XmlTokenContext& context) {
+    if (current && !invalid) {
+      // XmlCdataRule includes the closing delimiter in the token.
+      string val;
+      if (context.BuildTokenValue(&val) && val.size() >= 3) {
+        val.resize(val.size() - 3);
+        appendChannelText(val);
       } else {
-        lastElementName = "";
+        invalid = true;
       }
     }
     return context.GetResult();
@@ -160,7 +221,9 @@ class XMPXmlHandler : public XmlHandler {
 
   virtual DataMatchResult ElementContent(const XmlTokenContext& context) {
     string val;
-    if (state == Started && !lastElementName.empty()) {
+    if (current && !invalid && context.BuildTokenValue(&val)) {
+      appendChannelText(val);
+    } else if (depth == 1 && !lastElementName.empty()) {
       if (context.BuildTokenValue(&val)) {
         if (!lastElementName.compare(kAppleMapVersion)) {
           versionStr = val;
@@ -176,57 +239,21 @@ class XMPXmlHandler : public XmlHandler {
   }
 
   virtual DataMatchResult AttributeName(const XmlTokenContext& context) {
-    string val;
-    if (state == Started) {
-      if (context.BuildTokenValue(&val)) {
-        if (!val.compare(versionAttrName)) {
-          lastAttributeName = versionAttrName;
-        } else if (!val.compare(maxContentBoostAttrName)) {
-          lastAttributeName = maxContentBoostAttrName;
-        } else if (!val.compare(minContentBoostAttrName)) {
-          lastAttributeName = minContentBoostAttrName;
-        } else if (!val.compare(gammaAttrName)) {
-          lastAttributeName = gammaAttrName;
-        } else if (!val.compare(offsetSdrAttrName)) {
-          lastAttributeName = offsetSdrAttrName;
-        } else if (!val.compare(offsetHdrAttrName)) {
-          lastAttributeName = offsetHdrAttrName;
-        } else if (!val.compare(hdrCapacityMinAttrName)) {
-          lastAttributeName = hdrCapacityMinAttrName;
-        } else if (!val.compare(hdrCapacityMaxAttrName)) {
-          lastAttributeName = hdrCapacityMaxAttrName;
-        } else if (!val.compare(baseRenditionIsHdrAttrName)) {
-          lastAttributeName = baseRenditionIsHdrAttrName;
-        } else {
-          lastAttributeName = "";
-        }
-      }
-    }
+    if (state == Started && depth == 0) context.BuildTokenValue(&lastAttributeName);
     return context.GetResult();
   }
 
   virtual DataMatchResult AttributeValue(const XmlTokenContext& context) {
     string val;
-    if (state == Started) {
+    if (state == Started && depth == 0) {
       if (context.BuildTokenValue(&val, true)) {
-        if (!lastAttributeName.compare(versionAttrName)) {
+        if (auto* property = channelProperty(lastAttributeName)) {
+          if (property->present()) invalid = true;
+          property->values[0] = val;
+          property->count = 1;
+        } else if (!lastAttributeName.compare(versionAttrName)) {
           versionStr = val;
           versionFound = true;
-        } else if (!lastAttributeName.compare(maxContentBoostAttrName)) {
-          maxContentBoostStr = val;
-          maxContentBoostFound = true;
-        } else if (!lastAttributeName.compare(minContentBoostAttrName)) {
-          minContentBoostStr = val;
-          minContentBoostFound = true;
-        } else if (!lastAttributeName.compare(gammaAttrName)) {
-          gammaStr = val;
-          gammaFound = true;
-        } else if (!lastAttributeName.compare(offsetSdrAttrName)) {
-          offsetSdrStr = val;
-          offsetSdrFound = true;
-        } else if (!lastAttributeName.compare(offsetHdrAttrName)) {
-          offsetHdrStr = val;
-          offsetHdrFound = true;
         } else if (!lastAttributeName.compare(hdrCapacityMinAttrName)) {
           hdrCapacityMinStr = val;
           hdrCapacityMinFound = true;
@@ -268,68 +295,28 @@ class XMPXmlHandler : public XmlHandler {
     }
   }
 
-  bool getMinContentBoost(float* min_content_boost, bool* present) {
-    if (state == Done) {
-      *present = minContentBoostFound;
-      stringstream ss(minContentBoostStr);
-      float val;
-      if (ss >> val) {
-        *min_content_boost = exp2(val);
-        return true;
-      } else {
-        return false;
-      }
-    } else {
-      return false;
+  uhdr_error_info_t readChannelProperties(uhdr_gainmap_metadata_ext_t* metadata) const {
+    auto error = [](const string& name) {
+      uhdr_error_info_t status = g_no_error;
+      status.error_code = UHDR_CODEC_ERROR;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail, "xml parse error, missing or invalid %s",
+               name.c_str());
+      return status;
+    };
+    if (invalid) return error("gain map property");
+    if (!maxBoost.read(metadata->max_content_boost, true)) return error(maxContentBoostAttrName);
+    if (!minBoost.readOrDefault(metadata->min_content_boost, true, 1.0f)) {
+      return error(minContentBoostAttrName);
     }
-  }
-
-  bool getGamma(float* gamma, bool* present) {
-    if (state == Done) {
-      *present = gammaFound;
-      stringstream ss(gammaStr);
-      float val;
-      if (ss >> val) {
-        *gamma = val;
-        return true;
-      } else {
-        return false;
-      }
-    } else {
-      return false;
+    if (!gamma.readOrDefault(metadata->gamma, false, 1.0f)) return error(gammaAttrName);
+    if (!offsetSdr.readOrDefault(metadata->offset_sdr, false, 1.0f / 64)) {
+      return error(offsetSdrAttrName);
     }
-  }
-
-  bool getOffsetSdr(float* offset_sdr, bool* present) {
-    if (state == Done) {
-      *present = offsetSdrFound;
-      stringstream ss(offsetSdrStr);
-      float val;
-      if (ss >> val) {
-        *offset_sdr = val;
-        return true;
-      } else {
-        return false;
-      }
-    } else {
-      return false;
+    if (!offsetHdr.readOrDefault(metadata->offset_hdr, false, 1.0f / 64)) {
+      return error(offsetHdrAttrName);
     }
-  }
-
-  bool getOffsetHdr(float* offset_hdr, bool* present) {
-    if (state == Done) {
-      *present = offsetHdrFound;
-      stringstream ss(offsetHdrStr);
-      float val;
-      if (ss >> val) {
-        *offset_hdr = val;
-        return true;
-      } else {
-        return false;
-      }
-    } else {
-      return false;
-    }
+    return g_no_error;
   }
 
   bool getHdrCapacityMin(float* hdr_capacity_min, bool* present) {
@@ -384,6 +371,30 @@ class XMPXmlHandler : public XmlHandler {
   bool getIsApple() const { return isApple; }
 
  private:
+  void appendChannelText(const string& val) {
+    if (!current->sequence) {
+      current->values[0] += val;
+    } else if (depth == 3) {
+      current->values[current->count - 1] += val;
+    } else if (val.find_first_not_of(" \t\r\n") != string::npos) {
+      invalid = true;
+    }
+  }
+
+  ChannelValues* channelProperty(const string& name) {
+    if (name == maxContentBoostAttrName) return &maxBoost;
+    if (name == minContentBoostAttrName) return &minBoost;
+    if (name == gammaAttrName) return &gamma;
+    if (name == offsetSdrAttrName) return &offsetSdr;
+    if (name == offsetHdrAttrName) return &offsetHdr;
+    return nullptr;
+  }
+
+  ChannelValues maxBoost, minBoost, gamma, offsetSdr, offsetHdr;
+  ChannelValues* current = nullptr;
+  int depth = 0;  // Relative to rdf:Description.
+  bool invalid = false;
+
   static const string containerName;
 
   static const string versionAttrName;
@@ -393,17 +404,9 @@ class XMPXmlHandler : public XmlHandler {
   string maxContentBoostStr;
   bool maxContentBoostFound;
   static const string minContentBoostAttrName;
-  string minContentBoostStr;
-  bool minContentBoostFound;
   static const string gammaAttrName;
-  string gammaStr;
-  bool gammaFound;
   static const string offsetSdrAttrName;
-  string offsetSdrStr;
-  bool offsetSdrFound;
   static const string offsetHdrAttrName;
-  string offsetHdrStr;
-  bool offsetHdrFound;
   static const string hdrCapacityMinAttrName;
   string hdrCapacityMinStr;
   bool hdrCapacityMinFound;
@@ -785,14 +788,7 @@ uhdr_error_info_t getMetadataFromXMP(uint8_t* xmp_data, size_t xmp_size, uint8_t
              kMapVersion.c_str());
     return status;
   }
-  if (!handler.getMaxContentBoost(&metadata->max_content_boost[0], &present) || !present) {
-    uhdr_error_info_t status;
-    status.error_code = UHDR_CODEC_ERROR;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail, "xml parse error, could not find attribute %s",
-             kMapGainMapMax.c_str());
-    return status;
-  }
+  UHDR_ERR_CHECK(handler.readChannelProperties(metadata));
   if (!handler.getHdrCapacityMax(&metadata->hdr_capacity_max, &present) || !present) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_ERROR;
@@ -800,50 +796,6 @@ uhdr_error_info_t getMetadataFromXMP(uint8_t* xmp_data, size_t xmp_size, uint8_t
     snprintf(status.detail, sizeof status.detail, "xml parse error, could not find attribute %s",
              kMapHDRCapacityMax.c_str());
     return status;
-  }
-  if (!handler.getMinContentBoost(&metadata->min_content_boost[0], &present)) {
-    if (present) {
-      uhdr_error_info_t status;
-      status.error_code = UHDR_CODEC_ERROR;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail, "xml parse error, unable to parse attribute %s",
-               kMapGainMapMin.c_str());
-      return status;
-    }
-    metadata->min_content_boost[0] = 1.0f;
-  }
-  if (!handler.getGamma(&metadata->gamma[0], &present)) {
-    if (present) {
-      uhdr_error_info_t status;
-      status.error_code = UHDR_CODEC_ERROR;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail, "xml parse error, unable to parse attribute %s",
-               kMapGamma.c_str());
-      return status;
-    }
-    metadata->gamma[0] = 1.0f;
-  }
-  if (!handler.getOffsetSdr(&metadata->offset_sdr[0], &present)) {
-    if (present) {
-      uhdr_error_info_t status;
-      status.error_code = UHDR_CODEC_ERROR;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail, "xml parse error, unable to parse attribute %s",
-               kMapOffsetSdr.c_str());
-      return status;
-    }
-    metadata->offset_sdr[0] = 1.0f / 64.0f;
-  }
-  if (!handler.getOffsetHdr(&metadata->offset_hdr[0], &present)) {
-    if (present) {
-      uhdr_error_info_t status;
-      status.error_code = UHDR_CODEC_ERROR;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail, "xml parse error, unable to parse attribute %s",
-               kMapOffsetHdr.c_str());
-      return status;
-    }
-    metadata->offset_hdr[0] = 1.0f / 64.0f;
   }
   if (!handler.getHdrCapacityMin(&metadata->hdr_capacity_min, &present)) {
     if (present) {
@@ -877,11 +829,6 @@ uhdr_error_info_t getMetadataFromXMP(uint8_t* xmp_data, size_t xmp_size, uint8_t
     return status;
   }
   metadata->use_base_cg = true;
-  std::fill_n(metadata->min_content_boost + 1, 2, metadata->min_content_boost[0]);
-  std::fill_n(metadata->max_content_boost + 1, 2, metadata->max_content_boost[0]);
-  std::fill_n(metadata->gamma + 1, 2, metadata->gamma[0]);
-  std::fill_n(metadata->offset_hdr + 1, 2, metadata->offset_hdr[0]);
-  std::fill_n(metadata->offset_sdr + 1, 2, metadata->offset_sdr[0]);
 
   return uhdr_validate_gainmap_metadata_descriptor(metadata);
 }
