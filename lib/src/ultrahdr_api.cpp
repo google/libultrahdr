@@ -9,6 +9,8 @@
  */
 
 #include <algorithm>
+#include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -838,6 +840,309 @@ int inspect_gainmap_image_for_c_api(const void* data, size_t size) {
 #endif
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
+uhdr_error_info_t makeApiError(uhdr_codec_err_t code, const char* fmt, ...) {
+  uhdr_error_info_t status{};
+  status.error_code = code;
+  status.has_detail = 1;
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(status.detail, sizeof status.detail, fmt, args);
+  va_end(args);
+  return status;
+}
+
+uhdr_error_info_t makeEncoderSailedError() {
+  return makeApiError(UHDR_CODEC_INVALID_OPERATION,
+                      "An earlier call to uhdr_encode() has switched the context from configurable "
+                      "state to end state. The context is no longer configurable. To reuse, call "
+                      "reset()");
+}
+
+bool buffersOverlap(const void* a, size_t a_sz, const void* b, size_t b_sz) {
+  if (a == nullptr || b == nullptr || a_sz == 0 || b_sz == 0) return false;
+  const uintptr_t a_start = reinterpret_cast<uintptr_t>(a);
+  const uintptr_t b_start = reinterpret_cast<uintptr_t>(b);
+  const uintptr_t a_end = (a_start <= UINTPTR_MAX - a_sz) ? (a_start + a_sz) : UINTPTR_MAX;
+  const uintptr_t b_end = (b_start <= UINTPTR_MAX - b_sz) ? (b_start + b_sz) : UINTPTR_MAX;
+  return a_start < b_end && b_start < a_end;
+}
+
+bool planeOverlaps(const void* plane, size_t width_samples, size_t stride, size_t rows,
+                   size_t sample_bytes, const void* buf, size_t buf_sz) {
+  if (plane == nullptr || width_samples == 0 || rows == 0 || sample_bytes == 0) return false;
+  const size_t max_elements = SIZE_MAX / sample_bytes;
+  size_t bytes = SIZE_MAX;
+  if (rows == 1) {
+    if (width_samples <= max_elements) {
+      bytes = width_samples * sample_bytes;
+    }
+  } else if (stride <= max_elements / (rows - 1)) {
+    const size_t prev_rows_elements = (rows - 1) * stride;
+    if (width_samples <= max_elements - prev_rows_elements) {
+      bytes = (prev_rows_elements + width_samples) * sample_bytes;
+    }
+  }
+  return buffersOverlap(plane, bytes, buf, buf_sz);
+}
+
+bool rawImageOverlapsBuffer(const uhdr_raw_image_t* img, const void* buf, size_t buf_sz) {
+  if (img == nullptr || buf == nullptr || buf_sz == 0) return false;
+  const size_t w = img->w;
+  const size_t h = img->h;
+  const size_t chroma_w = w / 2 + w % 2;
+  const size_t chroma_h = h / 2 + h % 2;
+  switch (img->fmt) {
+    case UHDR_IMG_FMT_24bppYCbCrP010:
+      return planeOverlaps(img->planes[UHDR_PLANE_Y], w, img->stride[UHDR_PLANE_Y], h, 2, buf,
+                           buf_sz) ||
+             planeOverlaps(img->planes[UHDR_PLANE_UV], 2 * chroma_w, img->stride[UHDR_PLANE_UV],
+                           chroma_h, 2, buf, buf_sz);
+    case UHDR_IMG_FMT_12bppYCbCr420:
+      return planeOverlaps(img->planes[UHDR_PLANE_Y], w, img->stride[UHDR_PLANE_Y], h, 1, buf,
+                           buf_sz) ||
+             planeOverlaps(img->planes[UHDR_PLANE_U], chroma_w, img->stride[UHDR_PLANE_U], chroma_h,
+                           1, buf, buf_sz) ||
+             planeOverlaps(img->planes[UHDR_PLANE_V], chroma_w, img->stride[UHDR_PLANE_V], chroma_h,
+                           1, buf, buf_sz);
+    case UHDR_IMG_FMT_32bppRGBA1010102:
+    case UHDR_IMG_FMT_32bppRGBA8888:
+      return planeOverlaps(img->planes[UHDR_PLANE_PACKED], w, img->stride[UHDR_PLANE_PACKED], h, 4,
+                           buf, buf_sz);
+    case UHDR_IMG_FMT_64bppRGBAHalfFloat:
+      return planeOverlaps(img->planes[UHDR_PLANE_PACKED], w, img->stride[UHDR_PLANE_PACKED], h, 8,
+                           buf, buf_sz);
+    default:
+      return false;
+  }
+}
+
+bool externalOutputOverlapsInputs(const uhdr_encoder_private* handle) {
+  if (handle->m_external_output_data == nullptr || handle->m_external_output_capacity == 0) {
+    return false;
+  }
+  const void* out = handle->m_external_output_data;
+  const size_t cap = handle->m_external_output_capacity;
+  for (const auto& kv : handle->m_compressed_images) {
+    if (kv.second != nullptr && buffersOverlap(kv.second->data, kv.second->data_sz, out, cap)) {
+      return true;
+    }
+  }
+  for (const auto& kv : handle->m_raw_images) {
+    if (rawImageOverlapsBuffer(kv.second.get(), out, cap)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+uhdr_error_info_t validate_enc_raw_image(uhdr_codec_private_t* enc, const uhdr_raw_image_t* img,
+                                         uhdr_img_label_t intent) {
+  uhdr_encoder_private* handle = dynamic_cast<uhdr_encoder_private*>(enc);
+  if (handle == nullptr) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM, "received nullptr for uhdr codec instance");
+  }
+  if (img == nullptr) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM, "received nullptr for raw image handle");
+  }
+  if (intent != UHDR_HDR_IMG && intent != UHDR_SDR_IMG) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                        "invalid intent %d, expects one of {UHDR_HDR_IMG, UHDR_SDR_IMG}", intent);
+  }
+  if (intent == UHDR_HDR_IMG &&
+      (img->fmt != UHDR_IMG_FMT_24bppYCbCrP010 && img->fmt != UHDR_IMG_FMT_32bppRGBA1010102 &&
+       img->fmt != UHDR_IMG_FMT_64bppRGBAHalfFloat)) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                        "unsupported input pixel format for hdr intent %d, expects one of "
+                        "{UHDR_IMG_FMT_24bppYCbCrP010, UHDR_IMG_FMT_32bppRGBA1010102, "
+                        "UHDR_IMG_FMT_64bppRGBAHalfFloat}",
+                        img->fmt);
+  }
+  if (intent == UHDR_SDR_IMG &&
+      (img->fmt != UHDR_IMG_FMT_12bppYCbCr420 && img->fmt != UHDR_IMG_FMT_32bppRGBA8888)) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                        "unsupported input pixel format for sdr intent %d, expects one of "
+                        "{UHDR_IMG_FMT_12bppYCbCr420, UHDR_IMG_FMT_32bppRGBA8888}",
+                        img->fmt);
+  }
+  if (img->cg != UHDR_CG_BT_2100 && img->cg != UHDR_CG_DISPLAY_P3 && img->cg != UHDR_CG_BT_709) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                        "invalid input color gamut %d, expects one of {UHDR_CG_BT_2100, "
+                        "UHDR_CG_DISPLAY_P3, UHDR_CG_BT_709}",
+                        img->cg);
+  }
+  if (intent == UHDR_SDR_IMG && img->ct != UHDR_CT_SRGB) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                        "invalid input color transfer for sdr intent image %d, expects "
+                        "UHDR_CT_SRGB",
+                        img->ct);
+  }
+  if (intent == UHDR_HDR_IMG && img->fmt == UHDR_IMG_FMT_64bppRGBAHalfFloat &&
+      img->ct != UHDR_CT_LINEAR) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                        "invalid input color transfer for hdr intent image %d with format "
+                        "UHDR_IMG_FMT_64bppRGBAHalfFloat, expects one of {UHDR_CT_LINEAR}",
+                        img->ct);
+  }
+  if (intent == UHDR_HDR_IMG && img->fmt != UHDR_IMG_FMT_64bppRGBAHalfFloat &&
+      (img->ct != UHDR_CT_HLG && img->ct != UHDR_CT_PQ)) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                        "invalid input color transfer for hdr intent image %d with format %d, "
+                        "expects one of {UHDR_CT_HLG, UHDR_CT_PQ}",
+                        img->fmt, img->ct);
+  }
+  if ((img->w % 2 != 0 || img->h % 2 != 0) &&
+      (img->fmt == UHDR_IMG_FMT_12bppYCbCr420 || img->fmt == UHDR_IMG_FMT_24bppYCbCrP010)) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                        "image dimensions cannot be odd for formats {UHDR_IMG_FMT_12bppYCbCr420, "
+                        "UHDR_IMG_FMT_24bppYCbCrP010}, received image dimensions %dx%d",
+                        img->w, img->h);
+  }
+  if ((int)img->w < ultrahdr::kMinWidth || (int)img->h < ultrahdr::kMinHeight) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                        "image dimensions cannot be less than %dx%d, received image dimensions "
+                        "%dx%d",
+                        ultrahdr::kMinWidth, ultrahdr::kMinHeight, img->w, img->h);
+  }
+  if ((int)img->w > ultrahdr::kMaxWidth || (int)img->h > ultrahdr::kMaxHeight) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                        "image dimensions cannot be larger than %dx%d, received image dimensions "
+                        "%dx%d",
+                        ultrahdr::kMaxWidth, ultrahdr::kMaxHeight, img->w, img->h);
+  }
+  if (img->fmt == UHDR_IMG_FMT_24bppYCbCrP010) {
+    if (img->planes[UHDR_PLANE_Y] == nullptr || img->planes[UHDR_PLANE_UV] == nullptr) {
+      return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                          "received nullptr for data field(s), luma ptr %p, chroma_uv ptr %p",
+                          img->planes[UHDR_PLANE_Y], img->planes[UHDR_PLANE_UV]);
+    }
+    if (img->stride[UHDR_PLANE_Y] < img->w) {
+      return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                          "luma stride must not be smaller than width, stride=%d, width=%d",
+                          img->stride[UHDR_PLANE_Y], img->w);
+    }
+    if (img->stride[UHDR_PLANE_UV] < img->w) {
+      return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                          "chroma_uv stride must not be smaller than width, stride=%d, width=%d",
+                          img->stride[UHDR_PLANE_UV], img->w);
+    }
+    if (img->range != UHDR_CR_FULL_RANGE && img->range != UHDR_CR_LIMITED_RANGE) {
+      return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                          "invalid range, expects one of {UHDR_CR_FULL_RANGE, "
+                          "UHDR_CR_LIMITED_RANGE}");
+    }
+  } else if (img->fmt == UHDR_IMG_FMT_12bppYCbCr420) {
+    if (img->planes[UHDR_PLANE_Y] == nullptr || img->planes[UHDR_PLANE_U] == nullptr ||
+        img->planes[UHDR_PLANE_V] == nullptr) {
+      return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                          "received nullptr for data field(s) luma ptr %p, chroma_u ptr %p, "
+                          "chroma_v ptr %p",
+                          img->planes[UHDR_PLANE_Y], img->planes[UHDR_PLANE_U],
+                          img->planes[UHDR_PLANE_V]);
+    }
+    if (img->stride[UHDR_PLANE_Y] < img->w) {
+      return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                          "luma stride must not be smaller than width, stride=%d, width=%d",
+                          img->stride[UHDR_PLANE_Y], img->w);
+    }
+    if (img->stride[UHDR_PLANE_U] < img->w / 2) {
+      return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                          "chroma_u stride must not be smaller than width / 2, stride=%d, width=%d",
+                          img->stride[UHDR_PLANE_U], img->w);
+    }
+    if (img->stride[UHDR_PLANE_V] < img->w / 2) {
+      return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                          "chroma_v stride must not be smaller than width / 2, stride=%d, width=%d",
+                          img->stride[UHDR_PLANE_V], img->w);
+    }
+    if (img->range != UHDR_CR_FULL_RANGE) {
+      return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                          "invalid range, expects one of {UHDR_CR_FULL_RANGE}");
+    }
+  } else {
+    if (img->planes[UHDR_PLANE_PACKED] == nullptr) {
+      return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                          "received nullptr for data field(s) rgb plane packed ptr %p",
+                          img->planes[UHDR_PLANE_PACKED]);
+    }
+    if (img->stride[UHDR_PLANE_PACKED] < img->w) {
+      return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                          "rgb planar stride must not be smaller than width, stride=%d, width=%d",
+                          img->stride[UHDR_PLANE_PACKED], img->w);
+    }
+    if (img->range != UHDR_CR_FULL_RANGE) {
+      return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                          "invalid range, expects one of {UHDR_CR_FULL_RANGE}");
+    }
+  }
+
+  const uhdr_img_label_t peer_intent = (intent == UHDR_HDR_IMG) ? UHDR_SDR_IMG : UHDR_HDR_IMG;
+  auto peer_it = handle->m_raw_images.find(peer_intent);
+  if (peer_it != handle->m_raw_images.end() &&
+      (img->w != peer_it->second->w || img->h != peer_it->second->h)) {
+    return makeApiError(
+        UHDR_CODEC_INVALID_PARAM, "image resolutions mismatch: %s intent: %dx%d, %s intent: %dx%d",
+        intent == UHDR_HDR_IMG ? "hdr" : "sdr", img->w, img->h,
+        peer_intent == UHDR_HDR_IMG ? "hdr" : "sdr", peer_it->second->w, peer_it->second->h);
+  }
+  if (handle->m_sailed) {
+    return makeEncoderSailedError();
+  }
+  return g_no_error;
+}
+
+uhdr_error_info_t validate_enc_compressed_img_descriptor(uhdr_codec_private_t* enc,
+                                                         const uhdr_compressed_image_t* img,
+                                                         bool require_jpeg_soi) {
+  uhdr_encoder_private* handle = dynamic_cast<uhdr_encoder_private*>(enc);
+  if (handle == nullptr) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM, "received nullptr for uhdr codec instance");
+  }
+  if (img == nullptr) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM, "received nullptr for compressed image handle");
+  }
+  if (img->data == nullptr) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                        "received nullptr for compressed img->data field");
+  }
+  if (img->capacity < img->data_sz) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM, "img->capacity %zu is less than img->data_sz %zu",
+                        img->capacity, img->data_sz);
+  }
+  if (require_jpeg_soi) {
+    if (img->data_sz < 2) {
+      return makeApiError(UHDR_CODEC_INVALID_PARAM,
+                          "compressed image size %zu is too small to be a valid jpeg bitstream",
+                          img->data_sz);
+    }
+    const uint8_t* bytes = static_cast<const uint8_t*>(img->data);
+    if (bytes[0] != 0xFF || bytes[1] != 0xD8) {
+      return makeApiError(
+          UHDR_CODEC_INVALID_PARAM,
+          "external compressed image does not begin with a JPEG SOI marker (0xFF 0xD8)");
+    }
+  }
+  if (handle->m_sailed) {
+    return makeEncoderSailedError();
+  }
+  return g_no_error;
+}
+
+uhdr_error_info_t validate_and_set_external_compressed_img(uhdr_codec_private_t* enc,
+                                                           const uhdr_compressed_image_t* img,
+                                                           uhdr_img_label_t intent) {
+  uhdr_error_info_t status =
+      validate_enc_compressed_img_descriptor(enc, img, /*require_jpeg_soi=*/true);
+  if (status.error_code != UHDR_CODEC_OK) return status;
+
+  uhdr_encoder_private* handle = dynamic_cast<uhdr_encoder_private*>(enc);
+  auto entry = std::make_unique<ultrahdr::uhdr_compressed_image_ext_t>(*img);
+  handle->m_compressed_images.insert_or_assign(intent, std::move(entry));
+  return g_no_error;
+}
+
 }  // namespace
 
 uhdr_codec_private::~uhdr_codec_private() {
@@ -848,38 +1153,11 @@ uhdr_codec_private::~uhdr_codec_private() {
 uhdr_error_info_t uhdr_enc_validate_and_set_compressed_img(uhdr_codec_private_t* enc,
                                                            uhdr_compressed_image_t* img,
                                                            uhdr_img_label_t intent) {
-  uhdr_error_info_t status = g_no_error;
-
-  if (dynamic_cast<uhdr_encoder_private*>(enc) == nullptr) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail, "received nullptr for uhdr codec instance");
-  } else if (img == nullptr) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail, "received nullptr for compressed image handle");
-  } else if (img->data == nullptr) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "received nullptr for compressed img->data field");
-  } else if (img->capacity < img->data_sz) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail, "img->capacity %zd is less than img->data_sz %zd",
-             img->capacity, img->data_sz);
-  }
+  uhdr_error_info_t status =
+      validate_enc_compressed_img_descriptor(enc, img, /*require_jpeg_soi=*/false);
   if (status.error_code != UHDR_CODEC_OK) return status;
 
   uhdr_encoder_private* handle = dynamic_cast<uhdr_encoder_private*>(enc);
-  if (handle->m_sailed) {
-    status.error_code = UHDR_CODEC_INVALID_OPERATION;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "An earlier call to uhdr_encode() has switched the context from configurable state to "
-             "end state. The context is no longer configurable. To reuse, call reset()");
-    return status;
-  }
 
   std::shared_ptr<DataSegment> seg =
       DataSegment::Create(DataRange(0, img->data_sz), static_cast<const uint8_t*>(img->data),
@@ -1165,237 +1443,54 @@ uhdr_error_info_t uhdr_enc_set_target_display_peak_brightness(uhdr_codec_private
 
 uhdr_error_info_t uhdr_enc_set_raw_image(uhdr_codec_private_t* enc, uhdr_raw_image_t* img,
                                          uhdr_img_label_t intent) {
-  uhdr_error_info_t status = g_no_error;
-
-  if (dynamic_cast<uhdr_encoder_private*>(enc) == nullptr) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail, "received nullptr for uhdr codec instance");
-  } else if (img == nullptr) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail, "received nullptr for raw image handle");
-  } else if (intent != UHDR_HDR_IMG && intent != UHDR_SDR_IMG) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "invalid intent %d, expects one of {UHDR_HDR_IMG, UHDR_SDR_IMG}", intent);
-  } else if (intent == UHDR_HDR_IMG && (img->fmt != UHDR_IMG_FMT_24bppYCbCrP010 &&
-                                        img->fmt != UHDR_IMG_FMT_32bppRGBA1010102 &&
-                                        img->fmt != UHDR_IMG_FMT_64bppRGBAHalfFloat)) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "unsupported input pixel format for hdr intent %d, expects one of "
-             "{UHDR_IMG_FMT_24bppYCbCrP010, UHDR_IMG_FMT_32bppRGBA1010102, "
-             "UHDR_IMG_FMT_64bppRGBAHalfFloat}",
-             img->fmt);
-  } else if (intent == UHDR_SDR_IMG &&
-             (img->fmt != UHDR_IMG_FMT_12bppYCbCr420 && img->fmt != UHDR_IMG_FMT_32bppRGBA8888)) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "unsupported input pixel format for sdr intent %d, expects one of "
-             "{UHDR_IMG_FMT_12bppYCbCr420, UHDR_IMG_FMT_32bppRGBA8888}",
-             img->fmt);
-  } else if (img->cg != UHDR_CG_BT_2100 && img->cg != UHDR_CG_DISPLAY_P3 &&
-             img->cg != UHDR_CG_BT_709) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "invalid input color gamut %d, expects one of {UHDR_CG_BT_2100, UHDR_CG_DISPLAY_P3, "
-             "UHDR_CG_BT_709}",
-             img->cg);
-  } else if (intent == UHDR_SDR_IMG && img->ct != UHDR_CT_SRGB) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "invalid input color transfer for sdr intent image %d, expects UHDR_CT_SRGB", img->ct);
-  } else if (intent == UHDR_HDR_IMG && img->fmt == UHDR_IMG_FMT_64bppRGBAHalfFloat &&
-             img->ct != UHDR_CT_LINEAR) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "invalid input color transfer for hdr intent image %d with format "
-             "UHDR_IMG_FMT_64bppRGBAHalfFloat, expects one of {UHDR_CT_LINEAR}",
-             img->ct);
-  } else if (intent == UHDR_HDR_IMG && img->fmt != UHDR_IMG_FMT_64bppRGBAHalfFloat &&
-             (img->ct != UHDR_CT_HLG && img->ct != UHDR_CT_PQ)) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "invalid input color transfer for hdr intent image %d with format %d, expects one of "
-             "{UHDR_CT_HLG, UHDR_CT_PQ}",
-             img->fmt, img->ct);
-  } else if ((img->w % 2 != 0 || img->h % 2 != 0) &&
-             (img->fmt == UHDR_IMG_FMT_12bppYCbCr420 || img->fmt == UHDR_IMG_FMT_24bppYCbCrP010)) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "image dimensions cannot be odd for formats {UHDR_IMG_FMT_12bppYCbCr420, "
-             "UHDR_IMG_FMT_24bppYCbCrP010}, received image dimensions %dx%d",
-             img->w, img->h);
-  } else if ((int)img->w < ultrahdr::kMinWidth || (int)img->h < ultrahdr::kMinHeight) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "image dimensions cannot be less than %dx%d, received image dimensions %dx%d",
-             ultrahdr::kMinWidth, ultrahdr::kMinHeight, img->w, img->h);
-  } else if ((int)img->w > ultrahdr::kMaxWidth || (int)img->h > ultrahdr::kMaxHeight) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "image dimensions cannot be larger than %dx%d, received image dimensions %dx%d",
-             ultrahdr::kMaxWidth, ultrahdr::kMaxHeight, img->w, img->h);
-  } else if (img->fmt == UHDR_IMG_FMT_24bppYCbCrP010) {
-    if (img->planes[UHDR_PLANE_Y] == nullptr || img->planes[UHDR_PLANE_UV] == nullptr) {
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "received nullptr for data field(s), luma ptr %p, chroma_uv ptr %p",
-               img->planes[UHDR_PLANE_Y], img->planes[UHDR_PLANE_UV]);
-    } else if (img->stride[UHDR_PLANE_Y] < img->w) {
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "luma stride must not be smaller than width, stride=%d, width=%d",
-               img->stride[UHDR_PLANE_Y], img->w);
-    } else if (img->stride[UHDR_PLANE_UV] < img->w) {
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "chroma_uv stride must not be smaller than width, stride=%d, width=%d",
-               img->stride[UHDR_PLANE_UV], img->w);
-    } else if (img->fmt == UHDR_IMG_FMT_24bppYCbCrP010 &&
-               (img->range != UHDR_CR_FULL_RANGE && img->range != UHDR_CR_LIMITED_RANGE)) {
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "invalid range, expects one of {UHDR_CR_FULL_RANGE, UHDR_CR_LIMITED_RANGE}");
-    } else if (img->fmt == UHDR_IMG_FMT_32bppRGBA1010102 && img->range != UHDR_CR_FULL_RANGE) {
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "invalid range, expects one of {UHDR_CR_FULL_RANGE}");
-    }
-  } else if (img->fmt == UHDR_IMG_FMT_12bppYCbCr420) {
-    if (img->planes[UHDR_PLANE_Y] == nullptr || img->planes[UHDR_PLANE_U] == nullptr ||
-        img->planes[UHDR_PLANE_V] == nullptr) {
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "received nullptr for data field(s) luma ptr %p, chroma_u ptr %p, chroma_v ptr %p",
-               img->planes[UHDR_PLANE_Y], img->planes[UHDR_PLANE_U], img->planes[UHDR_PLANE_V]);
-    } else if (img->stride[UHDR_PLANE_Y] < img->w) {
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "luma stride must not be smaller than width, stride=%d, width=%d",
-               img->stride[UHDR_PLANE_Y], img->w);
-    } else if (img->stride[UHDR_PLANE_U] < img->w / 2) {
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "chroma_u stride must not be smaller than width / 2, stride=%d, width=%d",
-               img->stride[UHDR_PLANE_U], img->w);
-    } else if (img->stride[UHDR_PLANE_V] < img->w / 2) {
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "chroma_v stride must not be smaller than width / 2, stride=%d, width=%d",
-               img->stride[UHDR_PLANE_V], img->w);
-    } else if (img->range != UHDR_CR_FULL_RANGE) {
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "invalid range, expects one of {UHDR_CR_FULL_RANGE}");
-    }
-  } else if (img->fmt == UHDR_IMG_FMT_32bppRGBA1010102 || img->fmt == UHDR_IMG_FMT_32bppRGBA8888 ||
-             img->fmt == UHDR_IMG_FMT_64bppRGBAHalfFloat) {
-    if (img->planes[UHDR_PLANE_PACKED] == nullptr) {
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "received nullptr for data field(s) rgb plane packed ptr %p",
-               img->planes[UHDR_PLANE_PACKED]);
-    } else if (img->stride[UHDR_PLANE_PACKED] < img->w) {
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "rgb planar stride must not be smaller than width, stride=%d, width=%d",
-               img->stride[UHDR_PLANE_PACKED], img->w);
-    } else if (img->range != UHDR_CR_FULL_RANGE) {
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "invalid range, expects one of {UHDR_CR_FULL_RANGE}");
-    }
-  }
+  uhdr_error_info_t status = validate_enc_raw_image(enc, img, intent);
   if (status.error_code != UHDR_CODEC_OK) return status;
 
   uhdr_encoder_private* handle = dynamic_cast<uhdr_encoder_private*>(enc);
-  if (intent == UHDR_HDR_IMG &&
-      handle->m_raw_images.find(UHDR_SDR_IMG) != handle->m_raw_images.end()) {
-    auto& sdr_raw_entry = handle->m_raw_images.find(UHDR_SDR_IMG)->second;
-    if (img->w != sdr_raw_entry->w || img->h != sdr_raw_entry->h) {
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "image resolutions mismatch: hdr intent: %dx%d, sdr intent: %dx%d", img->w, img->h,
-               sdr_raw_entry->w, sdr_raw_entry->h);
-      return status;
-    }
-  }
-  if (intent == UHDR_SDR_IMG &&
-      handle->m_raw_images.find(UHDR_HDR_IMG) != handle->m_raw_images.end()) {
-    auto& hdr_raw_entry = handle->m_raw_images.find(UHDR_HDR_IMG)->second;
-    if (img->w != hdr_raw_entry->w || img->h != hdr_raw_entry->h) {
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "image resolutions mismatch: sdr intent: %dx%d, hdr intent: %dx%d", img->w, img->h,
-               hdr_raw_entry->w, hdr_raw_entry->h);
-      return status;
-    }
-  }
-  if (handle->m_sailed) {
-    status.error_code = UHDR_CODEC_INVALID_OPERATION;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "An earlier call to uhdr_encode() has switched the context from configurable state to "
-             "end state. The context is no longer configurable. To reuse, call reset()");
-    return status;
-  }
-
   std::unique_ptr<ultrahdr::uhdr_raw_image_ext_t> entry = ultrahdr::copy_raw_image(img);
   if (entry == nullptr) {
-    status.error_code = UHDR_CODEC_UNKNOWN_ERROR;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "encountered unknown error during color space conversion");
-    return status;
+    return makeApiError(UHDR_CODEC_UNKNOWN_ERROR,
+                        "encountered unknown error during color space conversion");
   }
 
   handle->m_raw_images.insert_or_assign(intent, std::move(entry));
+  return g_no_error;
+}
 
-  return status;
+uhdr_error_info_t uhdr_enc_set_raw_image_external(uhdr_codec_private_t* enc,
+                                                  const uhdr_raw_image_t* img,
+                                                  uhdr_img_label_t intent) {
+  uhdr_error_info_t status = validate_enc_raw_image(enc, img, intent);
+  if (status.error_code != UHDR_CODEC_OK) return status;
+
+  uhdr_encoder_private* handle = dynamic_cast<uhdr_encoder_private*>(enc);
+  auto entry = std::make_unique<ultrahdr::uhdr_raw_image_ext_t>(*img);
+  handle->m_raw_images.insert_or_assign(intent, std::move(entry));
+  return g_no_error;
 }
 
 uhdr_error_info_t uhdr_enc_set_compressed_image(uhdr_codec_private_t* enc,
                                                 uhdr_compressed_image_t* img,
                                                 uhdr_img_label_t intent) {
-  uhdr_error_info_t status = g_no_error;
-
   if (intent != UHDR_HDR_IMG && intent != UHDR_SDR_IMG && intent != UHDR_BASE_IMG) {
-    status.error_code = UHDR_CODEC_INVALID_PARAM;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "invalid intent %d, expects one of {UHDR_HDR_IMG, UHDR_SDR_IMG, UHDR_BASE_IMG}",
-             intent);
-    return status;
+    return makeApiError(
+        UHDR_CODEC_INVALID_PARAM,
+        "invalid intent %d, expects one of {UHDR_HDR_IMG, UHDR_SDR_IMG, UHDR_BASE_IMG}", intent);
   }
 
   return uhdr_enc_validate_and_set_compressed_img(enc, img, intent);
+}
+
+uhdr_error_info_t uhdr_enc_set_compressed_image_external(uhdr_codec_private_t* enc,
+                                                         const uhdr_compressed_image_t* img,
+                                                         uhdr_img_label_t intent) {
+  if (intent != UHDR_HDR_IMG && intent != UHDR_SDR_IMG && intent != UHDR_BASE_IMG) {
+    return makeApiError(
+        UHDR_CODEC_INVALID_PARAM,
+        "invalid intent %d, expects one of {UHDR_HDR_IMG, UHDR_SDR_IMG, UHDR_BASE_IMG}", intent);
+  }
+
+  return validate_and_set_external_compressed_img(enc, img, intent);
 }
 
 uhdr_error_info_t uhdr_enc_set_gainmap_image(uhdr_codec_private_t* enc,
@@ -1411,6 +1506,43 @@ uhdr_error_info_t uhdr_enc_set_gainmap_image(uhdr_codec_private_t* enc,
   memcpy(&handle->m_metadata, metadata, sizeof *metadata);
 
   return status;
+}
+
+uhdr_error_info_t uhdr_enc_set_gainmap_image_external(uhdr_codec_private_t* enc,
+                                                      const uhdr_compressed_image_t* img,
+                                                      const uhdr_gainmap_metadata_t* metadata) {
+  uhdr_error_info_t status = ultrahdr::uhdr_validate_gainmap_metadata_descriptor(
+      const_cast<uhdr_gainmap_metadata_t*>(metadata));
+  if (status.error_code != UHDR_CODEC_OK) return status;
+
+  status = validate_and_set_external_compressed_img(enc, img, UHDR_GAIN_MAP_IMG);
+  if (status.error_code != UHDR_CODEC_OK) return status;
+
+  uhdr_encoder_private* handle = dynamic_cast<uhdr_encoder_private*>(enc);
+  memcpy(&handle->m_metadata, metadata, sizeof *metadata);
+
+  return status;
+}
+
+uhdr_error_info_t uhdr_enc_set_output_buffer(uhdr_codec_private_t* enc, void* data,
+                                             size_t capacity) {
+  uhdr_encoder_private* handle = dynamic_cast<uhdr_encoder_private*>(enc);
+  if (handle == nullptr) {
+    return makeApiError(UHDR_CODEC_INVALID_PARAM, "received nullptr for uhdr codec instance");
+  }
+  if ((data == nullptr) != (capacity == 0)) {
+    return makeApiError(
+        UHDR_CODEC_INVALID_PARAM,
+        "output buffer data (%p) and capacity (%zu) must either both be non-zero or both zero",
+        data, capacity);
+  }
+  if (handle->m_sailed) {
+    return makeEncoderSailedError();
+  }
+
+  handle->m_external_output_data = data;
+  handle->m_external_output_capacity = capacity;
+  return g_no_error;
 }
 
 uhdr_error_info_t uhdr_enc_set_quality(uhdr_codec_private_t* enc, int quality,
@@ -1554,6 +1686,12 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
 
   uhdr_error_info_t& status = handle->m_encode_call_status;
 
+  if (externalOutputOverlapsInputs(handle)) {
+    status = makeApiError(UHDR_CODEC_INVALID_OPERATION,
+                          "caller-supplied output buffer overlaps an input image buffer");
+    return status;
+  }
+
   if (handle->m_compressed_images.find(UHDR_BASE_IMG) != handle->m_compressed_images.end() &&
       handle->m_compressed_images.find(UHDR_GAIN_MAP_IMG) != handle->m_compressed_images.end()) {
     if (handle->m_effects.size() != 0) {
@@ -1605,6 +1743,34 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
     exif.capacity = exif.data_sz = handle->m_exif.size();
   }
 
+  auto prepareOutputBuffer = [&](size_t fallback_size) {
+    if (handle->m_external_output_data != nullptr) {
+      uhdr_compressed_image_t ext_out{handle->m_external_output_data,
+                                      0,
+                                      handle->m_external_output_capacity,
+                                      UHDR_CG_UNSPECIFIED,
+                                      UHDR_CT_UNSPECIFIED,
+                                      UHDR_CR_UNSPECIFIED};
+      handle->m_compressed_output_buffer =
+          std::make_unique<ultrahdr::uhdr_compressed_image_ext_t>(ext_out);
+    } else {
+      handle->m_compressed_output_buffer = std::make_unique<ultrahdr::uhdr_compressed_image_ext_t>(
+          UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED, fallback_size);
+    }
+  };
+#ifdef UHDR_ENABLE_HEIF
+  auto commitOwnedOutputBuffer = [&](ultrahdr::uhdr_owned_buffer_t& output) {
+    if (handle->m_external_output_data != nullptr) {
+      prepareOutputBuffer(0);
+      status = ultrahdr::copyOwnedBufferToCompressedImage(output,
+                                                          handle->m_compressed_output_buffer.get());
+    } else {
+      handle->m_compressed_output_buffer = std::make_unique<ultrahdr::uhdr_compressed_image_ext_t>(
+          UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED, std::move(output));
+    }
+  };
+#endif
+
   if (handle->m_output_format == UHDR_CODEC_JPG) {
     ultrahdr::JpegR jpegr(nullptr, handle->m_gainmap_scale_factor,
                           handle->m_quality.find(UHDR_GAIN_MAP_IMG)->second,
@@ -1618,8 +1784,7 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
 
       size_t size =
           (std::max)(((size_t)64 * 1024), 2 * (base_entry->data_sz + gainmap_entry->data_sz));
-      handle->m_compressed_output_buffer = std::make_unique<ultrahdr::uhdr_compressed_image_ext_t>(
-          UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED, size);
+      prepareOutputBuffer(size);
 
       ultrahdr::uhdr_gainmap_metadata_ext_t metadata(handle->m_metadata, ultrahdr::kJpegrVersion);
 
@@ -1629,9 +1794,9 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
     } else if (handle->m_raw_images.find(UHDR_HDR_IMG) != handle->m_raw_images.end()) {
       auto& hdr_raw_entry = handle->m_raw_images.find(UHDR_HDR_IMG)->second;
 
-      size_t size = (std::max)((64u * 1024), hdr_raw_entry->w * hdr_raw_entry->h * 3 * 2);
-      handle->m_compressed_output_buffer = std::make_unique<ultrahdr::uhdr_compressed_image_ext_t>(
-          UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED, size);
+      size_t size = (std::max)(static_cast<size_t>(64u * 1024),
+                               static_cast<size_t>(hdr_raw_entry->w) * hdr_raw_entry->h * 3 * 2);
+      prepareOutputBuffer(size);
 
       if (handle->m_compressed_images.find(UHDR_SDR_IMG) == handle->m_compressed_images.end() &&
           handle->m_raw_images.find(UHDR_SDR_IMG) == handle->m_raw_images.end()) {
@@ -1650,8 +1815,21 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
         auto& sdr_raw_entry = handle->m_raw_images.find(UHDR_SDR_IMG)->second;
 
         if (handle->m_compressed_images.find(UHDR_SDR_IMG) == handle->m_compressed_images.end()) {
-          // api - 1
-          status = jpegr.encodeJPEGR(hdr_raw_entry.get(), sdr_raw_entry.get(),
+          // api - 1: protect borrowed YUV SDR inputs from in-place convertYuv() mutation.
+          std::unique_ptr<ultrahdr::uhdr_raw_image_ext_t> sdr_mutable_copy;
+          uhdr_raw_image_t* sdr_for_encode = sdr_raw_entry.get();
+          if (!sdr_raw_entry->is_owned() && !ultrahdr::isPixelFormatRgb(sdr_raw_entry->fmt) &&
+              sdr_raw_entry->cg != UHDR_CG_DISPLAY_P3) {
+            sdr_mutable_copy = ultrahdr::copy_raw_image(sdr_raw_entry.get());
+            if (sdr_mutable_copy == nullptr) {
+              status = makeApiError(
+                  UHDR_CODEC_MEM_ERROR,
+                  "failed to copy external SDR image prior to YUV color space conversion");
+              return status;
+            }
+            sdr_for_encode = sdr_mutable_copy.get();
+          }
+          status = jpegr.encodeJPEGR(hdr_raw_entry.get(), sdr_for_encode,
                                      handle->m_compressed_output_buffer.get(),
                                      handle->m_quality.find(UHDR_BASE_IMG)->second,
                                      handle->m_exif.size() > 0 ? &exif : nullptr);
@@ -1717,10 +1895,7 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
         }
       }
       if (status.error_code == UHDR_CODEC_OK) {
-        handle->m_compressed_output_buffer =
-            std::make_unique<ultrahdr::uhdr_compressed_image_ext_t>(
-                UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED,
-                std::move(output));
+        commitOwnedOutputBuffer(output);
       }
     }
   }
@@ -1770,10 +1945,7 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
         }
       }
       if (status.error_code == UHDR_CODEC_OK) {
-        handle->m_compressed_output_buffer =
-            std::make_unique<ultrahdr::uhdr_compressed_image_ext_t>(
-                UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED,
-                std::move(output));
+        commitOwnedOutputBuffer(output);
       }
     }
   }
@@ -1823,6 +1995,8 @@ void uhdr_reset_encoder(uhdr_codec_private_t* enc) {
     handle->m_min_content_boost = FLT_MIN;
     handle->m_max_content_boost = FLT_MAX;
     handle->m_target_disp_max_brightness = -1.0f;
+    handle->m_external_output_data = nullptr;
+    handle->m_external_output_capacity = 0;
 
     handle->m_compressed_output_buffer.reset();
     handle->m_encode_call_status = g_no_error;

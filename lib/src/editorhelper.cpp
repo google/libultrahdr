@@ -253,6 +253,96 @@ uhdr_resize_effect::uhdr_resize_effect(int width, int height) : m_width{width}, 
   m_resize_uint64_t = resize_buffer<uint64_t>;
 }
 
+namespace {
+
+inline bool isPointerAligned(const void* ptr, size_t alignment) {
+  return (reinterpret_cast<uintptr_t>(ptr) % alignment) == 0;
+}
+
+void rotate_buffer_bytes(const uint8_t* src, uint8_t* dst, int src_w, int src_h,
+                         size_t src_row_bytes, size_t dst_row_bytes, size_t elem_bytes,
+                         int degree) {
+  if (degree == 90) {
+    const int dst_w = src_h;
+    const int dst_h = src_w;
+    for (int i = 0; i < dst_h; ++i) {
+      for (int j = 0; j < dst_w; ++j) {
+        memcpy(dst + static_cast<size_t>(i) * dst_row_bytes + static_cast<size_t>(j) * elem_bytes,
+               src + static_cast<size_t>(src_h - j - 1) * src_row_bytes +
+                   static_cast<size_t>(i) * elem_bytes,
+               elem_bytes);
+      }
+    }
+  } else if (degree == 180) {
+    for (int i = 0; i < src_h; ++i) {
+      for (int j = 0; j < src_w; ++j) {
+        memcpy(dst + static_cast<size_t>(i) * dst_row_bytes + static_cast<size_t>(j) * elem_bytes,
+               src + static_cast<size_t>(src_h - i - 1) * src_row_bytes +
+                   static_cast<size_t>(src_w - j - 1) * elem_bytes,
+               elem_bytes);
+      }
+    }
+  } else if (degree == 270) {
+    const int dst_w = src_h;
+    const int dst_h = src_w;
+    for (int i = 0; i < dst_h; ++i) {
+      for (int j = 0; j < dst_w; ++j) {
+        memcpy(dst + static_cast<size_t>(i) * dst_row_bytes + static_cast<size_t>(j) * elem_bytes,
+               src + static_cast<size_t>(j) * src_row_bytes +
+                   static_cast<size_t>(src_w - i - 1) * elem_bytes,
+               elem_bytes);
+      }
+    }
+  }
+}
+
+void mirror_buffer_bytes(const uint8_t* src, uint8_t* dst, int src_w, int src_h,
+                         size_t src_row_bytes, size_t dst_row_bytes, size_t elem_bytes,
+                         uhdr_mirror_direction_t direction) {
+  if (direction == UHDR_MIRROR_VERTICAL) {
+    const size_t copy_bytes = static_cast<size_t>(src_w) * elem_bytes;
+    for (int i = 0; i < src_h; ++i) {
+      memcpy(dst + static_cast<size_t>(src_h - i - 1) * dst_row_bytes,
+             src + static_cast<size_t>(i) * src_row_bytes, copy_bytes);
+    }
+  } else if (direction == UHDR_MIRROR_HORIZONTAL) {
+    for (int i = 0; i < src_h; ++i) {
+      const uint8_t* src_row = src + static_cast<size_t>(i) * src_row_bytes;
+      uint8_t* dst_row = dst + static_cast<size_t>(i) * dst_row_bytes;
+      for (int j = 0; j < src_w; ++j) {
+        memcpy(dst_row + static_cast<size_t>(j) * elem_bytes,
+               src_row + static_cast<size_t>(src_w - j - 1) * elem_bytes, elem_bytes);
+      }
+    }
+  }
+}
+
+void crop_buffer_bytes(const uint8_t* src, uint8_t* dst, size_t src_row_bytes, size_t dst_row_bytes,
+                       int left, int top, int wd, int ht, size_t elem_bytes) {
+  const size_t left_bytes = static_cast<size_t>(left) * elem_bytes;
+  const size_t copy_bytes = static_cast<size_t>(wd) * elem_bytes;
+  for (int row = 0; row < ht; ++row) {
+    memcpy(dst + static_cast<size_t>(row) * dst_row_bytes,
+           src + static_cast<size_t>(top + row) * src_row_bytes + left_bytes, copy_bytes);
+  }
+}
+
+void resize_buffer_bytes(const uint8_t* src, uint8_t* dst, int src_w, int src_h, int dst_w,
+                         int dst_h, size_t src_row_bytes, size_t dst_row_bytes, size_t elem_bytes) {
+  const int y_step = src_h / dst_h;
+  const int x_step = src_w / dst_w;
+  for (int i = 0; i < dst_h; ++i) {
+    const uint8_t* src_row = src + static_cast<size_t>(i * y_step) * src_row_bytes;
+    uint8_t* dst_row = dst + static_cast<size_t>(i) * dst_row_bytes;
+    for (int j = 0; j < dst_w; ++j) {
+      memcpy(dst_row + static_cast<size_t>(j) * elem_bytes,
+             src_row + static_cast<size_t>(j * x_step) * elem_bytes, elem_bytes);
+    }
+  }
+}
+
+}  // namespace
+
 std::unique_ptr<uhdr_raw_image_ext_t> apply_rotate(ultrahdr::uhdr_rotate_effect_t* desc,
                                                    uhdr_raw_image_t* src,
                                                    [[maybe_unused]] void* gl_ctxt,
@@ -278,15 +368,30 @@ std::unique_ptr<uhdr_raw_image_ext_t> apply_rotate(ultrahdr::uhdr_rotate_effect_
   }
 
   if (src->fmt == UHDR_IMG_FMT_24bppYCbCrP010) {
-    uint16_t* src_buffer = static_cast<uint16_t*>(src->planes[UHDR_PLANE_Y]);
-    uint16_t* dst_buffer = static_cast<uint16_t*>(dst->planes[UHDR_PLANE_Y]);
-    desc->m_rotate_uint16_t(src_buffer, dst_buffer, src->w, src->h, src->stride[UHDR_PLANE_Y],
-                            dst->stride[UHDR_PLANE_Y], desc->m_degree);
-    uint32_t* src_uv_buffer = static_cast<uint32_t*>(src->planes[UHDR_PLANE_UV]);
-    uint32_t* dst_uv_buffer = static_cast<uint32_t*>(dst->planes[UHDR_PLANE_UV]);
-    desc->m_rotate_uint32_t(src_uv_buffer, dst_uv_buffer, src->w / 2, src->h / 2,
-                            src->stride[UHDR_PLANE_UV] / 2, dst->stride[UHDR_PLANE_UV] / 2,
-                            desc->m_degree);
+    if (isPointerAligned(src->planes[UHDR_PLANE_Y], alignof(uint16_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_Y], alignof(uint16_t))) {
+      desc->m_rotate_uint16_t(static_cast<uint16_t*>(src->planes[UHDR_PLANE_Y]),
+                              static_cast<uint16_t*>(dst->planes[UHDR_PLANE_Y]), src->w, src->h,
+                              src->stride[UHDR_PLANE_Y], dst->stride[UHDR_PLANE_Y], desc->m_degree);
+    } else {
+      rotate_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_Y]),
+                          static_cast<uint8_t*>(dst->planes[UHDR_PLANE_Y]), src->w, src->h,
+                          static_cast<size_t>(src->stride[UHDR_PLANE_Y]) * 2,
+                          static_cast<size_t>(dst->stride[UHDR_PLANE_Y]) * 2, 2, desc->m_degree);
+    }
+    if (isPointerAligned(src->planes[UHDR_PLANE_UV], alignof(uint32_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_UV], alignof(uint32_t)) &&
+        (src->stride[UHDR_PLANE_UV] % 2 == 0) && (dst->stride[UHDR_PLANE_UV] % 2 == 0)) {
+      desc->m_rotate_uint32_t(static_cast<uint32_t*>(src->planes[UHDR_PLANE_UV]),
+                              static_cast<uint32_t*>(dst->planes[UHDR_PLANE_UV]), src->w / 2,
+                              src->h / 2, src->stride[UHDR_PLANE_UV] / 2,
+                              dst->stride[UHDR_PLANE_UV] / 2, desc->m_degree);
+    } else {
+      rotate_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_UV]),
+                          static_cast<uint8_t*>(dst->planes[UHDR_PLANE_UV]), src->w / 2, src->h / 2,
+                          static_cast<size_t>(src->stride[UHDR_PLANE_UV]) * 2,
+                          static_cast<size_t>(dst->stride[UHDR_PLANE_UV]) * 2, 4, desc->m_degree);
+    }
   } else if (src->fmt == UHDR_IMG_FMT_12bppYCbCr420 || src->fmt == UHDR_IMG_FMT_8bppYCbCr400) {
     uint8_t* src_buffer = static_cast<uint8_t*>(src->planes[UHDR_PLANE_Y]);
     uint8_t* dst_buffer = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_Y]);
@@ -301,15 +406,33 @@ std::unique_ptr<uhdr_raw_image_ext_t> apply_rotate(ultrahdr::uhdr_rotate_effect_
       }
     }
   } else if (src->fmt == UHDR_IMG_FMT_32bppRGBA1010102 || src->fmt == UHDR_IMG_FMT_32bppRGBA8888) {
-    uint32_t* src_buffer = static_cast<uint32_t*>(src->planes[UHDR_PLANE_PACKED]);
-    uint32_t* dst_buffer = static_cast<uint32_t*>(dst->planes[UHDR_PLANE_PACKED]);
-    desc->m_rotate_uint32_t(src_buffer, dst_buffer, src->w, src->h, src->stride[UHDR_PLANE_PACKED],
-                            dst->stride[UHDR_PLANE_PACKED], desc->m_degree);
+    if (isPointerAligned(src->planes[UHDR_PLANE_PACKED], alignof(uint32_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_PACKED], alignof(uint32_t))) {
+      desc->m_rotate_uint32_t(static_cast<uint32_t*>(src->planes[UHDR_PLANE_PACKED]),
+                              static_cast<uint32_t*>(dst->planes[UHDR_PLANE_PACKED]), src->w,
+                              src->h, src->stride[UHDR_PLANE_PACKED],
+                              dst->stride[UHDR_PLANE_PACKED], desc->m_degree);
+    } else {
+      rotate_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_PACKED]),
+                          static_cast<uint8_t*>(dst->planes[UHDR_PLANE_PACKED]), src->w, src->h,
+                          static_cast<size_t>(src->stride[UHDR_PLANE_PACKED]) * 4,
+                          static_cast<size_t>(dst->stride[UHDR_PLANE_PACKED]) * 4, 4,
+                          desc->m_degree);
+    }
   } else if (src->fmt == UHDR_IMG_FMT_64bppRGBAHalfFloat) {
-    uint64_t* src_buffer = static_cast<uint64_t*>(src->planes[UHDR_PLANE_PACKED]);
-    uint64_t* dst_buffer = static_cast<uint64_t*>(dst->planes[UHDR_PLANE_PACKED]);
-    desc->m_rotate_uint64_t(src_buffer, dst_buffer, src->w, src->h, src->stride[UHDR_PLANE_PACKED],
-                            dst->stride[UHDR_PLANE_PACKED], desc->m_degree);
+    if (isPointerAligned(src->planes[UHDR_PLANE_PACKED], alignof(uint64_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_PACKED], alignof(uint64_t))) {
+      desc->m_rotate_uint64_t(static_cast<uint64_t*>(src->planes[UHDR_PLANE_PACKED]),
+                              static_cast<uint64_t*>(dst->planes[UHDR_PLANE_PACKED]), src->w,
+                              src->h, src->stride[UHDR_PLANE_PACKED],
+                              dst->stride[UHDR_PLANE_PACKED], desc->m_degree);
+    } else {
+      rotate_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_PACKED]),
+                          static_cast<uint8_t*>(dst->planes[UHDR_PLANE_PACKED]), src->w, src->h,
+                          static_cast<size_t>(src->stride[UHDR_PLANE_PACKED]) * 8,
+                          static_cast<size_t>(dst->stride[UHDR_PLANE_PACKED]) * 8, 8,
+                          desc->m_degree);
+    }
   } else if (src->fmt == UHDR_IMG_FMT_24bppYCbCr444) {
     for (int i = 0; i < 3; i++) {
       uint8_t* src_buffer = static_cast<uint8_t*>(src->planes[i]);
@@ -319,10 +442,17 @@ std::unique_ptr<uhdr_raw_image_ext_t> apply_rotate(ultrahdr::uhdr_rotate_effect_
     }
   } else if (src->fmt == UHDR_IMG_FMT_30bppYCbCr444) {
     for (int i = 0; i < 3; i++) {
-      uint16_t* src_buffer = static_cast<uint16_t*>(src->planes[i]);
-      uint16_t* dst_buffer = static_cast<uint16_t*>(dst->planes[i]);
-      desc->m_rotate_uint16_t(src_buffer, dst_buffer, src->w, src->h, src->stride[i],
-                              dst->stride[i], desc->m_degree);
+      if (isPointerAligned(src->planes[i], alignof(uint16_t)) &&
+          isPointerAligned(dst->planes[i], alignof(uint16_t))) {
+        desc->m_rotate_uint16_t(static_cast<uint16_t*>(src->planes[i]),
+                                static_cast<uint16_t*>(dst->planes[i]), src->w, src->h,
+                                src->stride[i], dst->stride[i], desc->m_degree);
+      } else {
+        rotate_buffer_bytes(static_cast<const uint8_t*>(src->planes[i]),
+                            static_cast<uint8_t*>(dst->planes[i]), src->w, src->h,
+                            static_cast<size_t>(src->stride[i]) * 2,
+                            static_cast<size_t>(dst->stride[i]) * 2, 2, desc->m_degree);
+      }
     }
   }
   return dst;
@@ -344,15 +474,32 @@ std::unique_ptr<uhdr_raw_image_ext_t> apply_mirror(ultrahdr::uhdr_mirror_effect_
       src->fmt, src->cg, src->ct, src->range, src->w, src->h, 64);
 
   if (src->fmt == UHDR_IMG_FMT_24bppYCbCrP010) {
-    uint16_t* src_buffer = static_cast<uint16_t*>(src->planes[UHDR_PLANE_Y]);
-    uint16_t* dst_buffer = static_cast<uint16_t*>(dst->planes[UHDR_PLANE_Y]);
-    desc->m_mirror_uint16_t(src_buffer, dst_buffer, src->w, src->h, src->stride[UHDR_PLANE_Y],
-                            dst->stride[UHDR_PLANE_Y], desc->m_direction);
-    uint32_t* src_uv_buffer = static_cast<uint32_t*>(src->planes[UHDR_PLANE_UV]);
-    uint32_t* dst_uv_buffer = static_cast<uint32_t*>(dst->planes[UHDR_PLANE_UV]);
-    desc->m_mirror_uint32_t(src_uv_buffer, dst_uv_buffer, src->w / 2, src->h / 2,
-                            src->stride[UHDR_PLANE_UV] / 2, dst->stride[UHDR_PLANE_UV] / 2,
-                            desc->m_direction);
+    if (isPointerAligned(src->planes[UHDR_PLANE_Y], alignof(uint16_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_Y], alignof(uint16_t))) {
+      desc->m_mirror_uint16_t(static_cast<uint16_t*>(src->planes[UHDR_PLANE_Y]),
+                              static_cast<uint16_t*>(dst->planes[UHDR_PLANE_Y]), src->w, src->h,
+                              src->stride[UHDR_PLANE_Y], dst->stride[UHDR_PLANE_Y],
+                              desc->m_direction);
+    } else {
+      mirror_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_Y]),
+                          static_cast<uint8_t*>(dst->planes[UHDR_PLANE_Y]), src->w, src->h,
+                          static_cast<size_t>(src->stride[UHDR_PLANE_Y]) * 2,
+                          static_cast<size_t>(dst->stride[UHDR_PLANE_Y]) * 2, 2, desc->m_direction);
+    }
+    if (isPointerAligned(src->planes[UHDR_PLANE_UV], alignof(uint32_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_UV], alignof(uint32_t)) &&
+        (src->stride[UHDR_PLANE_UV] % 2 == 0) && (dst->stride[UHDR_PLANE_UV] % 2 == 0)) {
+      desc->m_mirror_uint32_t(static_cast<uint32_t*>(src->planes[UHDR_PLANE_UV]),
+                              static_cast<uint32_t*>(dst->planes[UHDR_PLANE_UV]), src->w / 2,
+                              src->h / 2, src->stride[UHDR_PLANE_UV] / 2,
+                              dst->stride[UHDR_PLANE_UV] / 2, desc->m_direction);
+    } else {
+      mirror_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_UV]),
+                          static_cast<uint8_t*>(dst->planes[UHDR_PLANE_UV]), src->w / 2, src->h / 2,
+                          static_cast<size_t>(src->stride[UHDR_PLANE_UV]) * 2,
+                          static_cast<size_t>(dst->stride[UHDR_PLANE_UV]) * 2, 4,
+                          desc->m_direction);
+    }
   } else if (src->fmt == UHDR_IMG_FMT_12bppYCbCr420 || src->fmt == UHDR_IMG_FMT_8bppYCbCr400) {
     uint8_t* src_buffer = static_cast<uint8_t*>(src->planes[UHDR_PLANE_Y]);
     uint8_t* dst_buffer = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_Y]);
@@ -367,15 +514,33 @@ std::unique_ptr<uhdr_raw_image_ext_t> apply_mirror(ultrahdr::uhdr_mirror_effect_
       }
     }
   } else if (src->fmt == UHDR_IMG_FMT_32bppRGBA1010102 || src->fmt == UHDR_IMG_FMT_32bppRGBA8888) {
-    uint32_t* src_buffer = static_cast<uint32_t*>(src->planes[UHDR_PLANE_PACKED]);
-    uint32_t* dst_buffer = static_cast<uint32_t*>(dst->planes[UHDR_PLANE_PACKED]);
-    desc->m_mirror_uint32_t(src_buffer, dst_buffer, src->w, src->h, src->stride[UHDR_PLANE_PACKED],
-                            dst->stride[UHDR_PLANE_PACKED], desc->m_direction);
+    if (isPointerAligned(src->planes[UHDR_PLANE_PACKED], alignof(uint32_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_PACKED], alignof(uint32_t))) {
+      desc->m_mirror_uint32_t(static_cast<uint32_t*>(src->planes[UHDR_PLANE_PACKED]),
+                              static_cast<uint32_t*>(dst->planes[UHDR_PLANE_PACKED]), src->w,
+                              src->h, src->stride[UHDR_PLANE_PACKED],
+                              dst->stride[UHDR_PLANE_PACKED], desc->m_direction);
+    } else {
+      mirror_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_PACKED]),
+                          static_cast<uint8_t*>(dst->planes[UHDR_PLANE_PACKED]), src->w, src->h,
+                          static_cast<size_t>(src->stride[UHDR_PLANE_PACKED]) * 4,
+                          static_cast<size_t>(dst->stride[UHDR_PLANE_PACKED]) * 4, 4,
+                          desc->m_direction);
+    }
   } else if (src->fmt == UHDR_IMG_FMT_64bppRGBAHalfFloat) {
-    uint64_t* src_buffer = static_cast<uint64_t*>(src->planes[UHDR_PLANE_PACKED]);
-    uint64_t* dst_buffer = static_cast<uint64_t*>(dst->planes[UHDR_PLANE_PACKED]);
-    desc->m_mirror_uint64_t(src_buffer, dst_buffer, src->w, src->h, src->stride[UHDR_PLANE_PACKED],
-                            dst->stride[UHDR_PLANE_PACKED], desc->m_direction);
+    if (isPointerAligned(src->planes[UHDR_PLANE_PACKED], alignof(uint64_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_PACKED], alignof(uint64_t))) {
+      desc->m_mirror_uint64_t(static_cast<uint64_t*>(src->planes[UHDR_PLANE_PACKED]),
+                              static_cast<uint64_t*>(dst->planes[UHDR_PLANE_PACKED]), src->w,
+                              src->h, src->stride[UHDR_PLANE_PACKED],
+                              dst->stride[UHDR_PLANE_PACKED], desc->m_direction);
+    } else {
+      mirror_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_PACKED]),
+                          static_cast<uint8_t*>(dst->planes[UHDR_PLANE_PACKED]), src->w, src->h,
+                          static_cast<size_t>(src->stride[UHDR_PLANE_PACKED]) * 8,
+                          static_cast<size_t>(dst->stride[UHDR_PLANE_PACKED]) * 8, 8,
+                          desc->m_direction);
+    }
   } else if (src->fmt == UHDR_IMG_FMT_24bppYCbCr444) {
     for (int i = 0; i < 3; i++) {
       uint8_t* src_buffer = static_cast<uint8_t*>(src->planes[i]);
@@ -385,10 +550,17 @@ std::unique_ptr<uhdr_raw_image_ext_t> apply_mirror(ultrahdr::uhdr_mirror_effect_
     }
   } else if (src->fmt == UHDR_IMG_FMT_30bppYCbCr444) {
     for (int i = 0; i < 3; i++) {
-      uint16_t* src_buffer = static_cast<uint16_t*>(src->planes[i]);
-      uint16_t* dst_buffer = static_cast<uint16_t*>(dst->planes[i]);
-      desc->m_mirror_uint16_t(src_buffer, dst_buffer, src->w, src->h, src->stride[i],
-                              dst->stride[i], desc->m_direction);
+      if (isPointerAligned(src->planes[i], alignof(uint16_t)) &&
+          isPointerAligned(dst->planes[i], alignof(uint16_t))) {
+        desc->m_mirror_uint16_t(static_cast<uint16_t*>(src->planes[i]),
+                                static_cast<uint16_t*>(dst->planes[i]), src->w, src->h,
+                                src->stride[i], dst->stride[i], desc->m_direction);
+      } else {
+        mirror_buffer_bytes(static_cast<const uint8_t*>(src->planes[i]),
+                            static_cast<uint8_t*>(dst->planes[i]), src->w, src->h,
+                            static_cast<size_t>(src->stride[i]) * 2,
+                            static_cast<size_t>(dst->stride[i]) * 2, 2, desc->m_direction);
+      }
     }
   }
   return dst;
@@ -411,14 +583,32 @@ std::unique_ptr<uhdr_raw_image_ext_t> apply_crop(ultrahdr::uhdr_crop_effect_t* d
       std::make_unique<uhdr_raw_image_ext_t>(src->fmt, src->cg, src->ct, src->range, wd, ht, 64);
 
   if (src->fmt == UHDR_IMG_FMT_24bppYCbCrP010) {
-    uint16_t* src_buffer = static_cast<uint16_t*>(src->planes[UHDR_PLANE_Y]);
-    uint16_t* dst_buffer = static_cast<uint16_t*>(dst->planes[UHDR_PLANE_Y]);
-    desc->m_crop_uint16_t(src_buffer, dst_buffer, src->stride[UHDR_PLANE_Y],
-                          dst->stride[UHDR_PLANE_Y], left, top, wd, ht);
-    uint32_t* src_uv_buffer = static_cast<uint32_t*>(src->planes[UHDR_PLANE_UV]);
-    uint32_t* dst_uv_buffer = static_cast<uint32_t*>(dst->planes[UHDR_PLANE_UV]);
-    desc->m_crop_uint32_t(src_uv_buffer, dst_uv_buffer, src->stride[UHDR_PLANE_UV] / 2,
-                          dst->stride[UHDR_PLANE_UV] / 2, left / 2, top / 2, wd / 2, ht / 2);
+    if (isPointerAligned(src->planes[UHDR_PLANE_Y], alignof(uint16_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_Y], alignof(uint16_t))) {
+      desc->m_crop_uint16_t(static_cast<uint16_t*>(src->planes[UHDR_PLANE_Y]),
+                            static_cast<uint16_t*>(dst->planes[UHDR_PLANE_Y]),
+                            src->stride[UHDR_PLANE_Y], dst->stride[UHDR_PLANE_Y], left, top, wd,
+                            ht);
+    } else {
+      crop_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_Y]),
+                        static_cast<uint8_t*>(dst->planes[UHDR_PLANE_Y]),
+                        static_cast<size_t>(src->stride[UHDR_PLANE_Y]) * 2,
+                        static_cast<size_t>(dst->stride[UHDR_PLANE_Y]) * 2, left, top, wd, ht, 2);
+    }
+    if (isPointerAligned(src->planes[UHDR_PLANE_UV], alignof(uint32_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_UV], alignof(uint32_t)) &&
+        (src->stride[UHDR_PLANE_UV] % 2 == 0) && (dst->stride[UHDR_PLANE_UV] % 2 == 0)) {
+      desc->m_crop_uint32_t(static_cast<uint32_t*>(src->planes[UHDR_PLANE_UV]),
+                            static_cast<uint32_t*>(dst->planes[UHDR_PLANE_UV]),
+                            src->stride[UHDR_PLANE_UV] / 2, dst->stride[UHDR_PLANE_UV] / 2,
+                            left / 2, top / 2, wd / 2, ht / 2);
+    } else {
+      crop_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_UV]),
+                        static_cast<uint8_t*>(dst->planes[UHDR_PLANE_UV]),
+                        static_cast<size_t>(src->stride[UHDR_PLANE_UV]) * 2,
+                        static_cast<size_t>(dst->stride[UHDR_PLANE_UV]) * 2, left / 2, top / 2,
+                        wd / 2, ht / 2, 4);
+    }
   } else if (src->fmt == UHDR_IMG_FMT_12bppYCbCr420 || src->fmt == UHDR_IMG_FMT_8bppYCbCr400) {
     uint8_t* src_buffer = static_cast<uint8_t*>(src->planes[UHDR_PLANE_Y]);
     uint8_t* dst_buffer = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_Y]);
@@ -433,15 +623,33 @@ std::unique_ptr<uhdr_raw_image_ext_t> apply_crop(ultrahdr::uhdr_crop_effect_t* d
       }
     }
   } else if (src->fmt == UHDR_IMG_FMT_32bppRGBA1010102 || src->fmt == UHDR_IMG_FMT_32bppRGBA8888) {
-    uint32_t* src_buffer = static_cast<uint32_t*>(src->planes[UHDR_PLANE_PACKED]);
-    uint32_t* dst_buffer = static_cast<uint32_t*>(dst->planes[UHDR_PLANE_PACKED]);
-    desc->m_crop_uint32_t(src_buffer, dst_buffer, src->stride[UHDR_PLANE_PACKED],
-                          dst->stride[UHDR_PLANE_PACKED], left, top, wd, ht);
+    if (isPointerAligned(src->planes[UHDR_PLANE_PACKED], alignof(uint32_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_PACKED], alignof(uint32_t))) {
+      desc->m_crop_uint32_t(static_cast<uint32_t*>(src->planes[UHDR_PLANE_PACKED]),
+                            static_cast<uint32_t*>(dst->planes[UHDR_PLANE_PACKED]),
+                            src->stride[UHDR_PLANE_PACKED], dst->stride[UHDR_PLANE_PACKED], left,
+                            top, wd, ht);
+    } else {
+      crop_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_PACKED]),
+                        static_cast<uint8_t*>(dst->planes[UHDR_PLANE_PACKED]),
+                        static_cast<size_t>(src->stride[UHDR_PLANE_PACKED]) * 4,
+                        static_cast<size_t>(dst->stride[UHDR_PLANE_PACKED]) * 4, left, top, wd, ht,
+                        4);
+    }
   } else if (src->fmt == UHDR_IMG_FMT_64bppRGBAHalfFloat) {
-    uint64_t* src_buffer = static_cast<uint64_t*>(src->planes[UHDR_PLANE_PACKED]);
-    uint64_t* dst_buffer = static_cast<uint64_t*>(dst->planes[UHDR_PLANE_PACKED]);
-    desc->m_crop_uint64_t(src_buffer, dst_buffer, src->stride[UHDR_PLANE_PACKED],
-                          dst->stride[UHDR_PLANE_PACKED], left, top, wd, ht);
+    if (isPointerAligned(src->planes[UHDR_PLANE_PACKED], alignof(uint64_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_PACKED], alignof(uint64_t))) {
+      desc->m_crop_uint64_t(static_cast<uint64_t*>(src->planes[UHDR_PLANE_PACKED]),
+                            static_cast<uint64_t*>(dst->planes[UHDR_PLANE_PACKED]),
+                            src->stride[UHDR_PLANE_PACKED], dst->stride[UHDR_PLANE_PACKED], left,
+                            top, wd, ht);
+    } else {
+      crop_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_PACKED]),
+                        static_cast<uint8_t*>(dst->planes[UHDR_PLANE_PACKED]),
+                        static_cast<size_t>(src->stride[UHDR_PLANE_PACKED]) * 8,
+                        static_cast<size_t>(dst->stride[UHDR_PLANE_PACKED]) * 8, left, top, wd, ht,
+                        8);
+    }
   } else if (src->fmt == UHDR_IMG_FMT_24bppYCbCr444) {
     for (int i = 0; i < 3; i++) {
       uint8_t* src_buffer = static_cast<uint8_t*>(src->planes[i]);
@@ -451,10 +659,17 @@ std::unique_ptr<uhdr_raw_image_ext_t> apply_crop(ultrahdr::uhdr_crop_effect_t* d
     }
   } else if (src->fmt == UHDR_IMG_FMT_30bppYCbCr444) {
     for (int i = 0; i < 3; i++) {
-      uint16_t* src_buffer = static_cast<uint16_t*>(src->planes[i]);
-      uint16_t* dst_buffer = static_cast<uint16_t*>(dst->planes[i]);
-      desc->m_crop_uint16_t(src_buffer, dst_buffer, src->stride[UHDR_PLANE_PACKED],
-                            dst->stride[UHDR_PLANE_PACKED], left, top, wd, ht);
+      if (isPointerAligned(src->planes[i], alignof(uint16_t)) &&
+          isPointerAligned(dst->planes[i], alignof(uint16_t))) {
+        desc->m_crop_uint16_t(static_cast<uint16_t*>(src->planes[i]),
+                              static_cast<uint16_t*>(dst->planes[i]), src->stride[i],
+                              dst->stride[i], left, top, wd, ht);
+      } else {
+        crop_buffer_bytes(static_cast<const uint8_t*>(src->planes[i]),
+                          static_cast<uint8_t*>(dst->planes[i]),
+                          static_cast<size_t>(src->stride[i]) * 2,
+                          static_cast<size_t>(dst->stride[i]) * 2, left, top, wd, ht, 2);
+      }
     }
   }
   return dst;
@@ -476,15 +691,31 @@ std::unique_ptr<uhdr_raw_image_ext_t> apply_resize(ultrahdr::uhdr_resize_effect_
       src->fmt, src->cg, src->ct, src->range, dst_w, dst_h, 64);
 
   if (src->fmt == UHDR_IMG_FMT_24bppYCbCrP010) {
-    uint16_t* src_buffer = static_cast<uint16_t*>(src->planes[UHDR_PLANE_Y]);
-    uint16_t* dst_buffer = static_cast<uint16_t*>(dst->planes[UHDR_PLANE_Y]);
-    desc->m_resize_uint16_t(src_buffer, dst_buffer, src->w, src->h, dst->w, dst->h,
-                            src->stride[UHDR_PLANE_Y], dst->stride[UHDR_PLANE_Y]);
-    uint32_t* src_uv_buffer = static_cast<uint32_t*>(src->planes[UHDR_PLANE_UV]);
-    uint32_t* dst_uv_buffer = static_cast<uint32_t*>(dst->planes[UHDR_PLANE_UV]);
-    desc->m_resize_uint32_t(src_uv_buffer, dst_uv_buffer, src->w / 2, src->h / 2, dst->w / 2,
-                            dst->h / 2, src->stride[UHDR_PLANE_UV] / 2,
-                            dst->stride[UHDR_PLANE_UV] / 2);
+    if (isPointerAligned(src->planes[UHDR_PLANE_Y], alignof(uint16_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_Y], alignof(uint16_t))) {
+      desc->m_resize_uint16_t(static_cast<uint16_t*>(src->planes[UHDR_PLANE_Y]),
+                              static_cast<uint16_t*>(dst->planes[UHDR_PLANE_Y]), src->w, src->h,
+                              dst->w, dst->h, src->stride[UHDR_PLANE_Y], dst->stride[UHDR_PLANE_Y]);
+    } else {
+      resize_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_Y]),
+                          static_cast<uint8_t*>(dst->planes[UHDR_PLANE_Y]), src->w, src->h, dst->w,
+                          dst->h, static_cast<size_t>(src->stride[UHDR_PLANE_Y]) * 2,
+                          static_cast<size_t>(dst->stride[UHDR_PLANE_Y]) * 2, 2);
+    }
+    if (isPointerAligned(src->planes[UHDR_PLANE_UV], alignof(uint32_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_UV], alignof(uint32_t)) &&
+        (src->stride[UHDR_PLANE_UV] % 2 == 0) && (dst->stride[UHDR_PLANE_UV] % 2 == 0)) {
+      desc->m_resize_uint32_t(static_cast<uint32_t*>(src->planes[UHDR_PLANE_UV]),
+                              static_cast<uint32_t*>(dst->planes[UHDR_PLANE_UV]), src->w / 2,
+                              src->h / 2, dst->w / 2, dst->h / 2, src->stride[UHDR_PLANE_UV] / 2,
+                              dst->stride[UHDR_PLANE_UV] / 2);
+    } else {
+      resize_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_UV]),
+                          static_cast<uint8_t*>(dst->planes[UHDR_PLANE_UV]), src->w / 2, src->h / 2,
+                          dst->w / 2, dst->h / 2,
+                          static_cast<size_t>(src->stride[UHDR_PLANE_UV]) * 2,
+                          static_cast<size_t>(dst->stride[UHDR_PLANE_UV]) * 2, 4);
+    }
   } else if (src->fmt == UHDR_IMG_FMT_12bppYCbCr420 || src->fmt == UHDR_IMG_FMT_8bppYCbCr400) {
     uint8_t* src_buffer = static_cast<uint8_t*>(src->planes[UHDR_PLANE_Y]);
     uint8_t* dst_buffer = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_Y]);
@@ -499,15 +730,31 @@ std::unique_ptr<uhdr_raw_image_ext_t> apply_resize(ultrahdr::uhdr_resize_effect_
       }
     }
   } else if (src->fmt == UHDR_IMG_FMT_32bppRGBA1010102 || src->fmt == UHDR_IMG_FMT_32bppRGBA8888) {
-    uint32_t* src_buffer = static_cast<uint32_t*>(src->planes[UHDR_PLANE_PACKED]);
-    uint32_t* dst_buffer = static_cast<uint32_t*>(dst->planes[UHDR_PLANE_PACKED]);
-    desc->m_resize_uint32_t(src_buffer, dst_buffer, src->w, src->h, dst->w, dst->h,
-                            src->stride[UHDR_PLANE_PACKED], dst->stride[UHDR_PLANE_PACKED]);
+    if (isPointerAligned(src->planes[UHDR_PLANE_PACKED], alignof(uint32_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_PACKED], alignof(uint32_t))) {
+      desc->m_resize_uint32_t(static_cast<uint32_t*>(src->planes[UHDR_PLANE_PACKED]),
+                              static_cast<uint32_t*>(dst->planes[UHDR_PLANE_PACKED]), src->w,
+                              src->h, dst->w, dst->h, src->stride[UHDR_PLANE_PACKED],
+                              dst->stride[UHDR_PLANE_PACKED]);
+    } else {
+      resize_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_PACKED]),
+                          static_cast<uint8_t*>(dst->planes[UHDR_PLANE_PACKED]), src->w, src->h,
+                          dst->w, dst->h, static_cast<size_t>(src->stride[UHDR_PLANE_PACKED]) * 4,
+                          static_cast<size_t>(dst->stride[UHDR_PLANE_PACKED]) * 4, 4);
+    }
   } else if (src->fmt == UHDR_IMG_FMT_64bppRGBAHalfFloat) {
-    uint64_t* src_buffer = static_cast<uint64_t*>(src->planes[UHDR_PLANE_PACKED]);
-    uint64_t* dst_buffer = static_cast<uint64_t*>(dst->planes[UHDR_PLANE_PACKED]);
-    desc->m_resize_uint64_t(src_buffer, dst_buffer, src->w, src->h, dst->w, dst->h,
-                            src->stride[UHDR_PLANE_PACKED], dst->stride[UHDR_PLANE_PACKED]);
+    if (isPointerAligned(src->planes[UHDR_PLANE_PACKED], alignof(uint64_t)) &&
+        isPointerAligned(dst->planes[UHDR_PLANE_PACKED], alignof(uint64_t))) {
+      desc->m_resize_uint64_t(static_cast<uint64_t*>(src->planes[UHDR_PLANE_PACKED]),
+                              static_cast<uint64_t*>(dst->planes[UHDR_PLANE_PACKED]), src->w,
+                              src->h, dst->w, dst->h, src->stride[UHDR_PLANE_PACKED],
+                              dst->stride[UHDR_PLANE_PACKED]);
+    } else {
+      resize_buffer_bytes(static_cast<const uint8_t*>(src->planes[UHDR_PLANE_PACKED]),
+                          static_cast<uint8_t*>(dst->planes[UHDR_PLANE_PACKED]), src->w, src->h,
+                          dst->w, dst->h, static_cast<size_t>(src->stride[UHDR_PLANE_PACKED]) * 8,
+                          static_cast<size_t>(dst->stride[UHDR_PLANE_PACKED]) * 8, 8);
+    }
   } else if (src->fmt == UHDR_IMG_FMT_24bppYCbCr444) {
     for (int i = 0; i < 3; i++) {
       uint8_t* src_buffer = static_cast<uint8_t*>(src->planes[i]);
@@ -517,10 +764,17 @@ std::unique_ptr<uhdr_raw_image_ext_t> apply_resize(ultrahdr::uhdr_resize_effect_
     }
   } else if (src->fmt == UHDR_IMG_FMT_30bppYCbCr444) {
     for (int i = 0; i < 3; i++) {
-      uint16_t* src_buffer = static_cast<uint16_t*>(src->planes[i]);
-      uint16_t* dst_buffer = static_cast<uint16_t*>(dst->planes[i]);
-      desc->m_resize_uint16_t(src_buffer, dst_buffer, src->w, src->h, dst->w, dst->h,
-                              src->stride[i], dst->stride[i]);
+      if (isPointerAligned(src->planes[i], alignof(uint16_t)) &&
+          isPointerAligned(dst->planes[i], alignof(uint16_t))) {
+        desc->m_resize_uint16_t(static_cast<uint16_t*>(src->planes[i]),
+                                static_cast<uint16_t*>(dst->planes[i]), src->w, src->h, dst->w,
+                                dst->h, src->stride[i], dst->stride[i]);
+      } else {
+        resize_buffer_bytes(static_cast<const uint8_t*>(src->planes[i]),
+                            static_cast<uint8_t*>(dst->planes[i]), src->w, src->h, dst->w, dst->h,
+                            static_cast<size_t>(src->stride[i]) * 2,
+                            static_cast<size_t>(dst->stride[i]) * 2, 2);
+      }
     }
   }
   return dst;

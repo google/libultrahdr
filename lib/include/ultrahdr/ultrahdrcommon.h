@@ -204,6 +204,10 @@ uhdr_error_info_t copyOwnedBufferToCompressedImage(const uhdr_owned_buffer_t& so
 typedef struct uhdr_raw_image_ext : uhdr_raw_image_t {
   uhdr_raw_image_ext(uhdr_img_fmt_t fmt, uhdr_color_gamut_t cg, uhdr_color_transfer_t ct,
                      uhdr_color_range_t range, unsigned w, unsigned h, unsigned align_stride_to);
+  explicit uhdr_raw_image_ext(const uhdr_raw_image_t& external_view)
+      : uhdr_raw_image_t(external_view), m_block(nullptr) {}
+
+  bool is_owned() const { return m_block != nullptr; }
 
  private:
   std::unique_ptr<ultrahdr::uhdr_memory_block> m_block;
@@ -215,6 +219,10 @@ typedef struct uhdr_compressed_image_ext : uhdr_compressed_image_t {
                             uhdr_color_range_t range, size_t sz);
   uhdr_compressed_image_ext(uhdr_color_gamut_t cg, uhdr_color_transfer_t ct,
                             uhdr_color_range_t range, uhdr_owned_buffer_t&& buffer);
+  explicit uhdr_compressed_image_ext(const uhdr_compressed_image_t& external_view)
+      : uhdr_compressed_image_t(external_view), m_block(nullptr) {}
+
+  bool is_owned() const { return m_block != nullptr || m_owned_buffer.data() != nullptr; }
 
  private:
   std::unique_ptr<ultrahdr::uhdr_memory_block> m_block;
@@ -411,6 +419,8 @@ struct uhdr_encoder_private : uhdr_codec_private {
   float m_min_content_boost;
   float m_max_content_boost;
   float m_target_disp_max_brightness;
+  void* m_external_output_data;
+  size_t m_external_output_capacity;
 
   // internal data
   std::unique_ptr<ultrahdr::uhdr_compressed_image_ext_t> m_compressed_output_buffer;
