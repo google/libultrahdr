@@ -2117,6 +2117,100 @@ TEST(JpegRTest, ApplyGainMapSamplesAtCenteredGainMapTexelCoordinates) {
   }
 }
 
+static uhdr_error_info_t readGainMapXmp(const std::string& fields,
+                                        uhdr_gainmap_metadata_ext_t* metadata) {
+  const char ns[] = "http://ns.adobe.com/xap/1.0/";
+  std::string packet(ns, sizeof(ns));
+  packet +=
+      "<rdf:Description xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' "
+      "xmlns:hdrgm='http://ns.adobe.com/hdr-gain-map/1.0/' "
+      "hdrgm:Version='1.0' hdrgm:HDRCapacityMax='3' " +
+      fields + "</rdf:Description>";
+  return getMetadataFromXMP(reinterpret_cast<uint8_t*>(&packet[0]), packet.size(), nullptr, 0,
+                            metadata);
+}
+
+TEST(JpegRTest, readXmpRgbSequences) {
+  uhdr_gainmap_metadata_ext_t metadata;
+  const auto status = readGainMapXmp(R"(>
+    <hdrgm:GainMapMin><rdf:Seq>
+      <rdf:li>-2</rdf:li><rdf:li>-1</rdf:li><rdf:li>0</rdf:li>
+    </rdf:Seq></hdrgm:GainMapMin>
+    <hdrgm:GainMapMax><rdf:Seq>
+      <rdf:li>1</rdf:li><rdf:li> 2 </rdf:li><rdf:li>3</rdf:li>
+    </rdf:Seq></hdrgm:GainMapMax>
+    <hdrgm:Gamma><rdf:Seq>
+      <rdf:li>0.5</rdf:li><rdf:li>1</rdf:li><rdf:li>1<![CDATA[.5]]></rdf:li>
+    </rdf:Seq></hdrgm:Gamma>
+    <hdrgm:OffsetSDR><rdf:Seq>
+      <rdf:li>0</rdf:li><rdf:li>0.125</rdf:li><rdf:li>0.25</rdf:li>
+    </rdf:Seq></hdrgm:OffsetSDR>
+    <hdrgm:OffsetHDR><rdf:Seq>
+      <rdf:li>0.75</rdf:li><rdf:li>0.5</rdf:li><rdf:li>0.25</rdf:li>
+    </rdf:Seq></hdrgm:OffsetHDR>)",
+                                     &metadata);
+  ASSERT_EQ(UHDR_CODEC_OK, status.error_code) << status.detail;
+  for (int c = 0; c < 3; ++c) {
+    EXPECT_FLOAT_EQ(0.25f * (1 << c), metadata.min_content_boost[c]);
+    EXPECT_FLOAT_EQ(2.0f * (1 << c), metadata.max_content_boost[c]);
+    EXPECT_FLOAT_EQ(0.5f * (c + 1), metadata.gamma[c]);
+    EXPECT_FLOAT_EQ(0.125f * c, metadata.offset_sdr[c]);
+    EXPECT_FLOAT_EQ(0.75f - 0.25f * c, metadata.offset_hdr[c]);
+  }
+}
+
+TEST(JpegRTest, readXmpMixedValuesAndDefaults) {
+  uhdr_gainmap_metadata_ext_t metadata;
+  const auto status = readGainMapXmp(
+      "hdrgm:OffsetSDR='0.25'><hdrgm:GainMapMax><rdf:Seq><rdf:li>1</rdf:li>"
+      "<rdf:li>2</rdf:li><rdf:li>3</rdf:li></rdf:Seq></hdrgm:GainMapMax>"
+      "<hdrgm:Gamma><rdf:Seq><rdf:li>0.5</rdf:li></rdf:Seq></hdrgm:Gamma>"
+      "<hdrgm:OffsetHDR>0.125</hdrgm:OffsetHDR>",
+      &metadata);
+  ASSERT_EQ(UHDR_CODEC_OK, status.error_code) << status.detail;
+  EXPECT_FLOAT_EQ(1.0f, metadata.hdr_capacity_min);
+  EXPECT_FLOAT_EQ(8.0f, metadata.hdr_capacity_max);
+  for (int c = 0; c < 3; ++c) {
+    EXPECT_FLOAT_EQ(1.0f, metadata.min_content_boost[c]);
+    EXPECT_FLOAT_EQ(2.0f * (1 << c), metadata.max_content_boost[c]);
+    EXPECT_FLOAT_EQ(0.5f, metadata.gamma[c]);
+    EXPECT_FLOAT_EQ(0.25f, metadata.offset_sdr[c]);
+    EXPECT_FLOAT_EQ(0.125f, metadata.offset_hdr[c]);
+  }
+
+  ASSERT_EQ(UHDR_CODEC_OK, readGainMapXmp("hdrgm:GainMapMax='2'>", &metadata).error_code);
+  for (int c = 0; c < 3; ++c) {
+    EXPECT_FLOAT_EQ(4.0f, metadata.max_content_boost[c]);
+    EXPECT_FLOAT_EQ(1.0f, metadata.gamma[c]);
+    EXPECT_FLOAT_EQ(1.0f / 64, metadata.offset_sdr[c]);
+    EXPECT_FLOAT_EQ(1.0f / 64, metadata.offset_hdr[c]);
+  }
+}
+
+TEST(JpegRTest, rejectInvalidXmpSequences) {
+  for (const char* items :
+       {"", "<rdf:li/>", "<rdf:li>1</rdf:li><rdf:li>2</rdf:li>",
+        "<rdf:li>1</rdf:li><rdf:li>2</rdf:li><rdf:li>3</rdf:li><rdf:li>4</rdf:li>",
+        "<rdf:li>1</rdf:li><rdf:li>0</rdf:li><rdf:li>2</rdf:li>",
+        "<rdf:li>1</rdf:li><rdf:li>2</rdf:li><rdf:li>3x</rdf:li>", "<rdf:li>NaN</rdf:li>",
+        "<rdf:li>1e99</rdf:li>", "<other>1</other>", "<rdf:li>1</other>",
+        "<rdf:li>1<![CDATA[x]]></rdf:li>"}) {
+    uhdr_gainmap_metadata_ext_t metadata;
+    const auto status = readGainMapXmp(std::string("hdrgm:GainMapMax='2'><hdrgm:Gamma><rdf:Seq>") +
+                                           items + "</rdf:Seq></hdrgm:Gamma>",
+                                       &metadata);
+    EXPECT_NE(UHDR_CODEC_OK, status.error_code) << items;
+  }
+  for (const char* fields :
+       {"hdrgm:GainMapMax='2'><hdrgm:GainMapMax>3</hdrgm:GainMapMax>",
+        "hdrgm:GainMapMax='2'><hdrgm:Gamma><rdf:Bag><rdf:li>1</rdf:li></rdf:Bag></hdrgm:Gamma>",
+        "hdrgm:GainMapMax='2'><hdrgm:Gamma>1<rdf:Seq><rdf:li>2</rdf:li></rdf:Seq></hdrgm:Gamma>",
+        "><hdrgm:GainMapMax><rdf:Seq><rdf:li>200</rdf:li></rdf:Seq></hdrgm:GainMapMax>"}) {
+    uhdr_gainmap_metadata_ext_t metadata;
+    EXPECT_NE(UHDR_CODEC_OK, readGainMapXmp(fields, &metadata).error_code) << fields;
+  }
+}
+
 TEST(JpegRTest, writeXmpThenRead) {
   uhdr_gainmap_metadata_ext_t metadata_expected("1.0");
   std::fill_n(metadata_expected.max_content_boost, 3, 1.25f);
