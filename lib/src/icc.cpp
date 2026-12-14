@@ -598,12 +598,20 @@ std::shared_ptr<DataStruct> IccHelper::writeIccProfile(uhdr_color_transfer_t tf,
   return dataStruct;
 }
 
+// Reads the index'th s15Fixed16 value of an XYZType tag. The tag starts at an offset taken from
+// the profile's tag table, so it need not be aligned for a direct int32_t load.
+static Fixed readXyzTagValue(const uint8_t* tag, size_t index) {
+  uint32_t value;
+  std::memcpy(&value, tag + index * sizeof(value), sizeof(value));
+  return static_cast<Fixed>(Endian_SwapBE32(value));
+}
+
 bool IccHelper::tagsEqualToMatrix(const Matrix3x3& matrix, const uint8_t* red_tag,
                                   const uint8_t* green_tag, const uint8_t* blue_tag) {
   const float tolerance = 0.001f;
-  Fixed r_x_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(red_tag))[2]);
-  Fixed r_y_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(red_tag))[3]);
-  Fixed r_z_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(red_tag))[4]);
+  Fixed r_x_fixed = readXyzTagValue(red_tag, 2);
+  Fixed r_y_fixed = readXyzTagValue(red_tag, 3);
+  Fixed r_z_fixed = readXyzTagValue(red_tag, 4);
   float r_x = FixedToFloat(r_x_fixed);
   float r_y = FixedToFloat(r_y_fixed);
   float r_z = FixedToFloat(r_z_fixed);
@@ -612,9 +620,9 @@ bool IccHelper::tagsEqualToMatrix(const Matrix3x3& matrix, const uint8_t* red_ta
     return false;
   }
 
-  Fixed g_x_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(green_tag))[2]);
-  Fixed g_y_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(green_tag))[3]);
-  Fixed g_z_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(green_tag))[4]);
+  Fixed g_x_fixed = readXyzTagValue(green_tag, 2);
+  Fixed g_y_fixed = readXyzTagValue(green_tag, 3);
+  Fixed g_z_fixed = readXyzTagValue(green_tag, 4);
   float g_x = FixedToFloat(g_x_fixed);
   float g_y = FixedToFloat(g_y_fixed);
   float g_z = FixedToFloat(g_z_fixed);
@@ -623,9 +631,9 @@ bool IccHelper::tagsEqualToMatrix(const Matrix3x3& matrix, const uint8_t* red_ta
     return false;
   }
 
-  Fixed b_x_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(blue_tag))[2]);
-  Fixed b_y_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(blue_tag))[3]);
-  Fixed b_z_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(blue_tag))[4]);
+  Fixed b_x_fixed = readXyzTagValue(blue_tag, 2);
+  Fixed b_y_fixed = readXyzTagValue(blue_tag, 3);
+  Fixed b_z_fixed = readXyzTagValue(blue_tag, 4);
   float b_x = FixedToFloat(b_x_fixed);
   float b_y = FixedToFloat(b_y_fixed);
   float b_z = FixedToFloat(b_z_fixed);

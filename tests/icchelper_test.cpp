@@ -106,4 +106,45 @@ TEST_F(IccHelperTest, iccIntegerOverflowOffset) {
   EXPECT_EQ(IccHelper::readIccColorGamut(buffer_rxyz.data(), buffer_rxyz.size()), UHDR_CG_UNSPECIFIED);
 }
 
+TEST_F(IccHelperTest, iccUnalignedColorantTagOffsets) {
+  std::shared_ptr<DataStruct> icc = IccHelper::writeIccProfile(UHDR_CT_SRGB, UHDR_CG_BT_709);
+  ASSERT_NE(icc->getLength(), 0);
+  ASSERT_NE(icc->getData(), nullptr);
+
+  std::vector<uint8_t> buffer(reinterpret_cast<uint8_t*>(icc->getData()),
+                              reinterpret_cast<uint8_t*>(icc->getData()) + icc->getLength());
+  uint32_t tag_count_be;
+  memcpy(&tag_count_be, buffer.data() + kICCIdentifierSize + offsetof(ICCHeader, tag_count),
+         sizeof(tag_count_be));
+  size_t tag_count = Endian_SwapBE32(tag_count_be);
+
+  // Relocate each colorant tag to an offset that is not a multiple of 4.
+  const uint32_t colorants[] = {kTAG_rXYZ, kTAG_gXYZ, kTAG_bXYZ};
+  for (uint32_t colorant : colorants) {
+    while ((buffer.size() - kICCIdentifierSize) % sizeof(uint32_t) != 1) buffer.push_back(0);
+    const uint32_t new_offset = static_cast<uint32_t>(buffer.size() - kICCIdentifierSize);
+    uint8_t* icc_bytes = buffer.data() + kICCIdentifierSize;
+    for (size_t tag_idx = 0; tag_idx < tag_count; ++tag_idx) {
+      size_t entry_offset = sizeof(ICCHeader) + tag_idx * 12;
+      uint32_t sig_be;
+      memcpy(&sig_be, icc_bytes + entry_offset, sizeof(sig_be));
+      if (sig_be != Endian_SwapBE32(colorant)) continue;
+      uint32_t old_offset_be;
+      memcpy(&old_offset_be, icc_bytes + entry_offset + 4, sizeof(old_offset_be));
+      size_t old_offset = Endian_SwapBE32(old_offset_be);
+      ASSERT_LE(old_offset + kColorantTagSize, buffer.size() - kICCIdentifierSize);
+      std::vector<uint8_t> tag(icc_bytes + old_offset, icc_bytes + old_offset + kColorantTagSize);
+      uint32_t new_offset_be = Endian_SwapBE32(new_offset);
+      memcpy(buffer.data() + kICCIdentifierSize + entry_offset + 4, &new_offset_be,
+             sizeof(new_offset_be));
+      buffer.insert(buffer.end(), tag.begin(), tag.end());
+      break;
+    }
+  }
+
+  // The colorant values are unchanged, so the gamut is still recognized, and reading them no
+  // longer performs a misaligned load.
+  EXPECT_EQ(IccHelper::readIccColorGamut(buffer.data(), buffer.size()), UHDR_CG_BT_709);
+}
+
 }  // namespace ultrahdr
