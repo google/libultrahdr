@@ -21,15 +21,25 @@ import argparse
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.request
 import urllib.error
 
+_TEST_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./-]*$")
+
+
+def is_valid_test_name(test_name: str) -> bool:
+    """Returns True if test_name contains only safe GoogleTest identifier characters."""
+    return bool(test_name) and ".." not in test_name and _TEST_NAME_RE.fullmatch(test_name) is not None
+
 
 def run_cmd(cmd, cwd=None, check=True):
-    """Runs a shell command and returns output."""
-    res = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True)
+    """Runs a command from an explicit argument vector and returns output."""
+    if not isinstance(cmd, (list, tuple)) or not cmd:
+        raise ValueError("cmd must be a non-empty list or tuple of arguments")
+    res = subprocess.run(cmd, shell=False, cwd=cwd, capture_output=True, text=True)
     if check and res.returncode != 0:
         raise RuntimeError(f"Command failed ({res.returncode}): {cmd}\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
     return res
@@ -38,16 +48,18 @@ def run_cmd(cmd, cwd=None, check=True):
 def run_verification_tests(build_dir="build", test_filter=""):
     """Rebuilds and executes unit tests to verify patch correctness."""
     print(f"Building targets in {build_dir}...")
-    build_res = run_cmd(f"cmake --build {build_dir} -j", check=False)
+    build_res = run_cmd(["cmake", "--build", build_dir, "-j"], check=False)
     if build_res.returncode != 0:
         return False, f"Build failure:\n{build_res.stderr}"
-        
+
     print("Running regression test suite...")
-    filter_arg = f'--gtest_filter="{test_filter}"' if test_filter else ""
-    test_res = run_cmd(f"./{build_dir}/ultrahdr_unit_test {filter_arg}", check=False)
+    test_cmd = [os.path.join(".", build_dir, "ultrahdr_unit_test")]
+    if test_filter:
+        test_cmd.append(f"--gtest_filter={test_filter}")
+    test_res = run_cmd(test_cmd, check=False)
     if test_res.returncode != 0:
         return False, f"Test failure:\n{test_res.stdout}\n{test_res.stderr}"
-        
+
     return True, test_res.stdout
 
 
@@ -92,15 +104,18 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Perform verification without pushing or opening PR")
     
     args = parser.parse_args()
-    
+    if not is_valid_test_name(args.test_name):
+        print(f"Invalid test name: {args.test_name!r}", file=sys.stderr)
+        sys.exit(1)
+
     print(f"Starting auto-repair analysis for test: {args.test_name}")
-    
+
     if args.patch_file:
         if not os.path.exists(args.patch_file):
             print(f"Patch file not found: {args.patch_file}", file=sys.stderr)
             sys.exit(1)
         print(f"Applying patch: {args.patch_file}")
-        run_cmd(f"git apply {args.patch_file}")
+        run_cmd(["git", "apply", "--", args.patch_file])
         
     # Verify patch locally
     success, test_log = run_verification_tests(test_filter=args.test_name)
@@ -125,16 +140,19 @@ def main():
         
     # Create git branch and commit
     timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
-    clean_test_name = args.test_name.replace(".", "-").lower()
+    clean_test_name = re.sub(r"[^a-z0-9_-]+", "-", args.test_name.lower()).strip("-")
+    if not clean_test_name:
+        print(f"Unable to derive valid branch name from test name: {args.test_name!r}", file=sys.stderr)
+        sys.exit(1)
     branch_name = f"auto-fix/{clean_test_name}-{timestamp}"
-    
-    run_cmd(f"git checkout -b {branch_name}")
-    run_cmd("git add -u")
+
+    run_cmd(["git", "checkout", "-b", branch_name])
+    run_cmd(["git", "add", "-u"])
     commit_msg = f"[Auto-Repair] Fix regression in {args.test_name}\n\nAutomated fix synthesized for {args.test_name}."
     if args.issue_number:
         commit_msg += f"\n\nFixes #{args.issue_number}"
-    run_cmd(f'git commit -m "{commit_msg}"')
-    run_cmd(f"git push origin {branch_name}")
+    run_cmd(["git", "commit", "-m", commit_msg])
+    run_cmd(["git", "push", "origin", "--", branch_name])
     
     # Open Draft PR
     pr_title = f"🛠️ [Draft Auto-Fix] Resolve regression in {args.test_name}"

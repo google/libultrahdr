@@ -1600,7 +1600,7 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
   }
 
   uhdr_mem_block_t exif{};
-  if (handle->m_exif.size() > 0) {
+  if (!handle->m_exif.empty()) {
     exif.data = handle->m_exif.data();
     exif.capacity = exif.data_sz = handle->m_exif.size();
   }
@@ -1722,6 +1722,11 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
                 UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED,
                 std::move(output));
       }
+    } else {
+      status.error_code = UHDR_CODEC_INVALID_OPERATION;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "resources required for uhdr_encode() operation are not present");
     }
   }
   else if (handle->m_output_format == UHDR_CODEC_HEIF) {
@@ -1775,6 +1780,11 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
                 UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED,
                 std::move(output));
       }
+    } else {
+      status.error_code = UHDR_CODEC_INVALID_OPERATION;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "resources required for uhdr_encode() operation are not present");
     }
   }
 #endif
@@ -2071,7 +2081,14 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
             if (err.code == heif_error_Ok && gainmap_handle != nullptr) {
               handle->m_gainmap_wd = heif_image_handle_get_width(gainmap_handle);
               handle->m_gainmap_ht = heif_image_handle_get_height(gainmap_handle);
-              handle->m_gainmap_num_comp = 1;
+              heif_colorspace gm_colorspace = heif_colorspace_undefined;
+              heif_chroma gm_chroma = heif_chroma_undefined;
+              const heif_error cs_err = heif_image_handle_get_preferred_decoding_colorspace(
+                  gainmap_handle, &gm_colorspace, &gm_chroma);
+              handle->m_gainmap_num_comp =
+                  (cs_err.code == heif_error_Ok && gm_colorspace == heif_colorspace_monochrome)
+                      ? 1
+                      : 3;
 
               size_t meta_len = heif_image_handle_get_gain_map_metadata_size(base_handle);
               if (!is_supported_heif_dimensions(gainmap_handle)) {
@@ -2116,6 +2133,17 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
                 snprintf(status.detail, sizeof status.detail, "gain map metadata is empty");
               }
               heif_image_handle_release(gainmap_handle);
+            } else if (status.error_code == UHDR_CODEC_OK) {
+              if (gainmap_handle != nullptr) {
+                heif_image_handle_release(gainmap_handle);
+              }
+              status.error_code = UHDR_CODEC_ERROR;
+              status.has_detail = 1;
+              snprintf(status.detail, sizeof status.detail, "%s",
+                       (err.code != heif_error_Ok && err.message != nullptr &&
+                        err.message[0] != '\0')
+                           ? err.message
+                           : "failed to retrieve gain map image handle");
             }
             heif_image_handle_release(base_handle);
             heif_context_free(ctx);
