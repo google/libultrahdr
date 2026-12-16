@@ -504,6 +504,38 @@ UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_preset(uhdr_codec_private_t* enc,
 UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_output_format(uhdr_codec_private_t* enc,
                                                          uhdr_codec_t media_type);
 
+/*!\brief Build a standalone raw ICC v4.4 profile (`'acsp'` header at offset 0, with no 14-byte
+ * JPEG APP2 prefix) containing a validated SMPTE ST 2094-50:2026 (HAGC) `'HAGC'` tag.
+ *
+ * Intended for callers muxing HAGC ICC profiles outside uhdr_encode(), such as ISO BMFF
+ * `'colr'('prof')` boxes (HEIF/HEIC, AVIF, MP4 via Android MediaMuxer `"icc-profile"`) or
+ * `libjpeg` `jpeg_write_icc_profile()` for plain 8-bit SDR JPEG.
+ *
+ * Supports two-step buffer sizing:
+ * - Size query: pass `out_icc->data == NULL` and `out_icc->capacity == 0`; on success the exact
+ *   required byte count is written to `out_icc->data_sz`.
+ * - Write: pass a caller buffer in `out_icc->data` with `out_icc->capacity`; if sufficient, the
+ *   raw `'acsp'` ICC v4.4 bytes are written to `out_icc->data` and `out_icc->data_sz` is updated.
+ *   If `out_icc->capacity` is too small, `out_icc->data_sz` is set to the required size and
+ *   #UHDR_CODEC_MEM_ERROR is returned.
+ *
+ * \param[in]      ct       color transfer (#UHDR_CT_SRGB, #UHDR_CT_LINEAR, #UHDR_CT_HLG, or
+ *                          #UHDR_CT_PQ).
+ * \param[in]      cg       color gamut (#UHDR_CG_BT_709, #UHDR_CG_DISPLAY_P3, or #UHDR_CG_BT_2100).
+ * \param[in]      hagc     bare SMPTE ST 2094-50:2026 Annex C payload descriptor (2..65533 bytes,
+ *                          without ITU-T T.35 0xB5 framing).
+ * \param[in, out] out_icc  output memory block receiving the raw `'acsp'` ICC profile (or required
+ *                          size when `out_icc->data == NULL && out_icc->capacity == 0`).
+ *
+ * \return uhdr_error_info_t #UHDR_CODEC_OK on success,
+ *                           #UHDR_CODEC_INVALID_PARAM on invalid color aspects, hagc, or out_icc,
+ *                           #UHDR_CODEC_MEM_ERROR if out_icc->capacity is smaller than required.
+ */
+UHDR_EXTERN uhdr_error_info_t uhdr_create_icc_with_hagc(uhdr_color_transfer_t ct,
+                                                        uhdr_color_gamut_t cg,
+                                                        const uhdr_mem_block_t* hagc,
+                                                        uhdr_mem_block_t* out_icc);
+
 /*!\brief Encode process call
  * After initializing the encoder context, call to this function will submit data for encoding. If
  * the call is successful, the encoded output is stored internally and is accessible via
