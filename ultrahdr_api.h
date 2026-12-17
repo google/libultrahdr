@@ -650,7 +650,8 @@ UHDR_EXTERN int is_uhdr_image(void* data, int size);
  *
  * @returns 1 if the image has a supported gain-map structure and the required decoder families are
  *          available. 0 for ordinary images, malformed gain-map structure or metadata, unsupported
- *          HEIF/AVIF item or layout forms, unavailable decoder families, or parsing errors.
+ *          HEIF/AVIF item or layout forms, unavailable decoder families, disabled JPEG XL support,
+ *          or parsing errors.
  */
 UHDR_EXTERN int uhdr_is_supported_gainmap_image(const void* data, size_t size);
 
@@ -787,8 +788,10 @@ UHDR_EXTERN uhdr_mem_block_t* uhdr_dec_get_icc(uhdr_codec_private_t* dec);
  *
  * \param[in]  dec  decoder instance.
  *
- * \return nullptr if probe process call is unsuccessful, memory block with base image data
- * otherwise
+ * \return nullptr if probe process call is unsuccessful or a standalone compressed base image is
+ *         unavailable; memory block with base image data otherwise. For JPEG XL input this
+ *         currently returns nullptr because the primary rendition is not exposed as a standalone
+ *         compressed image.
  */
 UHDR_EXTERN uhdr_mem_block_t* uhdr_dec_get_base_image(uhdr_codec_private_t* dec);
 
@@ -797,7 +800,8 @@ UHDR_EXTERN uhdr_mem_block_t* uhdr_dec_get_base_image(uhdr_codec_private_t* dec)
  * \param[in]  dec  decoder instance.
  *
  * \return nullptr if probe process call is unsuccessful, memory block with gainmap image data
- * otherwise
+ *         otherwise. For JPEG XL input, the block contains the naked gain-map codestream extracted
+ *         from the bundle and remains valid until decoder reset or release.
  */
 UHDR_EXTERN uhdr_mem_block_t* uhdr_dec_get_gainmap_image(uhdr_codec_private_t* dec);
 
@@ -852,7 +856,10 @@ UHDR_EXTERN uhdr_raw_image_t* uhdr_get_decoded_image(uhdr_codec_private_t* dec);
  *
  * \param[in]  dec  decoder instance.
  *
- * \return nullptr if decoded process call is unsuccessful, raw image descriptor otherwise
+ * \return nullptr if decoded process call is unsuccessful, raw image descriptor otherwise. For
+ *         JPEG XL input the map is exposed in UHDR_IMG_FMT_64bppRGBAHalfFloat with normalized
+ *         numeric samples for inspection; the decoder reconstructs from its higher-precision
+ *         integer samples before producing this view.
  */
 UHDR_EXTERN uhdr_raw_image_t* uhdr_get_decoded_gainmap_image(uhdr_codec_private_t* dec);
 

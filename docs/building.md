@@ -13,6 +13,7 @@
 - libultrahdr uses JPEG compression format to store SDR images and gainmap quotients.
   So, libjpeg or any other JPEG codec that is ABI and API compatible with libjpeg is required for JPEG support.
 - libultrahdr supports ISO 21496-1 gain map encoding and decoding in HEIF and AVIF containers via [libheif](https://github.com/strukturag/libheif).
+- Optional JPEG XL gain-map decoding requires system `libjxl` and `libjxl_threads` packages with container/box decoding, gain-map bundle, and resizable parallel runner APIs. It is disabled by default.
 
 The library offers a way to skip installing dependencies manually by passing `UHDR_BUILD_DEPS=1`
 at configure time. That is, `cmake -DUHDR_BUILD_DEPS=1` will clone [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo.git)
@@ -65,6 +66,7 @@ Following is a list of available options:
 | `UHDR_ENABLE_WERROR` | OFF | Enable -Werror when building. |
 | `UHDR_ENABLE_SMPTE2094_50` | OFF | Build with SMPTE 2094-50 dynamic metadata support. |
 | `UHDR_ENABLE_HEIF` | ON | Build with HEIF and AVIF container support via `libheif`. <ul><li> If `UHDR_BUILD_DEPS` is **OFF**, CMake looks for a system `libheif` that provides ISO 21496-1 gain map APIs. If system `libheif` lacks the gain map APIs or is missing, HEIF support is gracefully disabled with a warning. </li><li> If `UHDR_BUILD_DEPS` is **ON**, CMake automatically clones bundled `libheif` with the ISO 21496-1 patch and builds it statically. </li></ul> |
+| `UHDR_ENABLE_JXL` | OFF | Enable JPEG XL gain-map probing and decoding. Requires system `libjxl` and `libjxl_threads` packages discoverable through `pkg-config` with the container/box decoder, `JxlGainMapReadBundle`, and resizable parallel runner APIs. This option does not enable JPEG XL encoding. |
 | `UHDR_MAX_DIMENSION` | 8192 | Maximum dimension supported by the library. The library defaults to handling images upto resolution 8192x8192. For different resolution needs use this option. For example, `-DUHDR_MAX_DIMENSION=4096`. |
 | `UHDR_WRITE_XMP` | OFF | Enable writing gainmap metadata in XMP packet. <ul><li> Current implementation of XMP format supports writing only single channel gainmap metadata. To support encoding multi channel gainmap metadata, XMP format encoding is disabled by default. If enabled, metadata of all channels of gainmap image is merged into one and signalled. </li></ul> |
 | `UHDR_WRITE_ISO` | ON | Enable writing gainmap metadata in ISO 21496-1 format. |
@@ -159,6 +161,47 @@ On Debian/Ubuntu, install the required codec plugins:
 sudo apt install libheif-plugin-libde265 libheif-plugin-x265 libheif-plugin-dav1d libheif-plugin-aomenc
 ```
 If plugins are located in a custom directory, set the `LIBHEIF_PLUGIN_DIRECTORY` environment variable to point to the plugin folder (e.g. `export LIBHEIF_PLUGIN_DIRECTORY=/usr/lib/x86_64-linux-gnu/libheif/plugins`).
+
+### Experimental JPEG XL gain maps
+
+JPEG XL is off by default. This build supports decoding only. CMake checks for the box decoder, `JxlGainMapReadBundle` and the resizable parallel runner. The tests also need the encoder and gain-map writer to generate their inputs.
+
+With `UHDR_ENABLE_JXL=ON`, CMake looks for installed `libjxl` and `libjxl_threads` through `pkg-config`, even when `UHDR_BUILD_DEPS` is on. Some packages include the gain-map headers but lack the corresponding library symbols. If you already have compatible packages, skip the helper below.
+
+For local evaluation on Linux or macOS, [prepare_jxl.sh](../scripts/prepare_jxl.sh) fetches a fixed revision of [libjxl #5015](https://github.com/libjxl/libjxl/pull/5015) and builds shared libraries in a new directory. Install Git, CMake, Ninja, pkg-config, a C++ compiler and development packages for libjpeg, Highway (1.0.7 or later), Brotli and Little CMS 2. Run these commands from the libultrahdr source directory. You can reuse the same prefix across builds.
+
+```sh
+work=$(mktemp -d)
+sh scripts/prepare_jxl.sh "$work/jxl"
+export PKG_CONFIG_PATH="$work/jxl/prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+```
+
+Keep that directory while using these builds. If you also install libultrahdr, make the private libjxl libraries visible to the runtime loader. For a local install, pass `-DCMAKE_INSTALL_RPATH="$work/jxl/prefix/lib"` when configuring libultrahdr. An application linking against the installed library also needs to locate libuhdr itself.
+
+Build and run the JPEG XL tests from the same shell. Disabling HEIF here keeps this example independent of libheif.
+
+```sh
+cmake -S . -B build-jxl -G Ninja -DUHDR_ENABLE_JXL=ON -DUHDR_ENABLE_HEIF=OFF -DUHDR_BUILD_TESTS=ON
+cmake --build build-jxl
+build-jxl/ultrahdr_unit_test --gtest_filter='Jxl*'
+```
+
+Try the 2×2 test image without its 24-byte fuzzer trailer. The SDR result is 16 bytes and the linear half-float result is 32 bytes.
+
+```sh
+dd if=fuzzer/decoder_corpus/jxl_sdr_gain_map.seed of=build-jxl/sample.jxl bs=1 count=187
+build-jxl/ultrahdr_app -m 1 -P -j build-jxl/sample.jxl
+build-jxl/ultrahdr_app -m 1 -j build-jxl/sample.jxl -o 3 -O 3 -z build-jxl/sdr.raw
+build-jxl/ultrahdr_app -m 1 -j build-jxl/sample.jxl -o 0 -O 4 -z build-jxl/linear.raw
+```
+
+For MSVC builds with JPEG XL enabled, CMake applies `/EHc-` only to the decoder helper source so exceptions from libjxl's C-linkage thread-startup call can unwind into partial-pool cleanup. This does not enable exceptions in a no-exceptions build, which keeps the serial decode path. MSVC may print D9025 because `/EHc-` overrides `/EHsc`; the notice is intentional and is not suppressed.
+
+The decoder accepts static SDR-base containers with unsigned integer primary and gain-map samples from 8 through 16 bits. Supported structured profiles use D65 sRGB, Display P3, or BT.2020 primaries; base transfer functions may be sRGB, BT.709, or linear. Straight integer primary alpha is preserved, including when its bit depth differs from the color channels. Custom ICC encodings, HDR-base bundles, animation, and GPU decoding return an unsupported-feature error. Reconstructed linear values are clipped to the library's bounded HDR output range.
+
+For JPEG XL input, the compressed-base getter returns null because the primary is not exposed as a standalone image. The compressed gain-map getter returns the naked JPEG XL map codestream. The decoded-map getter returns an RGBA half-float inspection view with normalized samples; values in that view can be quantized from the source integer precision. Reconstruction uses the decoded integer samples. The bounded UINT16 decode clips and rounds out-of-range FLOAT overshoot from lossy JPEG XL input before reconstruction.
+
+Use the C API to retrieve the half-float gain map. The Java binding reports an unsupported format when asked to return this map.
 
 ### macOS Platform
 

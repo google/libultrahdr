@@ -69,6 +69,13 @@ option_if_not_defined(UHDR_ENABLE_GLES "Build with GPU acceleration " FALSE)
 option_if_not_defined(UHDR_ENABLE_WERROR "Build with -Werror" FALSE)
 option_if_not_defined(UHDR_ENABLE_SMPTE2094_50 "Build with SMPTE 2094-50 support" FALSE)
 option_if_not_defined(UHDR_ENABLE_HEIF "Build with HEIF/AVIF support via libheif" TRUE)
+option_if_not_defined(UHDR_ENABLE_JXL "Build JPEG XL gain-map decoding support" FALSE)
+
+set(UHDR_PKGCONFIG_PRIVATE_REQUIRES "libjpeg")
+if(UHDR_ENABLE_JXL AND MSVC)
+  # libjxl's C-linkage thread startup can throw; cleanup must unwind through this helper.
+  set_property(SOURCE lib/src/jxldecoderhelper.cpp APPEND PROPERTY COMPILE_OPTIONS /EHc-)
+endif()
 
 # These options effect only encoding process.
 # Decoding continues to support both iso and xmp irrespective of this configuration.
@@ -160,6 +167,79 @@ else()
     set(UHDR_ENABLE_STATIC_LINKING ON)
   endif()
 endif()
+if(UHDR_ENABLE_JXL)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(LIBJXL REQUIRED IMPORTED_TARGET libjxl)
+  pkg_check_modules(LIBJXL_THREADS REQUIRED IMPORTED_TARGET libjxl_threads)
+  string(APPEND UHDR_PKGCONFIG_PRIVATE_REQUIRES " libjxl libjxl_threads")
+
+  include(CheckCXXSourceCompiles)
+  set(_UHDR_JXL_SAVED_REQUIRED_INCLUDES "${CMAKE_REQUIRED_INCLUDES}")
+  set(_UHDR_JXL_SAVED_REQUIRED_LIBRARIES "${CMAKE_REQUIRED_LIBRARIES}")
+  set(CMAKE_REQUIRED_INCLUDES ${LIBJXL_INCLUDE_DIRS} ${LIBJXL_THREADS_INCLUDE_DIRS})
+  set(CMAKE_REQUIRED_LIBRARIES PkgConfig::LIBJXL PkgConfig::LIBJXL_THREADS)
+  unset(UHDR_JXL_REQUIRED_APIS CACHE)
+  check_cxx_source_compiles([=[
+    #include <cstddef>
+    #include <cstdint>
+    #include <jxl/color_encoding.h>
+    #include <jxl/decode.h>
+    #include <jxl/gain_map.h>
+    #include <jxl/resizable_parallel_runner.h>
+    int main() {
+      JxlDecoder* decoder = JxlDecoderCreate(nullptr);
+      JxlBoxType box_type{};
+      JxlColorEncoding color_encoding{};
+      JxlGainMapBundle gain_map_bundle{};
+      size_t bundle_size = 0;
+      uint64_t box_size = 0;
+      (void)JxlDecoderSetOutputColorProfile(decoder, &color_encoding, nullptr, 0);
+      void* decode_runner = JxlResizableParallelRunnerCreate(nullptr);
+      JxlResizableParallelRunnerSetThreads(decode_runner, 4);
+      (void)JxlDecoderSetParallelRunner(decoder, JxlResizableParallelRunner, decode_runner);
+      (void)JxlResizableParallelRunnerSuggestThreads(1920, 1080);
+      (void)JxlDecoderSubscribeEvents(decoder, JXL_DEC_BOX_COMPLETE);
+      (void)JxlDecoderSetDecompressBoxes(decoder, JXL_TRUE);
+      (void)JxlDecoderGetBoxType(decoder, box_type, JXL_TRUE);
+      (void)JxlDecoderGetBoxSizeRaw(decoder, &box_size);
+      (void)JxlDecoderGetBoxSizeContents(decoder, &box_size);
+      (void)JxlDecoderSetBoxBuffer(decoder, nullptr, 0);
+      (void)JxlDecoderReleaseBoxBuffer(decoder);
+      (void)JxlGainMapReadBundle(&gain_map_bundle, nullptr, 0, &bundle_size);
+      JxlDecoderDestroy(decoder);
+      JxlResizableParallelRunnerDestroy(decode_runner);
+      return 0;
+    }
+  ]=] UHDR_JXL_REQUIRED_APIS)
+  if(UHDR_BUILD_TESTS)
+    unset(UHDR_JXL_TEST_APIS CACHE)
+    check_cxx_source_compiles([=[
+      #include <cstddef>
+      #include <cstdint>
+      #include <jxl/encode.h>
+      #include <jxl/gain_map.h>
+      int main() {
+        JxlEncoder* encoder = JxlEncoderCreate(nullptr);
+        JxlGainMapBundle bundle{};
+        size_t size = 0;
+        (void)JxlGainMapGetBundleSize(&bundle, &size);
+        (void)JxlGainMapWriteBundle(&bundle, nullptr, 0, &size);
+        JxlEncoderDestroy(encoder);
+        return 0;
+      }
+    ]=] UHDR_JXL_TEST_APIS)
+    if(NOT UHDR_JXL_TEST_APIS)
+      message(FATAL_ERROR "JPEG XL tests require the libjxl encoder and gain-map bundle size/write APIs")
+    endif()
+  endif()
+  set(CMAKE_REQUIRED_INCLUDES "${_UHDR_JXL_SAVED_REQUIRED_INCLUDES}")
+  set(CMAKE_REQUIRED_LIBRARIES "${_UHDR_JXL_SAVED_REQUIRED_LIBRARIES}")
+  if(NOT UHDR_JXL_REQUIRED_APIS)
+    message(FATAL_ERROR
+      "UHDR_ENABLE_JXL requires libjxl with structured output profiles, box buffering/events, JxlGainMapReadBundle, and the resizable parallel runner")
+  endif()
+endif()
+
 if(UHDR_ENABLE_LOGS)
   add_compile_options(-DLOG_NDEBUG)
 endif()
@@ -548,6 +628,9 @@ file(GLOB IMAGE_IO_SRCS_LIST "${THIRD_PARTY_DIR}/image_io/src/**/*.cc")
 
 set(PRIVATE_INCLUDE_DIR ${SOURCE_DIR}/include/ ${EXPORT_INCLUDE_DIR} ${JPEG_INCLUDE_DIRS})
 set(PRIVATE_LINK_LIBS ${JPEG_LIBRARIES} Threads::Threads)
+if(UHDR_ENABLE_JXL)
+  list(APPEND PRIVATE_LINK_LIBS PkgConfig::LIBJXL PkgConfig::LIBJXL_THREADS)
+endif()
 if(UHDR_ENABLE_SMPTE2094_50)
   list(APPEND PRIVATE_LINK_LIBS smpte2094_50_utils)
 endif()
@@ -681,6 +764,13 @@ target_include_directories(${IMAGEIO_TARGET_NAME} PRIVATE
 set(UHDR_CORE_LIB_NAME core)
 add_library(${UHDR_CORE_LIB_NAME} STATIC ${UHDR_CORE_SRCS_LIST})
 target_compile_options(${UHDR_CORE_LIB_NAME} PRIVATE ${UHDR_WERROR_FLAGS})
+if(UHDR_ENABLE_JXL)
+  target_compile_definitions(${UHDR_CORE_LIB_NAME} PRIVATE UHDR_ENABLE_JXL)
+  # Prefer the selected JXL headers over other dependencies' include directories.
+  set_property(TARGET ${UHDR_CORE_LIB_NAME} PROPERTY NO_SYSTEM_FROM_IMPORTED TRUE)
+  target_include_directories(${UHDR_CORE_LIB_NAME} BEFORE PRIVATE
+    ${LIBJXL_INCLUDE_DIRS} ${LIBJXL_THREADS_INCLUDE_DIRS})
+endif()
 if(NOT JPEG_FOUND)
   add_dependencies(${UHDR_CORE_LIB_NAME} ${JPEGTURBO_TARGET_NAME})
 endif()
@@ -744,6 +834,12 @@ endif()
 
 if(UHDR_BUILD_TESTS)
   add_executable(ultrahdr_unit_test ${UHDR_TEST_SRCS_LIST})
+  if(UHDR_ENABLE_JXL)
+    target_compile_definitions(ultrahdr_unit_test PRIVATE UHDR_ENABLE_JXL)
+    set_property(TARGET ultrahdr_unit_test PROPERTY NO_SYSTEM_FROM_IMPORTED TRUE)
+    target_include_directories(ultrahdr_unit_test BEFORE PRIVATE
+      ${LIBJXL_INCLUDE_DIRS} ${LIBJXL_THREADS_INCLUDE_DIRS})
+  endif()
   add_dependencies(ultrahdr_unit_test ${GTEST_TARGET_NAME} ${UHDR_CORE_LIB_NAME})
   if(TARGET libheif)
     add_dependencies(ultrahdr_unit_test ${LIBHEIF_TARGET_NAME})

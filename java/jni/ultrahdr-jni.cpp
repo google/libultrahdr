@@ -716,6 +716,8 @@ Java_com_google_media_codecs_ultrahdr_UltraHDRDecoder_getDecodedGainMapImageNati
   uhdr_raw_image_t *gainmapImg = uhdr_get_decoded_gainmap_image((uhdr_codec_private_t *)handle);
   RET_VAL_IF_TRUE(gainmapImg == nullptr, "java/io/IOException",
                   "uhdr_decode() is not yet called or it has returned with error", nullptr)
+  RET_VAL_IF_TRUE(gainmapImg->fmt == UHDR_IMG_FMT_64bppRGBAHalfFloat, "java/io/IOException",
+                  "half-float gain maps are not supported by the Java binding", nullptr)
   int bpp = gainmapImg->fmt == UHDR_IMG_FMT_32bppRGBA8888 ? 4 : 1;
   jbyteArray data = env->NewByteArray(gainmapImg->stride[UHDR_PLANE_PACKED] * gainmapImg->h * bpp);
   jbyte *dataptr = env->GetByteArrayElements(data, nullptr);
