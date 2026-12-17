@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <utility>
 #include "ultrahdr_api.h"
 
 #include "ultrahdr/gainmapmath.h"
@@ -3376,6 +3377,101 @@ TEST(JpegRTest, CopyJpegWithoutExifValidatesInputsAndStripsSegment) {
   const std::vector<uint8_t> expected = {0xff, 0xd8, 0xff, 0xd9};
   ASSERT_EQ(dst.data_sz, expected.size());
   EXPECT_EQ(std::memcmp(dst.data, expected.data(), expected.size()), 0);
+}
+
+TEST(JpegRTest, ApplyGainMapHandlesDegenerateCapacityRange) {
+  constexpr unsigned int kSdrDim = 4;
+  uhdr_raw_image_ext_t sdr(UHDR_IMG_FMT_32bppRGBA8888, UHDR_CG_BT_709, UHDR_CT_SRGB,
+                           UHDR_CR_FULL_RANGE, kSdrDim, kSdrDim, 1);
+  std::memset(sdr.planes[UHDR_PLANE_PACKED], 128,
+              static_cast<size_t>(sdr.stride[UHDR_PLANE_PACKED]) * kSdrDim * 4);
+
+  uint8_t gm_pixel = 128;
+  uhdr_raw_image_t gm{};
+  gm.fmt = UHDR_IMG_FMT_8bppYCbCr400;
+  gm.cg = UHDR_CG_BT_709;
+  gm.ct = UHDR_CT_UNSPECIFIED;
+  gm.range = UHDR_CR_FULL_RANGE;
+  gm.w = 1;
+  gm.h = 1;
+  gm.planes[UHDR_PLANE_Y] = &gm_pixel;
+  gm.stride[UHDR_PLANE_Y] = 1;
+
+  uhdr_gainmap_metadata_ext_t metadata(kJpegrVersion);
+  for (int i = 0; i < 3; ++i) {
+    metadata.min_content_boost[i] = 1.0f;
+    metadata.max_content_boost[i] = 4.0f;
+    metadata.gamma[i] = 1.0f;
+    metadata.offset_sdr[i] = 0.0f;
+    metadata.offset_hdr[i] = 0.0f;
+  }
+  const float cap_min = 256.0f;
+  const float display_boost = std::nextafter(cap_min, 257.0f);
+  const float cap_max = std::nextafter(display_boost, 257.0f);
+  ASSERT_LT(cap_min, display_boost);
+  ASSERT_LT(display_boost, cap_max);
+  metadata.hdr_capacity_min = cap_min;
+  // Passes hdr_capacity_max > hdr_capacity_min while log2(max) - log2(min) and
+  // log2(display_boost) - log2(min) both cancel to 0.0f in float32; double
+  // precision yields weight ~= 0.5 instead of 0/0 NaN or 0.
+  metadata.hdr_capacity_max = cap_max;
+  metadata.use_base_cg = true;
+
+  uhdr_raw_image_ext_t dest(UHDR_IMG_FMT_64bppRGBAHalfFloat, UHDR_CG_BT_709, UHDR_CT_LINEAR,
+                            UHDR_CR_FULL_RANGE, kSdrDim, kSdrDim, 1);
+  uhdr_raw_image_ext_t dest_zero(UHDR_IMG_FMT_64bppRGBAHalfFloat, UHDR_CG_BT_709, UHDR_CT_LINEAR,
+                                 UHDR_CR_FULL_RANGE, kSdrDim, kSdrDim, 1);
+
+  JpegR jpegr;
+  uhdr_error_info_t status = jpegr.applyGainMap(
+      &sdr, &gm, &metadata, UHDR_CT_LINEAR, UHDR_IMG_FMT_64bppRGBAHalfFloat, display_boost, &dest);
+  EXPECT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+  uhdr_error_info_t status_zero = jpegr.applyGainMap(
+      &sdr, &gm, &metadata, UHDR_CT_LINEAR, UHDR_IMG_FMT_64bppRGBAHalfFloat, cap_min, &dest_zero);
+  EXPECT_EQ(status_zero.error_code, UHDR_CODEC_OK) << status_zero.detail;
+
+  const uint16_t* out_px = static_cast<const uint16_t*>(dest.planes[UHDR_PLANE_PACKED]);
+  const uint16_t* zero_px = static_cast<const uint16_t*>(dest_zero.planes[UHDR_PLANE_PACKED]);
+  for (int c = 0; c < 3; ++c) {
+    EXPECT_NE(out_px[c] & 0x7C00u, 0x7C00u) << "channel " << c;
+    // Positive IEEE 754 half-floats preserve order as uint16_t; weight ~= 0.5
+    // must boost pixels strictly above the weight == 0 baseline.
+    EXPECT_GT(out_px[c], zero_px[c]) << "channel " << c;
+  }
+}
+
+TEST(JpegRTest, DataStructAndWriteRejectOverflowAndSupportSafeCopy) {
+  DataStruct empty(0);
+  EXPECT_EQ(empty.getLength(), 0u);
+  EXPECT_EQ(empty.getBytesWritten(), 0u);
+  EXPECT_TRUE(empty.write(nullptr, 0));
+  EXPECT_FALSE(empty.write8(1));
+
+  DataStruct buf(8);
+  EXPECT_TRUE(buf.write32(0x11223344u));
+  EXPECT_EQ(buf.getBytesWritten(), 4u);
+  // Overflowing size_t addition (writePos + SIZE_MAX wraps below capacity) must be rejected.
+  uint8_t dummy = 0;
+  EXPECT_FALSE(buf.write(&dummy, SIZE_MAX));
+  EXPECT_FALSE(buf.write(nullptr, 4));
+
+  // Rule-of-Zero copy and move ownership must be safe under ASan (no double-free).
+  DataStruct buf_copy(buf);
+  EXPECT_EQ(buf_copy.getLength(), 8u);
+  EXPECT_EQ(buf_copy.getBytesWritten(), 4u);
+
+  DataStruct buf_move(std::move(buf_copy));
+  EXPECT_EQ(buf_move.getLength(), 8u);
+  EXPECT_EQ(buf_move.getBytesWritten(), 4u);
+
+  uint8_t out_bytes[8] = {};
+  uhdr_compressed_image_t dest{};
+  dest.data = out_bytes;
+  dest.capacity = sizeof(out_bytes);
+  size_t pos = 4;
+  uhdr_error_info_t status = Write(&dest, &dummy, SIZE_MAX, pos);
+  EXPECT_EQ(status.error_code, UHDR_CODEC_MEM_ERROR);
+  EXPECT_EQ(pos, 4u);
 }
 
 }  // namespace ultrahdr

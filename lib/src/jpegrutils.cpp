@@ -39,22 +39,11 @@ static inline string Name(const string& prefix, const string& suffix) {
   return ss.str();
 }
 
-DataStruct::DataStruct(size_t s) {
-  data = malloc(s);
-  length = s;
-  memset(data, 0, s);
-  writePos = 0;
-}
+DataStruct::DataStruct(size_t s) : data(s, 0), writePos(0) {}
 
-DataStruct::~DataStruct() {
-  if (data != nullptr) {
-    free(data);
-  }
-}
+void* DataStruct::getData() { return data.data(); }
 
-void* DataStruct::getData() { return data; }
-
-size_t DataStruct::getLength() { return length; }
+size_t DataStruct::getLength() { return data.size(); }
 
 size_t DataStruct::getBytesWritten() { return writePos; }
 
@@ -74,12 +63,15 @@ bool DataStruct::write32(uint32_t value) {
 }
 
 bool DataStruct::write(const void* src, size_t size) {
-  if (writePos + size > length) {
-    ALOGE("Writing out of boundary: write position: %zd, size: %zd, capacity: %zd", writePos, size,
-          length);
+  if (size == 0) {
+    return true;
+  }
+  if (src == nullptr || writePos > data.size() || size > data.size() - writePos) {
+    ALOGE("Writing out of boundary: write position: %zu, size: %zu, capacity: %zu", writePos, size,
+          data.size());
     return false;
   }
-  memcpy((uint8_t*)data + writePos, src, size);
+  memcpy(data.data() + writePos, src, size);
   writePos += size;
   return true;
 }
@@ -89,19 +81,30 @@ bool DataStruct::write(const void* src, size_t size) {
  */
 uhdr_error_info_t Write(uhdr_compressed_image_t* destination, const void* source, size_t length,
                         size_t& position) {
-  if (position + length > destination->capacity) {
+  if (destination == nullptr ||
+      (length > 0 && (destination->data == nullptr || source == nullptr))) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "received nullptr for destination or source buffer");
+    return status;
+  }
+  if (position > destination->capacity || length > destination->capacity - position) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_MEM_ERROR;
     status.has_detail = 1;
     snprintf(status.detail, sizeof status.detail,
-             "output buffer to store compressed data is too small: write position: %zd, size: %zd, "
-             "capacity: %zd",
+             "output buffer to store compressed data is too small: write position: %zu, size: %zu, "
+             "capacity: %zu",
              position, length, destination->capacity);
     return status;
   }
 
-  memcpy((uint8_t*)destination->data + sizeof(uint8_t) * position, source, length);
-  position += length;
+  if (length > 0) {
+    memcpy((uint8_t*)destination->data + position, source, length);
+    position += length;
+  }
   return g_no_error;
 }
 
