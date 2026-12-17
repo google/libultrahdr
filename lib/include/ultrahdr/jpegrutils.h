@@ -11,6 +11,8 @@
 #ifndef ULTRAHDR_JPEGRUTILS_H
 #define ULTRAHDR_JPEGRUTILS_H
 
+#include <vector>
+
 #include "ultrahdr/jpegr.h"
 
 #if (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
@@ -44,13 +46,11 @@ static inline uint16_t EndianSwap16(uint16_t value) {
  */
 class DataStruct {
  private:
-  void* data;
+  std::vector<uint8_t> data;
   size_t writePos;
-  size_t length;
 
  public:
-  DataStruct(size_t s);
-  ~DataStruct();
+  explicit DataStruct(size_t s);
 
   void* getData();
   size_t getLength();
