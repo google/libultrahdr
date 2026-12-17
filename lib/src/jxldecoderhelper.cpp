@@ -242,33 +242,28 @@ uhdr_error_info_t validateBaseBasicInfo(JxlDecoder* decoder, const JxlBasicInfo&
   return g_no_error;
 }
 
-uhdr_error_info_t getStructuredProfile(JxlDecoder* decoder, const JxlBasicInfo& basic,
-                                       bool is_gain_map, JxlColorEncoding* original,
-                                       SupportedProfile* profile) {
-  if (decoder == nullptr || original == nullptr || profile == nullptr) {
+uhdr_error_info_t setAndVerifyStructuredProfile(JxlDecoder* decoder, const JxlBasicInfo& basic,
+                                                 bool is_gain_map, SupportedProfile* profile) {
+  if (decoder == nullptr || profile == nullptr) {
     return invalidInput("missing JPEG XL color profile destination");
   }
-  if (JxlDecoderGetColorAsEncodedProfile(decoder, JXL_COLOR_PROFILE_TARGET_ORIGINAL, original) !=
+  JxlColorEncoding original{};
+  if (JxlDecoderGetColorAsEncodedProfile(decoder, JXL_COLOR_PROFILE_TARGET_ORIGINAL, &original) !=
       JXL_DEC_SUCCESS) {
     return unsupported("JPEG XL custom ICC profiles are unsupported");
   }
-  if ((basic.num_color_channels == 1 && original->color_space != JXL_COLOR_SPACE_GRAY) ||
-      (basic.num_color_channels == 3 && original->color_space != JXL_COLOR_SPACE_RGB)) {
+  if ((basic.num_color_channels == 1 && original.color_space != JXL_COLOR_SPACE_GRAY) ||
+      (basic.num_color_channels == 3 && original.color_space != JXL_COLOR_SPACE_RGB)) {
     return unsupported("JPEG XL sample channels do not match their structured color profile");
   }
-  if (!getSupportedGamut(*original, basic.num_color_channels == 1, &profile->gamut)) {
+  if (!getSupportedGamut(original, basic.num_color_channels == 1, &profile->gamut)) {
     return unsupported("JPEG XL color primaries and white point are unsupported");
   }
-  if (!getSupportedBaseTransfer(*original, &profile->transfer)) {
+  if (!getSupportedBaseTransfer(original, &profile->transfer)) {
     return unsupported(
         is_gain_map ? "JPEG XL map transfer function must be structured sRGB, BT.709, or linear"
                     : "JPEG XL base transfer function must be sRGB, BT.709, or linear");
   }
-  return g_no_error;
-}
-
-uhdr_error_info_t requestAndVerifyOriginalProfile(JxlDecoder* decoder,
-                                                  const JxlColorEncoding& original) {
   if (JxlDecoderSetOutputColorProfile(decoder, &original, nullptr, 0) != JXL_DEC_SUCCESS) {
     return unsupported("libjxl cannot provide the requested original JPEG XL sample encoding");
   }
@@ -422,7 +417,6 @@ uhdr_error_info_t finishTargetBox(JxlDecoder* decoder, BoxContents* box, bool* h
 struct ParsedJxl {
   JxlGainMapInfo public_info;
   JxlBasicInfo base_basic{};
-  JxlColorEncoding base_encoding{};
   SupportedProfile base_profile{};
   uhdr_color_gamut_t alternate_gamut = UHDR_CG_UNSPECIFIED;
   uhdr_gainmap_metadata_ext_t metadata;
@@ -482,9 +476,8 @@ uhdr_error_info_t parseGainMapBundle(ParsedJxl* parsed, const std::vector<uint8_
 }
 
 uhdr_error_info_t probeGainMapCodestream(const std::vector<uint8_t>& codestream,
-                                         JxlBasicInfo* basic, SupportedProfile* profile) {
-  if (codestream.empty() || codestream.size() > kMaxInputBytes || basic == nullptr ||
-      profile == nullptr) {
+                                         JxlBasicInfo* basic) {
+  if (codestream.empty() || codestream.size() > kMaxInputBytes || basic == nullptr) {
     return invalidInput("invalid JPEG XL gain-map codestream");
   }
   DecoderPtr decoder = makeDecoder();
@@ -513,9 +506,8 @@ uhdr_error_info_t probeGainMapCodestream(const std::vector<uint8_t>& codestream,
     } else if (result == JXL_DEC_COLOR_ENCODING) {
       if (!have_basic)
         return invalidInput("gain-map color profile appeared before basic information");
-      JxlColorEncoding original{};
-      UHDR_ERR_CHECK(getStructuredProfile(decoder.get(), *basic, true, &original, profile));
-      UHDR_ERR_CHECK(requestAndVerifyOriginalProfile(decoder.get(), original));
+      SupportedProfile profile{};
+      UHDR_ERR_CHECK(setAndVerifyStructuredProfile(decoder.get(), *basic, true, &profile));
       have_profile = true;
       break;
     } else if (result == JXL_DEC_SUCCESS) {
@@ -568,9 +560,8 @@ uhdr_error_info_t parseJxlContainer(const uhdr_compressed_image_t* image, Parsed
     } else if (result == JXL_DEC_COLOR_ENCODING) {
       if (!have_basic)
         return invalidInput("JPEG XL color profile appeared before basic information");
-      UHDR_ERR_CHECK(getStructuredProfile(decoder.get(), parsed->base_basic, false,
-                                          &parsed->base_encoding, &parsed->base_profile));
-      UHDR_ERR_CHECK(requestAndVerifyOriginalProfile(decoder.get(), parsed->base_encoding));
+      UHDR_ERR_CHECK(setAndVerifyStructuredProfile(decoder.get(), parsed->base_basic, false,
+                                                  &parsed->base_profile));
       UHDR_ERR_CHECK(appendIccIfAvailable(decoder.get(), &parsed->public_info.icc));
       have_profile = true;
     } else if (result == JXL_DEC_BOX) {
@@ -616,9 +607,7 @@ uhdr_error_info_t parseJxlContainer(const uhdr_compressed_image_t* image, Parsed
   UHDR_ERR_CHECK(parseGainMapBundle(parsed, gain_map_box));
 
   JxlBasicInfo map_basic{};
-  SupportedProfile map_profile{};
-  UHDR_ERR_CHECK(
-      probeGainMapCodestream(parsed->public_info.gainmap_codestream, &map_basic, &map_profile));
+  UHDR_ERR_CHECK(probeGainMapCodestream(parsed->public_info.gainmap_codestream, &map_basic));
   parsed->public_info.width = parsed->base_basic.xsize;
   parsed->public_info.height = parsed->base_basic.ysize;
   parsed->public_info.gainmap_width = map_basic.xsize;
@@ -631,7 +620,6 @@ uhdr_error_info_t parseJxlContainer(const uhdr_compressed_image_t* image, Parsed
 
 struct DecodedPixels {
   JxlBasicInfo basic{};
-  JxlColorEncoding encoding{};
   SupportedProfile profile{};
   size_t channels = 0;
   bool has_alpha = false;
@@ -683,9 +671,8 @@ uhdr_error_info_t decodeJxlPixels(const uint8_t* data, size_t data_size, bool ex
     } else if (result == JXL_DEC_COLOR_ENCODING) {
       if (!have_basic)
         return invalidInput("JPEG XL color profile appeared before basic information");
-      UHDR_ERR_CHECK(getStructuredProfile(decoder.get(), decoded->basic, is_gain_map,
-                                          &decoded->encoding, &decoded->profile));
-      UHDR_ERR_CHECK(requestAndVerifyOriginalProfile(decoder.get(), decoded->encoding));
+      UHDR_ERR_CHECK(setAndVerifyStructuredProfile(decoder.get(), decoded->basic, is_gain_map,
+                                                  &decoded->profile));
       have_profile = true;
     } else if (result == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
       if (!have_basic || !have_profile)

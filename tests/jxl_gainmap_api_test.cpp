@@ -408,20 +408,22 @@ struct DecoderDeleter {
 
 using DecoderPtr = std::unique_ptr<uhdr_codec_private_t, DecoderDeleter>;
 
-uhdr_compressed_image_t asCompressedImage(std::vector<uint8_t>* bytes) {
-  uhdr_compressed_image_t image{};
-  image.data = bytes->data();
-  image.data_sz = bytes->size();
-  image.capacity = bytes->size();
-  image.cg = UHDR_CG_UNSPECIFIED;
-  image.ct = UHDR_CT_UNSPECIFIED;
-  image.range = UHDR_CR_UNSPECIFIED;
-  return image;
+uhdr_error_info_t setFixture(uhdr_codec_private_t* decoder, std::vector<uint8_t>& fixture) {
+  uhdr_compressed_image_t input{};
+  input.data = fixture.data();
+  input.data_sz = fixture.size();
+  input.capacity = fixture.size();
+  input.cg = UHDR_CG_UNSPECIFIED;
+  input.ct = UHDR_CT_UNSPECIFIED;
+  input.range = UHDR_CR_UNSPECIFIED;
+  return uhdr_dec_set_image(decoder, &input);
 }
 
-uhdr_error_info_t setFixture(uhdr_codec_private_t* decoder, std::vector<uint8_t>& fixture) {
-  uhdr_compressed_image_t input = asCompressedImage(&fixture);
-  return uhdr_dec_set_image(decoder, &input);
+void setLinearOutput(uhdr_codec_private_t* decoder, float boost) {
+  ASSERT_EQ(uhdr_dec_set_out_img_format(decoder, UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code,
+            UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder, UHDR_CT_LINEAR).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_dec_set_out_max_display_boost(decoder, boost).error_code, UHDR_CODEC_OK);
 }
 
 size_t makeFinalGainMapBoxUnknownLength(std::vector<uint8_t>& fixture, bool compressed) {
@@ -496,16 +498,10 @@ TEST(JxlGainMapApiTest, ProbesAndDecodesSyntheticMonoAndRgbBundles) {
     EXPECT_EQ(JxlSignatureCheck(fixture.data(), fixture.size()), JXL_SIG_CONTAINER);
     EXPECT_EQ(uhdr_is_supported_gainmap_image(fixture.data(), fixture.size()), 1);
 
-    uhdr_compressed_image_t input = asCompressedImage(&fixture);
     DecoderPtr decoder(uhdr_create_decoder());
     ASSERT_NE(decoder, nullptr);
-    ASSERT_EQ(
-        uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code,
-        UHDR_CODEC_OK);
-    ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder.get(), UHDR_CT_LINEAR).error_code,
-              UHDR_CODEC_OK);
-    ASSERT_EQ(uhdr_dec_set_out_max_display_boost(decoder.get(), 2.0f).error_code, UHDR_CODEC_OK);
-    ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+    ASSERT_NO_FATAL_FAILURE(setLinearOutput(decoder.get(), 2.0f));
+    ASSERT_EQ(setFixture(decoder.get(), fixture).error_code, UHDR_CODEC_OK);
     ASSERT_EQ(uhdr_dec_probe(decoder.get()).error_code, UHDR_CODEC_OK);
     EXPECT_EQ(uhdr_dec_get_image_width(decoder.get()), 2);
     EXPECT_EQ(uhdr_dec_get_image_height(decoder.get()), 2);
@@ -600,16 +596,10 @@ TEST(JxlGainMapApiTest, SupportsD65PrimariesAndSrgbBt709LinearBaseTransfers) {
       std::vector<uint8_t> fixture = makeJxlGainMapFixture(options, &metadata);
       ASSERT_FALSE(fixture.empty());
 
-      uhdr_compressed_image_t input = asCompressedImage(&fixture);
       DecoderPtr decoder(uhdr_create_decoder());
       ASSERT_NE(decoder, nullptr);
-      ASSERT_EQ(
-          uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code,
-          UHDR_CODEC_OK);
-      ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder.get(), UHDR_CT_LINEAR).error_code,
-                UHDR_CODEC_OK);
-      ASSERT_EQ(uhdr_dec_set_out_max_display_boost(decoder.get(), 1.0f).error_code, UHDR_CODEC_OK);
-      ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+      ASSERT_NO_FATAL_FAILURE(setLinearOutput(decoder.get(), 1.0f));
+      ASSERT_EQ(setFixture(decoder.get(), fixture).error_code, UHDR_CODEC_OK);
       ASSERT_EQ(uhdr_decode(decoder.get()).error_code, UHDR_CODEC_OK);
 
       uhdr_raw_image_t* output = uhdr_get_decoded_image(decoder.get());
@@ -633,7 +623,6 @@ TEST(JxlGainMapApiTest, AppliesGainAtZeroIntermediateAndFullHeadroomAcrossOutput
   const float boosts[] = {1.0f, 1.5f, 2.0f};
   for (size_t pair = 0; pair < 4; ++pair) {
     for (float boost : boosts) {
-      uhdr_compressed_image_t input = asCompressedImage(&fixture);
       DecoderPtr decoder(uhdr_create_decoder());
       ASSERT_NE(decoder, nullptr);
       ASSERT_EQ(uhdr_dec_set_out_img_format(decoder.get(), formats[pair]).error_code,
@@ -641,7 +630,7 @@ TEST(JxlGainMapApiTest, AppliesGainAtZeroIntermediateAndFullHeadroomAcrossOutput
       ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder.get(), transfers[pair]).error_code,
                 UHDR_CODEC_OK);
       ASSERT_EQ(uhdr_dec_set_out_max_display_boost(decoder.get(), boost).error_code, UHDR_CODEC_OK);
-      ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+      ASSERT_EQ(setFixture(decoder.get(), fixture).error_code, UHDR_CODEC_OK);
       ASSERT_EQ(uhdr_decode(decoder.get()).error_code, UHDR_CODEC_OK);
 
       uhdr_raw_image_t* output = uhdr_get_decoded_image(decoder.get());
@@ -706,16 +695,10 @@ TEST(JxlGainMapApiTest, AppliesRgbGainInTheSignaledColorSpace) {
     const std::array<double, 3> expected_base = linearSrgbToDisplayP3(base);
     std::array<uint16_t, 3> zero_weight_output{};
     for (float boost : {1.0f, 1.001f, 2.0f}) {
-      uhdr_compressed_image_t input = asCompressedImage(&fixture);
       DecoderPtr decoder(uhdr_create_decoder());
       ASSERT_NE(decoder, nullptr);
-      ASSERT_EQ(
-          uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code,
-          UHDR_CODEC_OK);
-      ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder.get(), UHDR_CT_LINEAR).error_code,
-                UHDR_CODEC_OK);
-      ASSERT_EQ(uhdr_dec_set_out_max_display_boost(decoder.get(), boost).error_code, UHDR_CODEC_OK);
-      ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+      ASSERT_NO_FATAL_FAILURE(setLinearOutput(decoder.get(), boost));
+      ASSERT_EQ(setFixture(decoder.get(), fixture).error_code, UHDR_CODEC_OK);
       ASSERT_EQ(uhdr_decode(decoder.get()).error_code, UHDR_CODEC_OK);
 
       uhdr_raw_image_t* output = uhdr_get_decoded_image(decoder.get());
@@ -758,15 +741,10 @@ TEST(JxlGainMapApiTest, AdjacentSixteenBitMapCodesCanChangeLinearReconstruction)
   uhdr_gainmap_metadata_frac metadata{};
   std::vector<uint8_t> fixture = makeJxlGainMapFixture(options, &metadata);
   ASSERT_FALSE(fixture.empty());
-  uhdr_compressed_image_t input = asCompressedImage(&fixture);
   DecoderPtr decoder(uhdr_create_decoder());
   ASSERT_NE(decoder, nullptr);
-  ASSERT_EQ(uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code,
-            UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder.get(), UHDR_CT_LINEAR).error_code,
-            UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_out_max_display_boost(decoder.get(), 2.0f).error_code, UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+  ASSERT_NO_FATAL_FAILURE(setLinearOutput(decoder.get(), 2.0f));
+  ASSERT_EQ(setFixture(decoder.get(), fixture).error_code, UHDR_CODEC_OK);
   const uhdr_error_info_t decode_status = uhdr_decode(decoder.get());
   ASSERT_EQ(decode_status.error_code, UHDR_CODEC_OK) << decode_status.detail;
   uhdr_raw_image_t* output = uhdr_get_decoded_image(decoder.get());
@@ -791,15 +769,10 @@ TEST(JxlGainMapApiTest, ConstantDownsampledMapUsesEdgeClampingWithUnitGamma) {
   uhdr_gainmap_metadata_frac metadata{};
   std::vector<uint8_t> fixture = makeJxlGainMapFixture(options, &metadata);
   ASSERT_FALSE(fixture.empty());
-  uhdr_compressed_image_t input = asCompressedImage(&fixture);
   DecoderPtr decoder(uhdr_create_decoder());
   ASSERT_NE(decoder, nullptr);
-  ASSERT_EQ(uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code,
-            UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder.get(), UHDR_CT_LINEAR).error_code,
-            UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_out_max_display_boost(decoder.get(), 2.0f).error_code, UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+  ASSERT_NO_FATAL_FAILURE(setLinearOutput(decoder.get(), 2.0f));
+  ASSERT_EQ(setFixture(decoder.get(), fixture).error_code, UHDR_CODEC_OK);
   ASSERT_EQ(uhdr_dec_probe(decoder.get()).error_code, UHDR_CODEC_OK);
   EXPECT_EQ(uhdr_dec_get_gainmap_width(decoder.get()), 1);
   EXPECT_EQ(uhdr_dec_get_gainmap_height(decoder.get()), 1);
@@ -825,10 +798,9 @@ TEST(JxlGainMapApiTest, UnsupportedProfilesHdrBaseAndResetDoNotLeakProbeState) {
     uhdr_gainmap_metadata_frac metadata{};
     std::vector<uint8_t> fixture = makeJxlGainMapFixture(options, &metadata);
     ASSERT_FALSE(fixture.empty());
-    uhdr_compressed_image_t input = asCompressedImage(&fixture);
     DecoderPtr decoder(uhdr_create_decoder());
     ASSERT_NE(decoder, nullptr);
-    ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(setFixture(decoder.get(), fixture).error_code, UHDR_CODEC_OK);
     EXPECT_EQ(uhdr_dec_probe(decoder.get()).error_code, UHDR_CODEC_UNSUPPORTED_FEATURE)
         << "expected unsupported status for " << (hdr_base ? "HDR-base metadata" : "PQ base");
     EXPECT_EQ(uhdr_dec_get_gainmap_metadata(decoder.get()), nullptr);
@@ -837,17 +809,16 @@ TEST(JxlGainMapApiTest, UnsupportedProfilesHdrBaseAndResetDoNotLeakProbeState) {
   uhdr_gainmap_metadata_frac metadata{};
   std::vector<uint8_t> fixture = makeJxlGainMapFixture(JxlFixtureOptions{}, &metadata);
   ASSERT_FALSE(fixture.empty());
-  uhdr_compressed_image_t input = asCompressedImage(&fixture);
   DecoderPtr decoder(uhdr_create_decoder());
   ASSERT_NE(decoder, nullptr);
-  ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(setFixture(decoder.get(), fixture).error_code, UHDR_CODEC_OK);
   ASSERT_EQ(uhdr_dec_probe(decoder.get()).error_code, UHDR_CODEC_OK);
   ASSERT_NE(uhdr_dec_get_gainmap_image(decoder.get()), nullptr);
   uhdr_reset_decoder(decoder.get());
   EXPECT_EQ(uhdr_dec_get_gainmap_image(decoder.get()), nullptr);
   EXPECT_EQ(uhdr_dec_get_gainmap_metadata(decoder.get()), nullptr);
   EXPECT_EQ(uhdr_dec_get_image_width(decoder.get()), -1);
-  ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(setFixture(decoder.get(), fixture).error_code, UHDR_CODEC_OK);
   ASSERT_EQ(uhdr_dec_probe(decoder.get()).error_code, UHDR_CODEC_OK);
   EXPECT_NE(uhdr_dec_get_gainmap_image(decoder.get()), nullptr);
 }
@@ -857,15 +828,10 @@ TEST(JxlGainMapApiTest, RotationKeepsDecodedImageAndMapInTheSameOrientation) {
   uhdr_gainmap_metadata_frac metadata{};
   std::vector<uint8_t> fixture = makeJxlGainMapFixture(options, &metadata);
   ASSERT_FALSE(fixture.empty());
-  uhdr_compressed_image_t input = asCompressedImage(&fixture);
   DecoderPtr decoder(uhdr_create_decoder());
   ASSERT_NE(decoder, nullptr);
-  ASSERT_EQ(uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code,
-            UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder.get(), UHDR_CT_LINEAR).error_code,
-            UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_out_max_display_boost(decoder.get(), 2.0f).error_code, UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+  ASSERT_NO_FATAL_FAILURE(setLinearOutput(decoder.get(), 2.0f));
+  ASSERT_EQ(setFixture(decoder.get(), fixture).error_code, UHDR_CODEC_OK);
   ASSERT_EQ(uhdr_add_effect_rotate(decoder.get(), 90).error_code, UHDR_CODEC_OK);
   ASSERT_EQ(uhdr_decode(decoder.get()).error_code, UHDR_CODEC_OK);
 
@@ -903,10 +869,9 @@ TEST(JxlGainMapApiTest, RejectsTruncatedBundleWithoutPublishingProbeState) {
   std::vector<uint8_t> fixture = makeJxlGainMapFixture(JxlFixtureOptions{}, &metadata);
   ASSERT_GT(fixture.size(), 16u);
   fixture.resize(fixture.size() - 1);
-  uhdr_compressed_image_t input = asCompressedImage(&fixture);
   DecoderPtr decoder(uhdr_create_decoder());
   ASSERT_NE(decoder, nullptr);
-  ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(setFixture(decoder.get(), fixture).error_code, UHDR_CODEC_OK);
   EXPECT_NE(uhdr_dec_probe(decoder.get()).error_code, UHDR_CODEC_OK);
   EXPECT_EQ(uhdr_dec_get_gainmap_metadata(decoder.get()), nullptr);
   EXPECT_EQ(uhdr_is_supported_gainmap_image(fixture.data(), fixture.size()), 0);
@@ -1045,14 +1010,10 @@ TEST(JxlGainMapApiTest, MissingAlternateEncodingInheritsP3PrimaryGamut) {
 TEST(JxlGainMapApiTest, ResizePreservesAllBaseAndMapQuadrants) {
   std::vector<uint8_t> fixture = makeJxlGainMapFixture(JxlFixtureOptions{}, nullptr);
   ASSERT_FALSE(fixture.empty());
-  uhdr_compressed_image_t input = asCompressedImage(&fixture);
   DecoderPtr decoder(uhdr_create_decoder());
   ASSERT_NE(decoder, nullptr);
-  ASSERT_EQ(uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code,
-            UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder.get(), UHDR_CT_LINEAR).error_code, UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_out_max_display_boost(decoder.get(), 2.0f).error_code, UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+  ASSERT_NO_FATAL_FAILURE(setLinearOutput(decoder.get(), 2.0f));
+  ASSERT_EQ(setFixture(decoder.get(), fixture).error_code, UHDR_CODEC_OK);
   ASSERT_EQ(uhdr_add_effect_resize(decoder.get(), 4, 4).error_code, UHDR_CODEC_OK);
   ASSERT_EQ(uhdr_decode(decoder.get()).error_code, UHDR_CODEC_OK);
 
@@ -1089,16 +1050,11 @@ TEST(JxlGainMapApiTest, LargeOddImageDecodeIsStableAfterDecoderReset) {
   options.image_height = 513;
   std::vector<uint8_t> fixture = makeJxlGainMapFixture(options, nullptr);
   ASSERT_FALSE(fixture.empty());
-  uhdr_compressed_image_t input = asCompressedImage(&fixture);
   DecoderPtr decoder(uhdr_create_decoder());
   ASSERT_NE(decoder, nullptr);
 
-  ASSERT_EQ(uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code,
-            UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder.get(), UHDR_CT_LINEAR).error_code,
-            UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_out_max_display_boost(decoder.get(), 2.0f).error_code, UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+  ASSERT_NO_FATAL_FAILURE(setLinearOutput(decoder.get(), 2.0f));
+  ASSERT_EQ(setFixture(decoder.get(), fixture).error_code, UHDR_CODEC_OK);
   ASSERT_EQ(uhdr_decode(decoder.get()).error_code, UHDR_CODEC_OK);
 
   uhdr_raw_image_t* decoded = uhdr_get_decoded_image(decoder.get());
@@ -1149,12 +1105,8 @@ TEST(JxlGainMapApiTest, LargeOddImageDecodeIsStableAfterDecoderReset) {
   ASSERT_EQ(first_map.size(), expected_image_bytes);
 
   uhdr_reset_decoder(decoder.get());
-  ASSERT_EQ(uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code,
-            UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder.get(), UHDR_CT_LINEAR).error_code,
-            UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_out_max_display_boost(decoder.get(), 2.0f).error_code, UHDR_CODEC_OK);
-  ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+  ASSERT_NO_FATAL_FAILURE(setLinearOutput(decoder.get(), 2.0f));
+  ASSERT_EQ(setFixture(decoder.get(), fixture).error_code, UHDR_CODEC_OK);
   ASSERT_EQ(uhdr_decode(decoder.get()).error_code, UHDR_CODEC_OK);
 
   EXPECT_EQ(
