@@ -1613,6 +1613,7 @@ TEST(JpegRTest, ApplyGainMapInvalidArgs) {
   std::fill_n(metadata.offset_hdr, 3, 0.0f);
   metadata.hdr_capacity_min = 1.0f;
   metadata.hdr_capacity_max = 2.0f;
+  metadata.use_base_cg = true;
 
   uhdr_raw_image_t dest{};
   dest.fmt = UHDR_IMG_FMT_64bppRGBAHalfFloat;
@@ -1839,6 +1840,29 @@ TEST(JpegRTest, ApplyGainMapInvalidArgs) {
           .applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
           .error_code,
       UHDR_CODEC_INVALID_PARAM);
+}
+
+TEST(JpegRTest, GainMapMetadataExtZeroInitialized) {
+  auto expect_zeroed = [](const uhdr_gainmap_metadata_ext_t& metadata) {
+    for (int i = 0; i < 3; ++i) {
+      EXPECT_FLOAT_EQ(metadata.max_content_boost[i], 0.0f);
+      EXPECT_FLOAT_EQ(metadata.min_content_boost[i], 0.0f);
+      EXPECT_FLOAT_EQ(metadata.gamma[i], 0.0f);
+      EXPECT_FLOAT_EQ(metadata.offset_sdr[i], 0.0f);
+      EXPECT_FLOAT_EQ(metadata.offset_hdr[i], 0.0f);
+    }
+    EXPECT_FLOAT_EQ(metadata.hdr_capacity_min, 0.0f);
+    EXPECT_FLOAT_EQ(metadata.hdr_capacity_max, 0.0f);
+    EXPECT_EQ(metadata.use_base_cg, 0);
+  };
+
+  uhdr_gainmap_metadata_ext_t default_meta;
+  expect_zeroed(default_meta);
+  EXPECT_TRUE(default_meta.version.empty());
+
+  uhdr_gainmap_metadata_ext_t versioned_meta(kJpegrVersion);
+  expect_zeroed(versioned_meta);
+  EXPECT_EQ(versioned_meta.version, kJpegrVersion);
 }
 
 TEST(JpegRTest, ApplyGainMapExtremeRatios) {
@@ -2076,6 +2100,7 @@ TEST(JpegRTest, ApplyGainMapSamplesAtCenteredGainMapTexelCoordinates) {
     }
     metadata.hdr_capacity_min = 1.0f;
     metadata.hdr_capacity_max = 16.0f;
+    metadata.use_base_cg = true;
 
     uhdr_raw_image_t dest{};
     dest.fmt = UHDR_IMG_FMT_64bppRGBAHalfFloat;

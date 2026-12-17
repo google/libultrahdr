@@ -226,9 +226,10 @@ typedef struct uhdr_effect_desc uhdr_effect_desc_t;
 
 /**\brief Gain map metadata. */
 typedef struct uhdr_gainmap_metadata_ext : uhdr_gainmap_metadata {
-  uhdr_gainmap_metadata_ext() {}
+  uhdr_gainmap_metadata_ext() : uhdr_gainmap_metadata{} {}
 
-  uhdr_gainmap_metadata_ext(std::string ver) : version(ver) {}
+  uhdr_gainmap_metadata_ext(std::string ver)
+      : uhdr_gainmap_metadata{}, version(ver) {}
 
   uhdr_gainmap_metadata_ext(uhdr_gainmap_metadata& metadata, std::string ver)
       : uhdr_gainmap_metadata_ext(ver) {
