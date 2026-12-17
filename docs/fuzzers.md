@@ -60,6 +60,17 @@ ninja
 
 ### Running
 
+To include JPEG XL decoder seeds in an OSS-Fuzz build, set `UHDR_ENABLE_JXL=1`
+and make compatible, instrumented builds of `libjxl` and `libjxl_threads`
+available through `PKG_CONFIG_PATH` before running `fuzzer/ossfuzz.sh`. To
+build locally with JPEG XL and skip libheif, also set `UHDR_ENABLE_HEIF=OFF`.
+
+The recipe packages these seeds in `$OUT/ultrahdr_dec_fuzzer_seed_corpus.zip`.
+`jxl_sdr_gain_map.seed` comes from the default `makeJxlGainMapFixture` in
+`tests/jxl_gainmap_api_test.cpp`. It has a synthetic lossless 2×2 SDR base and
+2×2 monochrome gain map. Its trailer consists of 22 zero bytes followed by
+`40 03` in hexadecimal to select PQ output with editing effects disabled.
+
 To run the fuzzer(s), first create a corpus directory that holds the initial
 "seed" sample inputs. For decoder fuzzer, ultrahdr jpeg images can be used and
 for encoder fuzzer, sample yuv files can be used.

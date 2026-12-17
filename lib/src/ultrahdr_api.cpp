@@ -33,6 +33,10 @@
 
 #include "ultrahdr/jpegrutils.h"
 
+#ifdef UHDR_ENABLE_JXL
+#include "ultrahdr/jxldecoderhelper.h"
+#endif
+
 #include "image_io/base/data_segment_data_source.h"
 #include "image_io/jpeg/jpeg_info.h"
 #include "image_io/jpeg/jpeg_info_builder.h"
@@ -608,6 +612,59 @@ uhdr_error_info_t uhdr_validate_gainmap_metadata_descriptor(uhdr_gainmap_metadat
 
 namespace {
 
+bool isJxlInput(const void* data, size_t size) {
+  if (data == nullptr || size < 2) return false;
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  if (bytes[0] == 0xff && bytes[1] == 0x0a) return true;
+
+  // This recognizes only the fixed container signature, including a truncated
+  // prefix, and does not parse any JPEG XL box structure.
+  constexpr uint8_t kContainerSignature[12] = {0x00, 0x00, 0x00, 0x0c, 'J', 'X', 'L', ' ',
+                                                0x0d, 0x0a, 0x87, 0x0a};
+  const size_t compared = (std::min)(size, sizeof(kContainerSignature));
+  return compared >= 6 && memcmp(bytes, kContainerSignature, compared) == 0;
+}
+
+#ifdef UHDR_ENABLE_JXL
+bool inspect_jxl_gainmap(const void* data, size_t size) {
+  uhdr_compressed_image_t image{};
+  image.data = const_cast<void*>(data);
+  image.data_sz = size;
+  image.capacity = size;
+  image.cg = UHDR_CG_UNSPECIFIED;
+  image.ct = UHDR_CT_UNSPECIFIED;
+  image.range = UHDR_CR_UNSPECIFIED;
+
+  ultrahdr::JxlGainMapInfo info;
+  return ultrahdr::getJxlGainMapInfo(&image, &info).error_code == UHDR_CODEC_OK;
+}
+
+// Temporary JXL workaround until the common resizer handles fractional ratios.
+template <typename T>
+void resize_jxl_nearest(T* src, T* dst, int src_w, int src_h, int dst_w, int dst_h,
+                        int src_stride, int dst_stride) {
+  if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return;
+  for (int y = 0; y < dst_h; ++y) {
+    const uint64_t src_y = static_cast<uint64_t>(y) * src_h / dst_h;
+    for (int x = 0; x < dst_w; ++x) {
+      const uint64_t src_x = static_cast<uint64_t>(x) * src_w / dst_w;
+      dst[static_cast<size_t>(y) * dst_stride + x] =
+          src[static_cast<size_t>(src_y) * src_stride + static_cast<size_t>(src_x)];
+    }
+  }
+}
+
+void set_jxl_resize_callbacks(const uhdr_codec_private_t* handle) {
+  for (auto* effect : handle->m_effects) {
+    auto* resize = dynamic_cast<ultrahdr::uhdr_resize_effect_t*>(effect);
+    if (resize == nullptr) continue;
+    resize->m_resize_uint16_t = resize_jxl_nearest<uint16_t>;
+    resize->m_resize_uint32_t = resize_jxl_nearest<uint32_t>;
+    resize->m_resize_uint64_t = resize_jxl_nearest<uint64_t>;
+  }
+}
+#endif
+
 bool inspect_jpeg_gainmap(const void* data, size_t size) {
   uhdr_compressed_image_t image{};
   image.data = const_cast<void*>(data);
@@ -815,6 +872,13 @@ bool inspect_heif_gainmap(const void* data, size_t size) {
 
 bool inspect_gainmap_image(const void* data, size_t size) {
   if (data == nullptr || size == 0) return false;
+  if (isJxlInput(data, size)) {
+#ifdef UHDR_ENABLE_JXL
+    return inspect_jxl_gainmap(data, size);
+#else
+    return false;
+#endif
+  }
   const uint8_t* bytes = static_cast<const uint8_t*>(data);
   if (size >= 3 && memcmp(bytes, "\377\330\377", 3) == 0) {
     return inspect_jpeg_gainmap(data, size);
@@ -2050,6 +2114,45 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
       return status;
     }
 
+    if (isJxlInput(handle->m_uhdr_compressed_img->data,
+                   handle->m_uhdr_compressed_img->data_sz)) {
+#ifdef UHDR_ENABLE_JXL
+      ultrahdr::JxlGainMapInfo info;
+      status = ultrahdr::getJxlGainMapInfo(handle->m_uhdr_compressed_img.get(), &info);
+      if (status.error_code != UHDR_CODEC_OK) return status;
+
+      handle->m_img_wd = static_cast<int>(info.width);
+      handle->m_img_ht = static_cast<int>(info.height);
+      handle->m_gainmap_wd = static_cast<int>(info.gainmap_width);
+      handle->m_gainmap_ht = static_cast<int>(info.gainmap_height);
+      handle->m_gainmap_num_comp = info.gainmap_channels;
+      handle->m_metadata = info.metadata;
+      handle->m_exif = std::move(info.exif);
+      handle->m_exif_block.data = handle->m_exif.data();
+      handle->m_exif_block.data_sz = handle->m_exif_block.capacity = handle->m_exif.size();
+      handle->m_icc = std::move(info.icc);
+      handle->m_icc_block.data = handle->m_icc.data();
+      handle->m_icc_block.data_sz = handle->m_icc_block.capacity = handle->m_icc.size();
+
+      // The JXL primary does not have a standalone compressed base-image payload
+      // matching this getter's contract. The gain-map codestream is extracted
+      // from the bundle and owned by the decoder context.
+      handle->m_base_img.clear();
+      memset(&handle->m_base_img_block, 0, sizeof handle->m_base_img_block);
+      handle->m_gainmap_img = std::move(info.gainmap_codestream);
+      handle->m_gainmap_img_block.data = handle->m_gainmap_img.data();
+      handle->m_gainmap_img_block.data_sz = handle->m_gainmap_img_block.capacity =
+          handle->m_gainmap_img.size();
+      return status;
+#else
+      status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "JPEG XL gain-map decoding is disabled in this build");
+      return status;
+#endif
+    }
+
 #ifdef UHDR_ENABLE_HEIF
     enum heif_filetype_result filetype = heif_check_filetype(
         static_cast<const uint8_t*>(handle->m_uhdr_compressed_img->data),
@@ -2357,6 +2460,33 @@ uhdr_error_info_t uhdr_decode(uhdr_codec_private_t* dec) {
              "unsupported output pixel format and output color transfer pair");
     return status;
   }
+
+#ifdef UHDR_ENABLE_JXL
+  if (isJxlInput(handle->m_uhdr_compressed_img->data,
+                 handle->m_uhdr_compressed_img->data_sz)) {
+#ifdef UHDR_ENABLE_GLES
+    if (handle->m_enable_gles) {
+      status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "JPEG XL gain-map decoding does not support GPU acceleration");
+      return status;
+    }
+#endif
+    std::unique_ptr<ultrahdr::uhdr_raw_image_ext_t> decodedImage;
+    std::unique_ptr<ultrahdr::uhdr_raw_image_ext_t> decodedGainMap;
+    status = ultrahdr::decodeJxlGainMap(
+        handle->m_uhdr_compressed_img.get(), handle->m_output_max_disp_boost, handle->m_output_ct,
+        handle->m_output_fmt, decodedImage, decodedGainMap);
+    if (status.error_code != UHDR_CODEC_OK) return status;
+
+    handle->m_decoded_img_buffer = std::move(decodedImage);
+    handle->m_gainmap_img_buffer = std::move(decodedGainMap);
+    set_jxl_resize_callbacks(handle);
+    if (handle->m_effects.size() != 0) status = ultrahdr::apply_effects(handle);
+    return status;
+  }
+#endif
 
   handle->m_decoded_img_buffer = std::make_unique<ultrahdr::uhdr_raw_image_ext_t>(
       handle->m_output_fmt, UHDR_CG_UNSPECIFIED, handle->m_output_ct, UHDR_CR_UNSPECIFIED,

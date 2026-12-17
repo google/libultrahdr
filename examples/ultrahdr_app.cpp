@@ -779,6 +779,10 @@ bool UltraHdrAppInput::encode() {
         RET_IF_ERR(uhdr_enc_set_output_format(handle, UHDR_CODEC_AVIF))
       } else if (ext == "jpg" || ext == "jpeg") {
         RET_IF_ERR(uhdr_enc_set_output_format(handle, UHDR_CODEC_JPG))
+      } else if (ext == "jxl") {
+        std::cerr << "JPEG XL encoding is not supported" << std::endl;
+        uhdr_release_encoder(handle);
+        return false;
       }
     }
   }

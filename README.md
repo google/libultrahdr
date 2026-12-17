@@ -10,6 +10,19 @@ gain map image and/or metadata, will display the base image. Readers that
 support the format combine the base image with the gain map and render a
 high dynamic range image on compatible displays.
 
+An optional `UHDR_ENABLE_JXL` build also probes and decodes JPEG XL gain-map images. The decoder
+supports static SDR-base bundles with unsigned 8- to 16-bit primary and gain-map samples, known D65
+sRGB, Display P3, or BT.2020 primaries, and sRGB, BT.709, or linear base transfer. It preserves
+straight alpha from the primary. Custom ICC encodings, HDR-base maps, animation, and GPU decoding
+are not supported. For a working example, see the
+[JPEG XL build and decoding instructions](docs/building.md#experimental-jpeg-xl-gain-maps).
+
+For example, the existing decoder CLI can write linear half-float output:
+
+```sh
+ultrahdr_app -m 1 -j input.jxl -o 0 -O 4 -z output.raw
+```
+
 For additional information, see android hdr-image-format
 [guide](https://developer.android.com/guide/topics/media/platform/hdr-image-format).
 
