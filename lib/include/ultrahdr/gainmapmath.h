@@ -220,17 +220,29 @@ inline float halfToFloat(uint16_t bits) {
 // Use Shepard's method for inverse distance weighting. For more information:
 // en.wikipedia.org/wiki/Inverse_distance_weighting#Shepard's_method
 struct ShepardsIDW {
-  ShepardsIDW(int mapScaleFactor) : mMapScaleFactor{mapScaleFactor} {
-    const int size = mMapScaleFactor * mMapScaleFactor * 4;
-    mWeights = new float[size];
-    mWeightsNR = new float[size];
-    mWeightsNB = new float[size];
-    mWeightsC = new float[size];
-    fillShepardsIDW(mWeights, 1, 1);
-    fillShepardsIDW(mWeightsNR, 0, 1);
-    fillShepardsIDW(mWeightsNB, 1, 0);
-    fillShepardsIDW(mWeightsC, 0, 0);
+  ShepardsIDW(int mapScaleFactor)
+      : mMapScaleFactor{0},
+        mWeights{nullptr},
+        mWeightsNR{nullptr},
+        mWeightsNB{nullptr},
+        mWeightsC{nullptr} {
+    if (mapScaleFactor >= 1 && mapScaleFactor <= kMapDimensionScaleFactorMax) {
+      mMapScaleFactor = mapScaleFactor;
+      const size_t size =
+          static_cast<size_t>(mMapScaleFactor) * static_cast<size_t>(mMapScaleFactor) * 4;
+      mWeights = new float[size];
+      mWeightsNR = new float[size];
+      mWeightsNB = new float[size];
+      mWeightsC = new float[size];
+      fillShepardsIDW(mWeights, 1, 1);
+      fillShepardsIDW(mWeightsNR, 0, 1);
+      fillShepardsIDW(mWeightsNB, 1, 0);
+      fillShepardsIDW(mWeightsC, 0, 0);
+    }
   }
+
+  ShepardsIDW(const ShepardsIDW&) = delete;
+  ShepardsIDW& operator=(const ShepardsIDW&) = delete;
 
   ~ShepardsIDW() {
     delete[] mWeights;
@@ -502,6 +514,7 @@ uint8_t encodeGain(float y_sdr, float y_hdr, uhdr_gainmap_metadata_ext_t* metada
 uint8_t encodeGain(float y_sdr, float y_hdr, uhdr_gainmap_metadata_ext_t* metadata,
                    float log2MinContentBoost, float log2MaxContentBoost, int index);
 float computeGain(float sdr, float hdr);
+float computeGain(float sdr, float hdr, float sdr_offset_nits, float hdr_offset_nits);
 uint8_t affineMapGain(float gainlog2, float mingainlog2, float maxgainlog2, float gamma);
 
 /*
@@ -546,8 +559,9 @@ PutPixelFn putPixelFn(uhdr_img_fmt_t format);
 
 ////////////////////////////////////////////////////////////////////////////////
 // common utils
-static const float kHdrOffset = 1e-7f;
-static const float kSdrOffset = 1e-7f;
+// https://developer.android.com/media/platform/hdr-image-format#XMP-attributes
+static const float kHdrOffset = 1.0f / 64.0f;
+static const float kSdrOffset = 1.0f / 64.0f;
 
 static inline float clipNegatives(float value) { return (value < 0.0f) ? 0.0f : value; }
 

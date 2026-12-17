@@ -390,6 +390,10 @@ class JpegR : public UltraHdr {
                                   int quality);
 };
 
+uhdr_error_info_t copyJpegWithoutExif(uhdr_compressed_image_t* pDest,
+                                      uhdr_compressed_image_t* pSource,
+                                      size_t exif_pos, size_t exif_size);
+
 }  // namespace ultrahdr
 
 #endif  // ULTRAHDR_JPEGR_H

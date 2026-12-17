@@ -8,12 +8,14 @@
 #include <gtest/gtest.h>
 #endif
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <cstring>
 #include <limits>
-#include <vector>
 #include <memory>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "ultrahdr_api.h"
@@ -32,7 +34,9 @@ namespace ultrahdr {
 static const char* kYCbCrP010FileName = "raw_p010_image.p010";
 static const char* kYCbCr420FileName = "raw_yuv420_image.yuv420";
 static const char* kSdrJpgFileName = "jpeg_image.jpg";
+#if defined(UHDR_ENABLE_HEIF)
 static const char* kHevcGainmapFileName = "gainmap_hevc_16x16.heic";
+#endif
 static const size_t kImageWidth = 1280;
 static const size_t kImageHeight = 720;
 
@@ -421,7 +425,6 @@ static bool encodeGainmapSideAlphaAvif(std::vector<uint8_t>& output) {
   return heif_context_write(context.get(), &writer, &output).code == heif_error_Ok &&
          !output.empty();
 }
-#endif
 
 static void expectGainMapsEqual(const uhdr_raw_image_t* expected,
                                 const uhdr_raw_image_t* actual) {
@@ -443,6 +446,7 @@ static void expectGainMapsEqual(const uhdr_raw_image_t* expected,
         << "gain map differs at row " << row;
   }
 }
+#endif
 
 class UltraHdrApiTest : public ::testing::Test {
  protected:
@@ -571,6 +575,98 @@ TEST_F(UltraHdrApiTest, InvalidTargetBrightnessDoesNotMutateEncoder) {
   EXPECT_EQ(UHDR_CODEC_INVALID_PARAM, status.error_code) << status.detail;
   EXPECT_FLOAT_EQ(1000.0f, handle->m_target_disp_max_brightness);
   uhdr_release_encoder(enc);
+}
+
+// A valid min/max content boost range that does not overlap the computed gains must still produce
+// metadata with min <= max, so that the encoded stream can be probed by the library itself.
+TEST(UltraHdrContentBoostTest, NonOverlappingBoostRangeKeepsComputedRange) {
+  constexpr unsigned width = 16;
+  constexpr unsigned height = 16;
+  // Bright HDR intent against a dimmer SDR intent: every gain is well above log2(1.5).
+  std::vector<uint32_t> hdr_pixels(static_cast<size_t>(width) * height,
+                                   900u | (900u << 10) | (900u << 20) | (3u << 30));
+  std::vector<uint8_t> sdr_pixels(static_cast<size_t>(width) * height * 4, 200);
+  for (size_t i = 3; i < sdr_pixels.size(); i += 4) sdr_pixels[i] = 255;
+
+  // Encodes the images, checks that the stream is accepted by the library's own decoder and
+  // returns its gain map metadata.
+  auto encode_and_probe = [&](bool multichannel, bool set_range, float min_boost, float max_boost,
+                              uhdr_gainmap_metadata_t* out) {
+    uhdr_raw_image_t hdr{};
+    hdr.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
+    hdr.cg = UHDR_CG_BT_2100;
+    hdr.ct = UHDR_CT_PQ;
+    hdr.range = UHDR_CR_FULL_RANGE;
+    hdr.w = width;
+    hdr.h = height;
+    hdr.planes[UHDR_PLANE_PACKED] = hdr_pixels.data();
+    hdr.stride[UHDR_PLANE_PACKED] = width;
+
+    uhdr_raw_image_t sdr{};
+    sdr.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+    sdr.cg = UHDR_CG_BT_709;
+    sdr.ct = UHDR_CT_SRGB;
+    sdr.range = UHDR_CR_FULL_RANGE;
+    sdr.w = width;
+    sdr.h = height;
+    sdr.planes[UHDR_PLANE_PACKED] = sdr_pixels.data();
+    sdr.stride[UHDR_PLANE_PACKED] = width;
+
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_NE(enc, nullptr);
+    ASSERT_EQ(UHDR_CODEC_OK, uhdr_enc_set_raw_image(enc, &hdr, UHDR_HDR_IMG).error_code);
+    ASSERT_EQ(UHDR_CODEC_OK, uhdr_enc_set_raw_image(enc, &sdr, UHDR_SDR_IMG).error_code);
+    ASSERT_EQ(UHDR_CODEC_OK,
+              uhdr_enc_set_using_multi_channel_gainmap(enc, multichannel).error_code);
+    if (set_range) {
+      ASSERT_EQ(UHDR_CODEC_OK,
+                uhdr_enc_set_min_max_content_boost(enc, min_boost, max_boost).error_code);
+    }
+    uhdr_error_info_t status = uhdr_encode(enc);
+    ASSERT_EQ(UHDR_CODEC_OK, status.error_code) << status.detail;
+    uhdr_compressed_image_t* output = uhdr_get_encoded_stream(enc);
+    ASSERT_NE(output, nullptr);
+
+    EXPECT_EQ(1, uhdr_is_supported_gainmap_image(output->data, output->data_sz));
+    uhdr_codec_private_t* dec = uhdr_create_decoder();
+    ASSERT_NE(dec, nullptr);
+    ASSERT_EQ(UHDR_CODEC_OK, uhdr_dec_set_image(dec, output).error_code);
+    status = uhdr_dec_probe(dec);
+    EXPECT_EQ(UHDR_CODEC_OK, status.error_code) << status.detail;
+    if (status.error_code == UHDR_CODEC_OK) {
+      uhdr_gainmap_metadata_t* metadata = uhdr_dec_get_gainmap_metadata(dec);
+      ASSERT_NE(metadata, nullptr);
+      *out = *metadata;
+    }
+    uhdr_release_decoder(dec);
+    uhdr_release_encoder(enc);
+  };
+
+  const struct {
+    float min_boost;
+    float max_boost;
+    bool overlaps_computed_range;
+  } ranges[] = {{1.0f, 1.5f, false}, {0.5f, 1.0f, false}, {1.0f, 32.0f, true}};
+
+  for (bool multichannel : {false, true}) {
+    uhdr_gainmap_metadata_t reference{};
+    ASSERT_NO_FATAL_FAILURE(encode_and_probe(multichannel, false, 0.0f, 0.0f, &reference));
+    for (const auto& range : ranges) {
+      SCOPED_TRACE(testing::Message() << "boost [" << range.min_boost << ", " << range.max_boost
+                                      << "], multichannel " << multichannel);
+      uhdr_gainmap_metadata_t metadata{};
+      ASSERT_NO_FATAL_FAILURE(
+          encode_and_probe(multichannel, true, range.min_boost, range.max_boost, &metadata));
+      for (int i = 0; i < 3; i++) {
+        EXPECT_LE(metadata.min_content_boost[i], metadata.max_content_boost[i]);
+        if (!range.overlaps_computed_range) {
+          // A recommendation that does not overlap the computed range is ignored.
+          EXPECT_FLOAT_EQ(reference.min_content_boost[i], metadata.min_content_boost[i]);
+          EXPECT_FLOAT_EQ(reference.max_content_boost[i], metadata.max_content_boost[i]);
+        }
+      }
+    }
+  }
 }
 
 // ============================================================================
@@ -1063,6 +1159,177 @@ bool encoderUnavailable(const uhdr_error_info_t& status) {
 
 }  // namespace
 
+using AvifApi0NullDestResult = decltype(std::declval<AvifUltraHdr&>().encodeAvifUltraHdr(
+    std::declval<uhdr_raw_image_t*>(), nullptr, 85, nullptr));
+using AvifApi1NullDestResult = decltype(std::declval<AvifUltraHdr&>().encodeAvifUltraHdr(
+    std::declval<uhdr_raw_image_t*>(), std::declval<uhdr_raw_image_t*>(), nullptr, 85, nullptr));
+using HeicApi0NullDestResult = decltype(std::declval<HeifUltraHdr&>().encodeHeicUltraHdr(
+    std::declval<uhdr_raw_image_t*>(), nullptr, 85, nullptr));
+using HeicApi1NullDestResult = decltype(std::declval<HeifUltraHdr&>().encodeHeicUltraHdr(
+    std::declval<uhdr_raw_image_t*>(), std::declval<uhdr_raw_image_t*>(), nullptr, 85, nullptr));
+
+static_assert(std::is_same_v<AvifApi0NullDestResult, uhdr_error_info_t>);
+static_assert(std::is_same_v<AvifApi1NullDestResult, uhdr_error_info_t>);
+static_assert(std::is_same_v<HeicApi0NullDestResult, uhdr_error_info_t>);
+static_assert(std::is_same_v<HeicApi1NullDestResult, uhdr_error_info_t>);
+
+template <typename EncodeFn>
+static void expectNullDataDestinationRejected(EncodeFn encode) {
+  uhdr_compressed_image_t dest{};
+  dest.capacity = 32;
+  dest.data_sz = 9;
+
+  uhdr_error_info_t status = encode(&dest);
+  EXPECT_EQ(status.error_code, UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(status.has_detail, 1);
+  EXPECT_STREQ(status.detail, "output destination is null");
+  EXPECT_EQ(dest.data, nullptr);
+  EXPECT_EQ(dest.capacity, 32u);
+  EXPECT_EQ(dest.data_sz, 9u);
+}
+
+TEST(UltraHdrOutputValidationTest, HeicApi0RejectsNullDataDestination) {
+  HeifUltraHdr codec;
+  expectNullDataDestinationRejected([&codec](uhdr_compressed_image_t* dest) {
+    return codec.encodeHeicUltraHdr(nullptr, dest, 85, nullptr);
+  });
+}
+
+TEST(UltraHdrOutputValidationTest, HeicApi1RejectsNullDataDestination) {
+  HeifUltraHdr codec;
+  expectNullDataDestinationRejected([&codec](uhdr_compressed_image_t* dest) {
+    return codec.encodeHeicUltraHdr(nullptr, nullptr, dest, 85, nullptr);
+  });
+}
+
+TEST(UltraHdrOutputValidationTest, AvifApi0RejectsNullDataDestination) {
+  AvifUltraHdr codec;
+  expectNullDataDestinationRejected([&codec](uhdr_compressed_image_t* dest) {
+    return codec.encodeAvifUltraHdr(nullptr, dest, 85, nullptr);
+  });
+}
+
+TEST(UltraHdrOutputValidationTest, AvifApi1RejectsNullDataDestination) {
+  AvifUltraHdr codec;
+  expectNullDataDestinationRejected([&codec](uhdr_compressed_image_t* dest) {
+    return codec.encodeAvifUltraHdr(nullptr, nullptr, dest, 85, nullptr);
+  });
+}
+
+static void expectLargeExifEncodeSucceeds(uhdr_codec_t codec) {
+  constexpr size_t kWidth = 64;
+  constexpr size_t kHeight = 64;
+  constexpr size_t kOldMinimumOutputCapacity = 64u * 1024u;
+  constexpr size_t kExifSize = 80u * 1024u;
+
+  std::vector<uint16_t> p010(kWidth * kHeight * 3 / 2, 512u << 6);
+  uhdr_raw_image_t hdr{};
+  hdr.fmt = UHDR_IMG_FMT_24bppYCbCrP010;
+  hdr.cg = UHDR_CG_BT_2100;
+  hdr.ct = UHDR_CT_HLG;
+  hdr.range = UHDR_CR_FULL_RANGE;
+  hdr.w = kWidth;
+  hdr.h = kHeight;
+  hdr.planes[UHDR_PLANE_Y] = p010.data();
+  hdr.planes[UHDR_PLANE_UV] = p010.data() + kWidth * kHeight;
+  hdr.stride[UHDR_PLANE_Y] = kWidth;
+  hdr.stride[UHDR_PLANE_UV] = kWidth;
+
+  // Little-endian TIFF with one large UserComment entry. This makes the encoded output larger
+  // than the former 64 KiB minimum allocation without relying on encoder-specific image entropy.
+  std::vector<uint8_t> exif(kExifSize, 0x5a);
+  const uint8_t tiff_header[] = {
+      'I',  'I',  0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,  // TIFF header
+      0x01, 0x00,                                      // one IFD entry
+      0x86, 0x92,                                      // UserComment
+      0x07, 0x00,                                      // undefined data
+      0xe6, 0x3f, 0x01, 0x00,                          // 81,894 bytes
+      0x1a, 0x00, 0x00, 0x00,                          // data offset
+      0x00, 0x00, 0x00, 0x00                           // no next IFD
+  };
+  memcpy(exif.data(), tiff_header, sizeof tiff_header);
+  uhdr_mem_block_t exif_block{exif.data(), exif.size(), exif.size()};
+
+  uhdr_codec_private_t* enc = uhdr_create_encoder();
+  ASSERT_NE(enc, nullptr);
+  ASSERT_EQ(uhdr_enc_set_raw_image(enc, &hdr, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_output_format(enc, codec).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_exif_data(enc, &exif_block).error_code, UHDR_CODEC_OK);
+
+  uhdr_error_info_t status = uhdr_encode(enc);
+  if (status.error_code != UHDR_CODEC_OK && status.has_detail &&
+      (strstr(status.detail, "Unsupported file-type") != nullptr ||
+       strstr(status.detail, "No encoder") != nullptr)) {
+    std::string detail = status.detail;
+    uhdr_release_encoder(enc);
+    GTEST_SKIP() << "encoder plugin not available in environment: " << detail;
+  }
+  ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << (status.has_detail ? status.detail : "");
+
+  uhdr_compressed_image_t* output = uhdr_get_encoded_stream(enc);
+  ASSERT_NE(output, nullptr);
+  EXPECT_GT(output->data_sz, kOldMinimumOutputCapacity);
+  EXPECT_EQ(output->capacity, output->data_sz);
+
+  uhdr_codec_private_t* dec = uhdr_create_decoder();
+  ASSERT_NE(dec, nullptr);
+  ASSERT_EQ(uhdr_dec_set_image(dec, output).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_dec_probe(dec).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_decode(dec).error_code, UHDR_CODEC_OK);
+
+  uhdr_release_decoder(dec);
+  uhdr_release_encoder(enc);
+}
+
+template <typename EncodeFn>
+static void expectOwnedOutputResetsAcrossReuse(const uhdr_raw_image_t& hdr, EncodeFn encode) {
+  uhdr_owned_buffer_t output;
+  auto* seed = static_cast<uint8_t*>(malloc(1));
+  ASSERT_NE(seed, nullptr);
+  output.reset(seed, 1);
+
+  uhdr_raw_image_t valid_hdr = hdr;
+  uhdr_error_info_t status = encode(&valid_hdr, &output);
+  if (status.error_code != UHDR_CODEC_OK && status.has_detail &&
+      (strstr(status.detail, "Unsupported file-type") != nullptr ||
+       strstr(status.detail, "No encoder") != nullptr)) {
+    GTEST_SKIP() << "encoder plugin not available in environment: " << status.detail;
+  }
+  ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << (status.has_detail ? status.detail : "");
+  ASSERT_NE(output.data(), nullptr);
+  ASSERT_GT(output.size(), 0u);
+
+  uhdr_raw_image_t invalid_hdr = hdr;
+  invalid_hdr.fmt = UHDR_IMG_FMT_UNSPECIFIED;
+  status = encode(&invalid_hdr, &output);
+  EXPECT_EQ(status.error_code, UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(output.data(), nullptr);
+  EXPECT_EQ(output.size(), 0u);
+}
+
+template <typename EncodeFn>
+static void expectFixedDestinationCopies(EncodeFn encode, const char* unavailable_encoder) {
+  std::vector<uint8_t> backing_store(6 * kImageWidth * kImageHeight, 0xa5);
+  uhdr_compressed_image_t dest{};
+  dest.data = backing_store.data();
+  dest.capacity = backing_store.size();
+
+  uhdr_error_info_t status = encode(&dest);
+  if (status.error_code != UHDR_CODEC_OK && status.has_detail &&
+      (strstr(status.detail, "Unsupported file-type") != nullptr ||
+       strstr(status.detail, "No encoder") != nullptr)) {
+    GTEST_SKIP() << unavailable_encoder << ": " << status.detail;
+  }
+
+  ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << (status.has_detail ? status.detail : "");
+  ASSERT_GT(dest.data_sz, 0u);
+  uhdr_codec_private_t* dec = uhdr_create_decoder();
+  ASSERT_NE(dec, nullptr);
+  EXPECT_EQ(uhdr_dec_set_image(dec, &dest).error_code, UHDR_CODEC_OK);
+  EXPECT_EQ(uhdr_dec_probe(dec).error_code, UHDR_CODEC_OK);
+  uhdr_release_decoder(dec);
+}
+
 TEST_F(UltraHdrApiTest, HeicEncodeApi0AndDecode) {
   uhdr_codec_private_t* enc = uhdr_create_encoder();
   ASSERT_NE(enc, nullptr);
@@ -1087,6 +1354,7 @@ TEST_F(UltraHdrApiTest, HeicEncodeApi0AndDecode) {
   uhdr_compressed_image_t* output = uhdr_get_encoded_stream(enc);
   ASSERT_NE(output, nullptr);
   ASSERT_GT(output->data_sz, 0u);
+  EXPECT_EQ(output->capacity, output->data_sz);
 
   EXPECT_EQ(is_uhdr_image(output->data, static_cast<int>(output->data_sz)), 1);
   expectSupportedHeifGainmap(output->data, output->data_sz,
@@ -1162,6 +1430,7 @@ TEST_F(UltraHdrApiTest, HeicEncodeApi1AndDecode) {
   EXPECT_EQ(is_uhdr_image(output->data, static_cast<int>(output->data_sz)), 1);
   expectSupportedHeifGainmap(output->data, output->data_sz,
                              heif_have_decoder_for_format(heif_compression_HEVC));
+  EXPECT_EQ(output->capacity, output->data_sz);
 
   uhdr_codec_private_t* dec = uhdr_create_decoder();
   ASSERT_NE(dec, nullptr);
@@ -1173,11 +1442,43 @@ TEST_F(UltraHdrApiTest, HeicEncodeApi1AndDecode) {
   uhdr_release_encoder(enc);
 }
 
+TEST_F(UltraHdrApiTest, HeicEncodeSupportsOutputLargerThanSizeEstimate) {
+  expectLargeExifEncodeSucceeds(UHDR_CODEC_HEIF);
+}
+
+TEST_F(UltraHdrApiTest, HeicFixedDestinationCopiesOutput) {
+  HeifUltraHdr codec;
+  expectFixedDestinationCopies(
+      [&codec, this](uhdr_compressed_image_t* dest) {
+        return codec.encodeHeicUltraHdr(&mHdrRaw, dest, 85, nullptr);
+      },
+      "HEVC encoder plugin not available in environment");
+}
+
+TEST_F(UltraHdrApiTest, HeicApi1FixedDestinationCopiesOutput) {
+  HeifUltraHdr codec;
+  expectFixedDestinationCopies(
+      [&codec, this](uhdr_compressed_image_t* dest) {
+        return codec.encodeHeicUltraHdr(&mHdrRaw, &mSdrRaw, dest, 85, nullptr);
+      },
+      "HEVC encoder plugin not available in environment");
+}
+
+TEST_F(UltraHdrApiTest, HeicOwnedOutputResetsAcrossReuse) {
+  HeifUltraHdr codec;
+  expectOwnedOutputResetsAcrossReuse(
+      mHdrRaw, [&codec](uhdr_raw_image_t* hdr, uhdr_owned_buffer_t* output) {
+        return codec.encodeHeicUltraHdrToOwnedBuffer(hdr, output, 85, nullptr);
+      });
+}
+
 TEST_F(UltraHdrApiTest, HeicEncodeRejectsUndersizedDestination) {
   std::vector<uint8_t> backing_store(6 * kImageWidth * kImageHeight, 0xa5);
+  const std::vector<uint8_t> original = backing_store;
   uhdr_compressed_image_t dest{};
   dest.data = backing_store.data();
   dest.capacity = 1;
+  dest.data_sz = 7;
 
   HeifUltraHdr codec;
   uhdr_error_info_t status = codec.encodeHeicUltraHdr(&mHdrRaw, &dest, 85, nullptr);
@@ -1189,8 +1490,11 @@ TEST_F(UltraHdrApiTest, HeicEncodeRejectsUndersizedDestination) {
 
   EXPECT_EQ(status.error_code, UHDR_CODEC_MEM_ERROR);
   EXPECT_EQ(dest.capacity, 1u);
-  EXPECT_EQ(dest.data_sz, 0u);
-  EXPECT_EQ(backing_store.front(), 0xa5);
+  EXPECT_EQ(dest.data_sz, 7u);
+  EXPECT_EQ(backing_store, original);
+  EXPECT_NE(strstr(status.detail,
+                   "destination buffer is too small, capacity is 1, required size is "),
+            nullptr);
 }
 
 TEST_F(UltraHdrApiTest, HeicCompressedIntentsUnsupported) {
@@ -1235,6 +1539,7 @@ TEST_F(UltraHdrApiTest, AvifEncodeApi0AndDecode) {
   uhdr_compressed_image_t* output = uhdr_get_encoded_stream(enc);
   ASSERT_NE(output, nullptr);
   ASSERT_GT(output->data_sz, 0u);
+  EXPECT_EQ(output->capacity, output->data_sz);
 
   EXPECT_EQ(is_uhdr_image(output->data, static_cast<int>(output->data_sz)), 1);
   expectSupportedHeifGainmap(output->data, output->data_sz,
@@ -1306,6 +1611,7 @@ TEST_F(UltraHdrApiTest, AvifEncodeApi1AndDecode) {
   EXPECT_EQ(is_uhdr_image(output->data, static_cast<int>(output->data_sz)), 1);
   expectSupportedHeifGainmap(output->data, output->data_sz,
                              heif_have_decoder_for_format(heif_compression_AV1));
+  EXPECT_EQ(output->capacity, output->data_sz);
 
   uhdr_codec_private_t* dec = uhdr_create_decoder();
   ASSERT_NE(dec, nullptr);
@@ -1317,11 +1623,43 @@ TEST_F(UltraHdrApiTest, AvifEncodeApi1AndDecode) {
   uhdr_release_encoder(enc);
 }
 
+TEST_F(UltraHdrApiTest, AvifEncodeSupportsOutputLargerThanSizeEstimate) {
+  expectLargeExifEncodeSucceeds(UHDR_CODEC_AVIF);
+}
+
+TEST_F(UltraHdrApiTest, AvifFixedDestinationCopiesOutput) {
+  AvifUltraHdr codec;
+  expectFixedDestinationCopies(
+      [&codec, this](uhdr_compressed_image_t* dest) {
+        return codec.encodeAvifUltraHdr(&mHdrRaw, dest, 85, nullptr);
+      },
+      "AV1 encoder plugin not available in environment");
+}
+
+TEST_F(UltraHdrApiTest, AvifApi1FixedDestinationCopiesOutput) {
+  AvifUltraHdr codec;
+  expectFixedDestinationCopies(
+      [&codec, this](uhdr_compressed_image_t* dest) {
+        return codec.encodeAvifUltraHdr(&mHdrRaw, &mSdrRaw, dest, 85, nullptr);
+      },
+      "AV1 encoder plugin not available in environment");
+}
+
+TEST_F(UltraHdrApiTest, AvifOwnedOutputResetsAcrossReuse) {
+  AvifUltraHdr codec;
+  expectOwnedOutputResetsAcrossReuse(
+      mHdrRaw, [&codec](uhdr_raw_image_t* hdr, uhdr_owned_buffer_t* output) {
+        return codec.encodeAvifUltraHdrToOwnedBuffer(hdr, output, 85, nullptr);
+      });
+}
+
 TEST_F(UltraHdrApiTest, AvifEncodeRejectsUndersizedDestination) {
   std::vector<uint8_t> backing_store(6 * kImageWidth * kImageHeight, 0xa5);
+  const std::vector<uint8_t> original = backing_store;
   uhdr_compressed_image_t dest{};
   dest.data = backing_store.data();
   dest.capacity = 1;
+  dest.data_sz = 7;
 
   AvifUltraHdr codec;
   uhdr_error_info_t status = codec.encodeAvifUltraHdr(&mHdrRaw, &dest, 85, nullptr);
@@ -1333,8 +1671,11 @@ TEST_F(UltraHdrApiTest, AvifEncodeRejectsUndersizedDestination) {
 
   EXPECT_EQ(status.error_code, UHDR_CODEC_MEM_ERROR);
   EXPECT_EQ(dest.capacity, 1u);
-  EXPECT_EQ(dest.data_sz, 0u);
-  EXPECT_EQ(backing_store.front(), 0xa5);
+  EXPECT_EQ(dest.data_sz, 7u);
+  EXPECT_EQ(backing_store, original);
+  EXPECT_NE(strstr(status.detail,
+                   "destination buffer is too small, capacity is 1, required size is "),
+            nullptr);
 }
 
 TEST_F(UltraHdrApiTest, HeifAndAvifPropagateGainMapMetadataErrors) {
@@ -1740,5 +2081,135 @@ TEST_F(UltraHdrApiTest, AvifCodecUnsupportedWhenDisabled) {
   uhdr_release_encoder(enc);
 }
 #endif
+
+TEST_F(UltraHdrApiTest, ContentBoostFloorWithNonUnitGammaClampsBelowMinGain) {
+  constexpr unsigned width = 16;
+  constexpr unsigned height = 16;
+
+  // SDR mid-gray (~43.8 nits). Top half of HDR is dimmer (~8.2 nits, below 1.5x boost floor) and
+  // bottom half of HDR is brighter (~187.5 nits, ~4.28x boost, overlapping [1.5, 8.0]).
+  std::vector<uint8_t> sdr_pixels(static_cast<size_t>(width) * height * 4, 128);
+  for (size_t i = 3; i < sdr_pixels.size(); i += 4) sdr_pixels[i] = 255;
+
+  const uint32_t low_hdr_pel = 300u | (300u << 10) | (300u << 20) | (3u << 30);
+  const uint32_t high_hdr_pel = 580u | (580u << 10) | (580u << 20) | (3u << 30);
+  std::vector<uint32_t> hdr_pixels(static_cast<size_t>(width) * height, low_hdr_pel);
+  for (size_t y = height / 2; y < height; ++y) {
+    for (size_t x = 0; x < width; ++x) {
+      hdr_pixels[y * width + x] = high_hdr_pel;
+    }
+  }
+
+  uhdr_raw_image_t hdr{};
+  hdr.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
+  hdr.cg = UHDR_CG_BT_2100;
+  hdr.ct = UHDR_CT_PQ;
+  hdr.range = UHDR_CR_FULL_RANGE;
+  hdr.w = width;
+  hdr.h = height;
+  hdr.planes[UHDR_PLANE_PACKED] = hdr_pixels.data();
+  hdr.stride[UHDR_PLANE_PACKED] = width;
+
+  uhdr_raw_image_t sdr{};
+  sdr.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+  sdr.cg = UHDR_CG_BT_709;
+  sdr.ct = UHDR_CT_SRGB;
+  sdr.range = UHDR_CR_FULL_RANGE;
+  sdr.w = width;
+  sdr.h = height;
+  sdr.planes[UHDR_PLANE_PACKED] = sdr_pixels.data();
+  sdr.stride[UHDR_PLANE_PACKED] = width;
+
+  for (bool multichannel : {false, true}) {
+    for (float gamma : {0.5f, 2.0f}) {
+      SCOPED_TRACE(testing::Message() << "multichannel=" << multichannel << ", gamma=" << gamma);
+
+      uhdr_codec_private_t* enc = uhdr_create_encoder();
+      ASSERT_NE(enc, nullptr);
+      ASSERT_EQ(UHDR_CODEC_OK, uhdr_enc_set_raw_image(enc, &hdr, UHDR_HDR_IMG).error_code);
+      ASSERT_EQ(UHDR_CODEC_OK, uhdr_enc_set_raw_image(enc, &sdr, UHDR_SDR_IMG).error_code);
+      ASSERT_EQ(UHDR_CODEC_OK,
+                uhdr_enc_set_using_multi_channel_gainmap(enc, multichannel).error_code);
+      ASSERT_EQ(UHDR_CODEC_OK, uhdr_enc_set_gainmap_scale_factor(enc, 1).error_code);
+      ASSERT_EQ(UHDR_CODEC_OK, uhdr_enc_set_quality(enc, 100, UHDR_GAIN_MAP_IMG).error_code);
+      ASSERT_EQ(UHDR_CODEC_OK, uhdr_enc_set_min_max_content_boost(enc, 1.5f, 8.0f).error_code);
+      ASSERT_EQ(UHDR_CODEC_OK, uhdr_enc_set_gainmap_gamma(enc, gamma).error_code);
+
+      uhdr_error_info_t status = uhdr_encode(enc);
+      ASSERT_EQ(UHDR_CODEC_OK, status.error_code) << status.detail;
+      uhdr_compressed_image_t* output = uhdr_get_encoded_stream(enc);
+      ASSERT_NE(output, nullptr);
+
+      uhdr_codec_private_t* dec = uhdr_create_decoder();
+      ASSERT_NE(dec, nullptr);
+      ASSERT_EQ(UHDR_CODEC_OK, uhdr_dec_set_image(dec, output).error_code);
+      ASSERT_EQ(UHDR_CODEC_OK,
+                uhdr_dec_set_out_img_format(dec, UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code);
+      ASSERT_EQ(UHDR_CODEC_OK, uhdr_dec_set_out_color_transfer(dec, UHDR_CT_LINEAR).error_code);
+      ASSERT_EQ(UHDR_CODEC_OK, uhdr_dec_probe(dec).error_code);
+      ASSERT_EQ(UHDR_CODEC_OK, uhdr_decode(dec).error_code);
+
+      uhdr_raw_image_t* gm = uhdr_get_decoded_gainmap_image(dec);
+      ASSERT_NE(gm, nullptr);
+      const size_t bpp = (gm->fmt == UHDR_IMG_FMT_8bppYCbCr400) ? 1u : 3u;
+      const auto* gm_bytes = static_cast<const uint8_t*>(gm->planes[UHDR_PLANE_PACKED]);
+      const uint8_t top_sample = gm_bytes[2 * gm->stride[UHDR_PLANE_PACKED] * bpp + 2 * bpp];
+      const uint8_t bottom_sample = gm_bytes[13 * gm->stride[UHDR_PLANE_PACKED] * bpp + 2 * bpp];
+      EXPECT_LE(top_sample, 2u);
+      EXPECT_GE(bottom_sample, 250u);
+
+      uhdr_release_decoder(dec);
+      uhdr_release_encoder(enc);
+    }
+  }
+}
+
+TEST_F(UltraHdrApiTest, OwnedBufferAndCompressedImageExtTransferAndCopy) {
+  constexpr size_t kSize = 8;
+  auto* raw = static_cast<uint8_t*>(std::malloc(kSize));
+  ASSERT_NE(raw, nullptr);
+  for (size_t i = 0; i < kSize; ++i) {
+    raw[i] = static_cast<uint8_t>(0x10 + i);
+  }
+
+  uhdr_owned_buffer_t owned;
+  owned.reset(raw, kSize);
+  ASSERT_EQ(owned.data(), raw);
+  ASSERT_EQ(owned.size(), kSize);
+
+  EXPECT_EQ(copyOwnedBufferToCompressedImage(owned, nullptr).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+
+  uhdr_compressed_image_t null_dest{};
+  EXPECT_EQ(copyOwnedBufferToCompressedImage(owned, &null_dest).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+
+  std::vector<uint8_t> small_buf(kSize - 1, 0);
+  uhdr_compressed_image_t small_dest{};
+  small_dest.data = small_buf.data();
+  small_dest.capacity = small_buf.size();
+  EXPECT_EQ(copyOwnedBufferToCompressedImage(owned, &small_dest).error_code,
+            UHDR_CODEC_MEM_ERROR);
+  EXPECT_EQ(small_dest.data_sz, 0u);
+
+  std::vector<uint8_t> ok_buf(kSize, 0);
+  uhdr_compressed_image_t ok_dest{};
+  ok_dest.data = ok_buf.data();
+  ok_dest.capacity = ok_buf.size();
+  EXPECT_EQ(copyOwnedBufferToCompressedImage(owned, &ok_dest).error_code,
+            UHDR_CODEC_OK);
+  EXPECT_EQ(ok_dest.data_sz, kSize);
+  EXPECT_EQ(std::memcmp(ok_buf.data(), raw, kSize), 0);
+
+  uhdr_compressed_image_ext_t ext(UHDR_CG_BT_709, UHDR_CT_SRGB,
+                                  UHDR_CR_FULL_RANGE, std::move(owned));
+  EXPECT_EQ(ext.data, raw);
+  EXPECT_EQ(ext.capacity, kSize);
+  EXPECT_EQ(ext.data_sz, kSize);
+  EXPECT_EQ(ext.cg, UHDR_CG_BT_709);
+  EXPECT_EQ(ext.ct, UHDR_CT_SRGB);
+  EXPECT_EQ(ext.range, UHDR_CR_FULL_RANGE);
+  EXPECT_EQ(std::memcmp(ext.data, ok_buf.data(), kSize), 0);
+}
 
 }  // namespace ultrahdr

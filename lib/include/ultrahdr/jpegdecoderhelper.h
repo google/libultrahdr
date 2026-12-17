@@ -161,6 +161,10 @@ class JpegDecoderHelper {
                             // package appears.
 };
 
+long findMarkerPayloadOffset(const uint8_t* image, size_t length,
+                             uint8_t marker_code, const uint8_t* payload,
+                             size_t payload_length);
+
 } /* namespace ultrahdr  */
 
 #endif  // ULTRAHDR_JPEGDECODERHELPER_H

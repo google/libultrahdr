@@ -15,6 +15,7 @@
 #include <unistd.h>
 #endif
 
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -64,6 +65,95 @@ static const string kIsoNameSpace = "urn:iso:std:iso:ts:21496:-1";
 
 static_assert(kWriteXmpMetadata || kWriteIso21496_1Metadata,
               "Must write gain map metadata in XMP format, or iso 21496-1 format, or both.");
+
+namespace {
+
+// Matches GLES linear texture sampling at output pixel centers.
+class GainMapBilinearSampler {
+ public:
+  GainMapBilinearSampler(const uhdr_raw_image_t* map, size_t base_width, size_t base_height)
+      : mMap(map),
+        mScaleX(static_cast<float>(map->w) / base_width),
+        mScaleY(static_cast<float>(map->h) / base_height),
+        mStride(
+            map->stride[map->fmt == UHDR_IMG_FMT_8bppYCbCr400 ? UHDR_PLANE_Y : UHDR_PLANE_PACKED]),
+        mChannels(map->fmt == UHDR_IMG_FMT_8bppYCbCr400
+                      ? 1
+                      : (map->fmt == UHDR_IMG_FMT_32bppRGBA8888 ? 4 : 3)),
+        mData(reinterpret_cast<const uint8_t*>(
+            map->planes[map->fmt == UHDR_IMG_FMT_8bppYCbCr400 ? UHDR_PLANE_Y
+                                                              : UHDR_PLANE_PACKED])) {}
+
+  Color direct(size_t x, size_t y) const {
+    const size_t pixel = x + y * mStride;
+    const float r = read(pixel, 0);
+    if (mChannels == 1) return {{{r, r, r}}};
+    return {{{r, read(pixel, 1), read(pixel, 2)}}};
+  }
+
+  class Row {
+   public:
+    Row(const GainMapBilinearSampler* sampler, size_t y0, size_t y1, float fy)
+        : mSampler(sampler), mY0(y0), mY1(y1), mFy(fy) {}
+
+    Color sample(size_t x) const {
+      const size_t max_x = static_cast<size_t>(mSampler->mMap->w - 1);
+      const float map_x =
+          fminf(fmaxf((static_cast<float>(x) + 0.5f) * mSampler->mScaleX - 0.5f, 0.0f),
+                static_cast<float>(max_x));
+      // Clamp to max_x in case static_cast<float>(max_x) rounds up above 2^24.
+      const size_t x0 = (std::min)(static_cast<size_t>(map_x), max_x);
+      const size_t x1 = (std::min)(x0 + 1, max_x);
+      const float fx = map_x - static_cast<float>(x0);
+      auto sample_channel = [&](size_t channel) {
+        const size_t pixel00 = x0 + mY0 * mSampler->mStride;
+        const size_t pixel10 = x1 + mY0 * mSampler->mStride;
+        const size_t pixel01 = x0 + mY1 * mSampler->mStride;
+        const size_t pixel11 = x1 + mY1 * mSampler->mStride;
+        const size_t channel_offset = mSampler->mChannels == 1 ? 0 : channel;
+        const float top = mSampler->read(pixel00, channel_offset) * (1.0f - fx) +
+                          mSampler->read(pixel10, channel_offset) * fx;
+        const float bottom = mSampler->read(pixel01, channel_offset) * (1.0f - fx) +
+                             mSampler->read(pixel11, channel_offset) * fx;
+        return top * (1.0f - mFy) + bottom * mFy;
+      };
+      const float r = sample_channel(0);
+      if (mSampler->mChannels == 1) return {{{r, r, r}}};
+      return {{{r, sample_channel(1), sample_channel(2)}}};
+    }
+
+   private:
+    const GainMapBilinearSampler* mSampler;
+    size_t mY0;
+    size_t mY1;
+    float mFy;
+  };
+
+  Row row(size_t y) const {
+    const size_t max_y = static_cast<size_t>(mMap->h - 1);
+    const float map_y = fminf(fmaxf((static_cast<float>(y) + 0.5f) * mScaleY - 0.5f, 0.0f),
+                              static_cast<float>(max_y));
+    // Clamp to max_y in case static_cast<float>(max_y) rounds up above 2^24.
+    const size_t y0 = (std::min)(static_cast<size_t>(map_y), max_y);
+    const size_t y1 = (std::min)(y0 + 1, max_y);
+    return Row(this, y0, y1, map_y - static_cast<float>(y0));
+  }
+
+ private:
+  float read(size_t pixel, size_t channel) const {
+    const size_t offset = mChannels == 1 ? pixel : pixel * mChannels + channel;
+    return static_cast<float>(mData[offset]) / 255.0f;
+  }
+
+  const uhdr_raw_image_t* mMap;
+  float mScaleX;
+  float mScaleY;
+  size_t mStride;
+  size_t mChannels;
+  const uint8_t* mData;
+};
+
+}  // namespace
 
 class JobQueue {
  public:
@@ -124,9 +214,8 @@ void JobQueue::reset() {
  */
 class AlogMessageWriter : public MessageWriter {
  public:
-  void WriteMessage(const Message& message) override {
-    std::string log = GetFormattedMessage(message);
-    ALOGD("%s", log.c_str());
+  void WriteMessage([[maybe_unused]] const Message& message) override {
+    ALOGD("%s", GetFormattedMessage(message).c_str());
   }
 };
 
@@ -161,13 +250,20 @@ UltraHdr::UltraHdr(void* uhdrGLESCtxt, int mapDimensionScaleFactor, int mapCompr
  *                 (4 bytes offset to FF sign, the byte after FF E1 XX XX <this byte>).
  * @param exif_size exif size without the initial 4 bytes, aligned with jpegdecoder.getEXIFSize().
  */
-static bool copyJpegWithoutExif(uhdr_compressed_image_t* pDest, uhdr_compressed_image_t* pSource,
-                                size_t exif_pos, size_t exif_size) {
+uhdr_error_info_t copyJpegWithoutExif(uhdr_compressed_image_t* pDest,
+                                      uhdr_compressed_image_t* pSource,
+                                      size_t exif_pos, size_t exif_size) {
   const size_t exif_offset = 4;  // exif_pos has 4 bytes offset to the FF sign
-  if (pDest == nullptr || pSource == nullptr || pSource->data == nullptr || exif_pos < exif_offset ||
-      exif_pos > pSource->data_sz || exif_size > pSource->data_sz - exif_pos ||
+  if (pDest == nullptr || pSource == nullptr || pSource->data == nullptr ||
+      exif_pos < exif_offset || exif_pos > pSource->data_sz ||
+      exif_size > pSource->data_sz - exif_pos ||
       exif_offset > pSource->data_sz - exif_size) {
-    return false;
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "invalid EXIF position or size in compressed base image");
+    return status;
   }
   pDest->data_sz = pSource->data_sz - exif_size - exif_offset;
   pDest->data = new uint8_t[pDest->data_sz];
@@ -178,7 +274,7 @@ static bool copyJpegWithoutExif(uhdr_compressed_image_t* pDest, uhdr_compressed_
   memcpy(pDest->data, pSource->data, exif_pos - exif_offset);
   memcpy((uint8_t*)pDest->data + exif_pos - exif_offset,
          (uint8_t*)pSource->data + exif_pos + exif_size, pSource->data_sz - exif_pos - exif_size);
-  return true;
+  return g_no_error;
 }
 
 /* Encode API-0 */
@@ -845,6 +941,9 @@ uhdr_error_info_t UltraHdr::generateGainMap(uhdr_raw_image_t* sdr_intent,
                                  hdrGamutConversionFn, sdrGamutConversionFn, luminanceFn,
                                  sdrYuvToRgbFn, hdrYuvToRgbFn, sdr_sample_pixel_fn,
                                  hdr_sample_pixel_fn, hdr_white_nits, use_luminance]() -> void {
+    const float sdr_offset_nits = kSdrOffset * kSdrWhiteNits;
+    const float hdr_offset_nits = kHdrOffset * kSdrWhiteNits;
+
     uhdr_memory_block_t gainmap_mem((size_t)map_width * map_height * sizeof(float) *
                                     (mUseMultiChannelGainMap ? 3 : 1));
     float* gainmap_data = reinterpret_cast<float*>(gainmap_mem.m_buffer.get());
@@ -860,7 +959,8 @@ uhdr_error_info_t UltraHdr::generateGainMap(uhdr_raw_image_t* sdr_intent,
         [this, sdr_intent, hdr_intent, gainmap_data, map_width, hdrInvOetf, hdrLuminanceFn,
          hdrOotfFn, hdrGamutConversionFn, sdrGamutConversionFn, luminanceFn, sdrYuvToRgbFn,
          hdrYuvToRgbFn, sdr_sample_pixel_fn, hdr_sample_pixel_fn, hdr_white_nits, use_luminance,
-         &gainmap_min, &gainmap_max, &gainmap_minmax, &jobQueue]() -> void {
+         sdr_offset_nits, hdr_offset_nits, &gainmap_min, &gainmap_max, &gainmap_minmax,
+         &jobQueue]() -> void {
       unsigned int rowStart, rowEnd;
       const bool isHdrIntentRgb = isPixelFormatRgb(hdr_intent->fmt);
       const bool isSdrIntentRgb = isPixelFormatRgb(sdr_intent->fmt);
@@ -908,9 +1008,12 @@ uhdr_error_info_t UltraHdr::generateGainMap(uhdr_raw_image_t* sdr_intent,
               Color hdr_rgb_nits = hdr_rgb * hdrSampleToNitsFactor;
               size_t pixel_idx = (x + y * map_width) * 3;
 
-              gainmap_data[pixel_idx] = computeGain(sdr_rgb_nits.r, hdr_rgb_nits.r);
-              gainmap_data[pixel_idx + 1] = computeGain(sdr_rgb_nits.g, hdr_rgb_nits.g);
-              gainmap_data[pixel_idx + 2] = computeGain(sdr_rgb_nits.b, hdr_rgb_nits.b);
+              gainmap_data[pixel_idx] =
+                  computeGain(sdr_rgb_nits.r, hdr_rgb_nits.r, sdr_offset_nits, hdr_offset_nits);
+              gainmap_data[pixel_idx + 1] =
+                  computeGain(sdr_rgb_nits.g, hdr_rgb_nits.g, sdr_offset_nits, hdr_offset_nits);
+              gainmap_data[pixel_idx + 2] =
+                  computeGain(sdr_rgb_nits.b, hdr_rgb_nits.b, sdr_offset_nits, hdr_offset_nits);
               for (int i = 0; i < 3; i++) {
                 gainmap_min_th[i] = (std::min)(gainmap_data[pixel_idx + i], gainmap_min_th[i]);
                 gainmap_max_th[i] = (std::max)(gainmap_data[pixel_idx + i], gainmap_max_th[i]);
@@ -928,7 +1031,8 @@ uhdr_error_info_t UltraHdr::generateGainMap(uhdr_raw_image_t* sdr_intent,
               }
 
               size_t pixel_idx = x + y * map_width;
-              gainmap_data[pixel_idx] = computeGain(sdr_y_nits, hdr_y_nits);
+              gainmap_data[pixel_idx] =
+                  computeGain(sdr_y_nits, hdr_y_nits, sdr_offset_nits, hdr_offset_nits);
               gainmap_min_th[0] = (std::min)(gainmap_data[pixel_idx], gainmap_min_th[0]);
               gainmap_max_th[0] = (std::max)(gainmap_data[pixel_idx], gainmap_max_th[0]);
             }
@@ -978,13 +1082,17 @@ uhdr_error_info_t UltraHdr::generateGainMap(uhdr_raw_image_t* sdr_intent,
       // error during affine map and inverse affine map.
       gainmap_min[index] = (std::clamp)(gainmap_min[index], -14.3f, 15.6f);
       gainmap_max[index] = (std::clamp)(gainmap_max[index], -14.3f, 15.6f);
-      if (this->mMaxContentBoost != FLT_MAX) {
-        float suggestion = log2(this->mMaxContentBoost);
-        gainmap_max[index] = (std::min)(gainmap_max[index], suggestion);
-      }
-      if (this->mMinContentBoost != FLT_MIN) {
-        float suggestion = log2(this->mMinContentBoost);
-        gainmap_min[index] = (std::max)(gainmap_min[index], suggestion);
+      // The client's min and max content boost are recommendations. Apply them only where they
+      // overlap the computed range. If they do not overlap, keep the computed range: clamping
+      // each end on its own would leave max < min, and clamping both ends to one bound would
+      // collapse the range and flatten the gain map.
+      const float lo =
+          this->mMinContentBoost != FLT_MIN ? log2(this->mMinContentBoost) : gainmap_min[index];
+      const float hi =
+          this->mMaxContentBoost != FLT_MAX ? log2(this->mMaxContentBoost) : gainmap_max[index];
+      if ((std::max)(gainmap_min[index], lo) <= (std::min)(gainmap_max[index], hi)) {
+        gainmap_min[index] = (std::max)(gainmap_min[index], lo);
+        gainmap_max[index] = (std::min)(gainmap_max[index], hi);
       }
       if (fabs(gainmap_max[index] - gainmap_min[index]) < FLT_EPSILON) {
         gainmap_max[index] += 0.1f;  // to avoid div by zero during affine transform
@@ -1203,15 +1311,9 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
                "contains exif, unsure which one to use");
       return status;
     }
-    if (!copyJpegWithoutExif(&new_jpg_image, sdr_intent_compressed, decoder.getEXIFPos(),
-                             decoder.getEXIFSize())) {
-      uhdr_error_info_t status;
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "invalid EXIF position or size in compressed base image");
-      return status;
-    }
+    UHDR_ERR_CHECK(copyJpegWithoutExif(&new_jpg_image, sdr_intent_compressed,
+                                       decoder.getEXIFPos(),
+                                       decoder.getEXIFSize()));
     dest_data.reset(reinterpret_cast<uint8_t*>(new_jpg_image.data));
     exif_from_jpg.data = decoder.getEXIFPtr();
     exif_from_jpg.data_sz = decoder.getEXIFSize();
@@ -1565,11 +1667,73 @@ uhdr_error_info_t JpegR::decodeJPEGR(uhdr_compressed_image_t* uhdr_compressed_im
   return g_no_error;
 }
 
+static uhdr_error_info_t validateApplyGainMapImagePlanes(const uhdr_raw_image_t* img,
+                                                         const char* label) {
+  if (img->planes[0] == nullptr) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "apply gainmap method received nullptr for %s image plane 0", label);
+    return status;
+  }
+  if (img->stride[0] < img->w) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "%s image stride (%u) cannot be less than width (%u)", label, img->stride[0], img->w);
+    return status;
+  }
+  if (img->fmt == UHDR_IMG_FMT_24bppYCbCr444 || img->fmt == UHDR_IMG_FMT_16bppYCbCr422 ||
+      img->fmt == UHDR_IMG_FMT_12bppYCbCr420) {
+    if (img->planes[UHDR_PLANE_U] == nullptr || img->planes[UHDR_PLANE_V] == nullptr) {
+      uhdr_error_info_t status;
+      status.error_code = UHDR_CODEC_INVALID_PARAM;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "apply gainmap method received nullptr for %s image chroma plane(s)", label);
+      return status;
+    }
+    const unsigned int min_chroma_stride =
+        img->fmt == UHDR_IMG_FMT_24bppYCbCr444 ? img->w : (img->w / 2 + img->w % 2);
+    if (img->stride[UHDR_PLANE_U] < min_chroma_stride ||
+        img->stride[UHDR_PLANE_V] < min_chroma_stride) {
+      uhdr_error_info_t status;
+      status.error_code = UHDR_CODEC_INVALID_PARAM;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "%s image chroma stride (u=%u, v=%u) cannot be less than %u", label,
+               img->stride[UHDR_PLANE_U], img->stride[UHDR_PLANE_V], min_chroma_stride);
+      return status;
+    }
+  }
+  return g_no_error;
+}
+
 uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_image_t* gainmap_img,
                                       uhdr_gainmap_metadata_ext_t* gainmap_metadata,
                                       uhdr_color_transfer_t output_ct,
                                       [[maybe_unused]] uhdr_img_fmt_t output_format,
                                       float max_display_boost, uhdr_raw_image_t* dest) {
+  if (sdr_intent == nullptr || gainmap_img == nullptr || gainmap_metadata == nullptr) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "apply gainmap method received nullptr for input image or metadata");
+    return status;
+  }
+  if (sdr_intent->w == 0 || sdr_intent->h == 0 || gainmap_img->w == 0 || gainmap_img->h == 0) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(
+        status.detail, sizeof status.detail,
+        "apply gainmap method received zero-sized image dimensions (sdr: %ux%u, gainmap: %ux%u)",
+        sdr_intent->w, sdr_intent->h, gainmap_img->w, gainmap_img->h);
+    return status;
+  }
   if (dest == nullptr || dest->planes[UHDR_PLANE_PACKED] == nullptr) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_INVALID_PARAM;
@@ -1594,6 +1758,14 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
     snprintf(status.detail, sizeof status.detail,
              "destination stride (%u) cannot be less than output width (%u)",
              dest->stride[UHDR_PLANE_PACKED], sdr_intent->w);
+    return status;
+  }
+  if (!std::isfinite(max_display_boost) || max_display_boost < 1.0f) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "invalid max_display_boost %f, expects finite value >= 1.0f", max_display_boost);
     return status;
   }
   if (output_ct != UHDR_CT_LINEAR && output_ct != UHDR_CT_HLG && output_ct != UHDR_CT_PQ) {
@@ -1656,6 +1828,8 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
              gainmap_img->fmt);
     return status;
   }
+  UHDR_ERR_CHECK(validateApplyGainMapImagePlanes(sdr_intent, "base"));
+  UHDR_ERR_CHECK(validateApplyGainMapImagePlanes(gainmap_img, "gainmap"));
 
   uhdr_color_gamut_t sdr_cg =
       sdr_intent->cg == UHDR_CG_UNSPECIFIED ? UHDR_CG_BT_709 : sdr_intent->cg;
@@ -1692,33 +1866,10 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
   }
 #endif
 
-  std::unique_ptr<uhdr_raw_image_ext_t> resized_gainmap = nullptr;
-  {
-    float primary_aspect_ratio = (float)sdr_intent->w / sdr_intent->h;
-    float gainmap_aspect_ratio = (float)gainmap_img->w / gainmap_img->h;
-    float delta_aspect_ratio = fabs(primary_aspect_ratio - gainmap_aspect_ratio);
-    // Allow 1% delta
-    const float delta_tolerance = 0.01f;
-    if (delta_aspect_ratio / primary_aspect_ratio > delta_tolerance) {
-      resized_gainmap = resize_image(gainmap_img, sdr_intent->w, sdr_intent->h);
-      if (resized_gainmap == nullptr) {
-        uhdr_error_info_t status;
-        status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
-        status.has_detail = 1;
-        snprintf(status.detail, sizeof status.detail,
-                 "encountered error while resizing the gainmap image from %ux%u to %ux%u",
-                 gainmap_img->w, gainmap_img->h, sdr_intent->w, sdr_intent->h);
-        return status;
-      }
-      gainmap_img = resized_gainmap.get();
-    }
-  }
-
-  float map_scale_factor = (float)sdr_intent->w / gainmap_img->w;
-  int map_scale_factor_rnd = (std::max)(1, (int)std::roundf(map_scale_factor));
-
-  // Table will only be used when map scale factor is integer.
-  ShepardsIDW idwTable(map_scale_factor_rnd);
+  const bool gainmap_is_same_size =
+      gainmap_img->w == sdr_intent->w && gainmap_img->h == sdr_intent->h;
+  const bool gainmap_is_monochrome = gainmap_img->fmt == UHDR_IMG_FMT_8bppYCbCr400;
+  GainMapBilinearSampler gainmapSampler(gainmap_img, sdr_intent->w, sdr_intent->h);
   float display_boost = (std::min)(max_display_boost, gainmap_metadata->hdr_capacity_max);
 
   float gainmap_weight;
@@ -1744,19 +1895,20 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
   }
 
   JobQueue jobQueue;
-  std::function<void()> applyRecMap = [sdr_intent, gainmap_img, dest, &jobQueue, &idwTable,
-                                       output_ct, &gainLUT, gainmap_metadata, hdrGamutConversionFn,
-                                       sdrGamutConversionFn,
+  std::function<void()> applyRecMap =
+      [sdr_intent, dest, &jobQueue, &gainmapSampler, output_ct, &gainLUT, gainmap_metadata,
+       hdrGamutConversionFn, sdrGamutConversionFn,
 #if !USE_APPLY_GAIN_LUT
-                                       gainmap_weight,
+       gainmap_weight,
 #endif
-                                       map_scale_factor, get_pixel_fn]() -> void {
+       gainmap_is_same_size, gainmap_is_monochrome, get_pixel_fn]() -> void {
     unsigned int width = sdr_intent->w;
     unsigned int rowStart, rowEnd;
     const bool isSdrIntentRgb = isPixelFormatRgb(sdr_intent->fmt);
 
     while (jobQueue.dequeueJob(rowStart, rowEnd)) {
       for (size_t y = rowStart; y < rowEnd; ++y) {
+        const GainMapBilinearSampler::Row gainmap_row = gainmapSampler.row(y);
         for (size_t x = 0; x < width; ++x) {
           Color rgb_gamma_sdr;
 
@@ -1774,14 +1926,9 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
 #endif
           rgb_sdr = sdrGamutConversionFn(rgb_sdr);
           Color rgb_hdr;
-          if (gainmap_img->fmt == UHDR_IMG_FMT_8bppYCbCr400) {
+          if (gainmap_is_monochrome) {
             float gain;
-
-            if (map_scale_factor != floorf(map_scale_factor)) {
-              gain = sampleMap(gainmap_img, map_scale_factor, x, y);
-            } else {
-              gain = sampleMap(gainmap_img, map_scale_factor, x, y, idwTable);
-            }
+            gain = gainmap_is_same_size ? gainmapSampler.direct(x, y).r : gainmap_row.sample(x).r;
 
 #if USE_APPLY_GAIN_LUT
             rgb_hdr = applyGainLUT(rgb_sdr, gain, gainLUT, gainmap_metadata);
@@ -1790,14 +1937,7 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
 #endif
           } else {
             Color gain;
-
-            if (map_scale_factor != floorf(map_scale_factor)) {
-              gain = sampleMap3Channel(gainmap_img, map_scale_factor, x, y,
-                                       gainmap_img->fmt == UHDR_IMG_FMT_32bppRGBA8888);
-            } else {
-              gain = sampleMap3Channel(gainmap_img, map_scale_factor, x, y, idwTable,
-                                       gainmap_img->fmt == UHDR_IMG_FMT_32bppRGBA8888);
-            }
+            gain = gainmap_is_same_size ? gainmapSampler.direct(x, y) : gainmap_row.sample(x);
 
 #if USE_APPLY_GAIN_LUT
             rgb_hdr = applyGainLUT(rgb_sdr, gain, gainLUT, gainmap_metadata);
@@ -1861,7 +2001,20 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
   for (int th = 0; th < threads - 1; th++) {
     workers.push_back(std::thread(applyRecMap));
   }
-  const unsigned int rowStep = threads == 1 ? sdr_intent->h : map_scale_factor_rnd;
+  const float primary_aspect_ratio = static_cast<float>(sdr_intent->w) / sdr_intent->h;
+  const float gainmap_aspect_ratio = static_cast<float>(gainmap_img->w) / gainmap_img->h;
+  const float relative_aspect_delta =
+      fabs(primary_aspect_ratio - gainmap_aspect_ratio) / primary_aspect_ratio;
+  // Keep the previous job granularity for mismatched aspect ratios. This affects scheduling only;
+  // the sampler above always reads the original gain map dimensions.
+  const float map_scale_for_scheduling =
+      relative_aspect_delta > 0.01f ? 1.0f : static_cast<float>(sdr_intent->w) / gainmap_img->w;
+  const unsigned int clamped_scale =
+      (map_scale_for_scheduling >= static_cast<float>(kMapDimensionScaleFactorMax))
+          ? static_cast<unsigned int>(kMapDimensionScaleFactorMax)
+          : static_cast<unsigned int>(
+                (std::max)(1, static_cast<int>(std::roundf(map_scale_for_scheduling))));
+  const unsigned int rowStep = threads == 1 ? sdr_intent->h : clamped_scale;
   for (unsigned int rowStart = 0; rowStart < sdr_intent->h;) {
     unsigned int rowEnd = (std::min)(rowStart + rowStep, sdr_intent->h);
     jobQueue.enqueueJob(rowStart, rowEnd);

@@ -36,9 +36,15 @@ class MemoryWriter {
 
   ~MemoryWriter() { free(data_); }
 
-  const uint8_t* data() const { return data_; }
+  MemoryWriter(const MemoryWriter&) = delete;
+  MemoryWriter& operator=(const MemoryWriter&) = delete;
 
-  size_t size() const { return size_; }
+  void release(uhdr_owned_buffer_t* output) {
+    output->reset(data_, size_);
+    data_ = nullptr;
+    size_ = 0;
+    capacity_ = 0;
+  }
 
   struct heif_error write(const void* data, size_t size) {
     if (size == 0) return {heif_error_Ok, heif_suberror_Unspecified, nullptr};
@@ -252,8 +258,8 @@ static heif_error map_fmt_to_heif_chroma_vars(uhdr_img_fmt_t fmt, unsigned int w
     chromaHt = h / 2 + h % 2;
   } else if (fmt == UHDR_IMG_FMT_16bppYCbCr422) {
     heif_img_fmt = heif_chroma_422;
-    chromaWd = w;
-    chromaHt = h / 2;
+    chromaWd = w / 2 + w % 2;
+    chromaHt = h;
   } else if (fmt == UHDR_IMG_FMT_24bppYCbCr444) {
     heif_img_fmt = heif_chroma_444;
     chromaWd = w;
@@ -363,6 +369,30 @@ HeifUltraHdr::HeifUltraHdr(void* uhdrGLESCtxt, int mapDimensionScaleFactor, int 
 /* Encode API-0 */
 uhdr_error_info_t HeifUltraHdr::encodeHeicUltraHdr(uhdr_raw_image_t* hdr_intent, uhdr_compressed_image_t* dest,
                                      int quality, uhdr_mem_block_t* exif) {
+  uhdr_owned_buffer_t output;
+  if (dest == nullptr || dest->data == nullptr) {
+    return invalidOutputDestination();
+  }
+  uhdr_error_info_t status = encodeHeicUltraHdrToOwnedBuffer(hdr_intent, &output, quality, exif);
+  if (status.error_code != UHDR_CODEC_OK) return status;
+  return copyOwnedBufferToCompressedImage(output, dest);
+}
+
+uhdr_error_info_t HeifUltraHdr::encodeHeicUltraHdrToOwnedBuffer(uhdr_raw_image_t* hdr_intent,
+                                                                uhdr_owned_buffer_t* dest,
+                                                                int quality,
+                                                                uhdr_mem_block_t* exif) {
+  if (dest == nullptr) {
+    return invalidOutputDestination();
+  }
+  dest->reset();
+  if (hdr_intent == nullptr) {
+    uhdr_error_info_t status = g_no_error;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail, "hdr intent is null");
+    return status;
+  }
   uhdr_img_fmt_t sdr_intent_fmt;
   if (hdr_intent->fmt == UHDR_IMG_FMT_24bppYCbCrP010) {
     sdr_intent_fmt = UHDR_IMG_FMT_12bppYCbCr420;
@@ -421,6 +451,30 @@ uhdr_error_info_t HeifUltraHdr::encodeHeicUltraHdr(uhdr_raw_image_t* hdr_intent,
 uhdr_error_info_t HeifUltraHdr::encodeHeicUltraHdr(uhdr_raw_image_t* hdr_intent, uhdr_raw_image_t* sdr_intent,
                                      uhdr_compressed_image_t* dest, int quality,
                                      uhdr_mem_block_t* exif) {
+  uhdr_owned_buffer_t output;
+  if (dest == nullptr || dest->data == nullptr) {
+    return invalidOutputDestination();
+  }
+  uhdr_error_info_t status =
+      encodeHeicUltraHdrToOwnedBuffer(hdr_intent, sdr_intent, &output, quality, exif);
+  if (status.error_code != UHDR_CODEC_OK) return status;
+  return copyOwnedBufferToCompressedImage(output, dest);
+}
+
+uhdr_error_info_t HeifUltraHdr::encodeHeicUltraHdrToOwnedBuffer(
+    uhdr_raw_image_t* hdr_intent, uhdr_raw_image_t* sdr_intent, uhdr_owned_buffer_t* dest,
+    int quality, uhdr_mem_block_t* exif) {
+  if (dest == nullptr) {
+    return invalidOutputDestination();
+  }
+  dest->reset();
+  if (hdr_intent == nullptr || sdr_intent == nullptr) {
+    uhdr_error_info_t status = g_no_error;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail, "hdr or sdr intent is null");
+    return status;
+  }
   // generate gain map
   uhdr_gainmap_metadata_ext_t metadata(kJpegrVersion);
   std::unique_ptr<uhdr_raw_image_ext_t> gainmap;
@@ -450,10 +504,13 @@ uhdr_error_info_t HeifUltraHdr::encodeHeicUltraHdr(uhdr_raw_image_t* sdr_intent,
                                                    uhdr_raw_image_t* base_alpha_source,
                                                    uhdr_raw_image_t* gainmap_img,
                                                    uhdr_gainmap_metadata_ext_t* metadata,
-                                                   uhdr_compressed_image_t* dest, int quality,
+                                                   uhdr_owned_buffer_t* dest, int quality,
                                                    uhdr_mem_block_t* exif, DataStruct* baseIcc,
                                                    DataStruct* alternateIcc) {
   uhdr_error_info_t status = g_no_error;
+  if (dest == nullptr) {
+    return invalidOutputDestination();
+  }
   heif_encoder* encoder = nullptr;
   heif_encoding_options* options = nullptr;
   heif_color_profile_nclx* sdrNclx = nullptr;
@@ -627,16 +684,7 @@ uhdr_error_info_t HeifUltraHdr::encodeHeicUltraHdr(uhdr_raw_image_t* sdr_intent,
     snprintf(status.detail, sizeof status.detail, "%s", write_err.message);
     goto CleanUp;
   }
-  if (writer.size() > dest->capacity) {
-    status.error_code = UHDR_CODEC_MEM_ERROR;
-    status.has_detail = 1;
-    snprintf(status.detail, sizeof status.detail,
-             "destination buffer is too small, capacity is %zu, required size is %zu",
-             dest->capacity, writer.size());
-    goto CleanUp;
-  }
-  memcpy(dest->data, writer.data(), writer.size());
-  dest->data_sz = writer.size();
+  writer.release(dest);
 
 CleanUp:
   if (baseImage) heif_image_release(baseImage);
@@ -799,21 +847,23 @@ uhdr_error_info_t HeifUltraHdr::decodeHeicUltraHdr(uhdr_compressed_image_t* uhdr
                                     gainmap->planes[UHDR_PLANE_PACKED], gainmap_width,
                                     gainmap_height, gainmap->stride[UHDR_PLANE_PACKED] * 4, 4))
     }
-    if (gainmap_img != nullptr) {
-      status = copy_raw_image(gainmap.get(), gainmap_img);
-      if (status.error_code != UHDR_CODEC_OK) goto CleanUp;
-    }
     err = heif_image_handle_get_derived_image_nclx_color_profile(base_handle, &nclx);
-    if (err.code == heif_error_Ok) {
+    if (err.code == heif_error_Ok && nclx != nullptr) {
       gainmap->cg = map_primaries_inverse(nclx->color_primaries);
       gainmap->ct = map_transfer_inverse(nclx->transfer_characteristics);
       gainmap->range = nclx->full_range_flag ? UHDR_CR_FULL_RANGE : UHDR_CR_LIMITED_RANGE;
-      heif_nclx_color_profile_free(nclx);
-      nclx = nullptr;
     } else {
       gainmap->cg = sdr_intent->cg;
       gainmap->ct = sdr_intent->ct;
       gainmap->range = sdr_intent->range;
+    }
+    if (nclx != nullptr) {
+      heif_nclx_color_profile_free(nclx);
+      nclx = nullptr;
+    }
+    if (gainmap_img != nullptr) {
+      status = copy_raw_image(gainmap.get(), gainmap_img);
+      if (status.error_code != UHDR_CODEC_OK) goto CleanUp;
     }
   }
 
