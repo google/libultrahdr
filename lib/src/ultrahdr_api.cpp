@@ -638,6 +638,31 @@ bool inspect_jxl_gainmap(const void* data, size_t size) {
   ultrahdr::JxlGainMapInfo info;
   return ultrahdr::getJxlGainMapInfo(&image, &info).error_code == UHDR_CODEC_OK;
 }
+
+// Temporary JXL workaround until the common resizer handles fractional ratios.
+template <typename T>
+void resize_jxl_nearest(T* src, T* dst, int src_w, int src_h, int dst_w, int dst_h,
+                        int src_stride, int dst_stride) {
+  if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return;
+  for (int y = 0; y < dst_h; ++y) {
+    const uint64_t src_y = static_cast<uint64_t>(y) * src_h / dst_h;
+    for (int x = 0; x < dst_w; ++x) {
+      const uint64_t src_x = static_cast<uint64_t>(x) * src_w / dst_w;
+      dst[static_cast<size_t>(y) * dst_stride + x] =
+          src[static_cast<size_t>(src_y) * src_stride + static_cast<size_t>(src_x)];
+    }
+  }
+}
+
+void set_jxl_resize_callbacks(const uhdr_codec_private_t* handle) {
+  for (auto* effect : handle->m_effects) {
+    auto* resize = dynamic_cast<ultrahdr::uhdr_resize_effect_t*>(effect);
+    if (resize == nullptr) continue;
+    resize->m_resize_uint16_t = resize_jxl_nearest<uint16_t>;
+    resize->m_resize_uint32_t = resize_jxl_nearest<uint32_t>;
+    resize->m_resize_uint64_t = resize_jxl_nearest<uint64_t>;
+  }
+}
 #endif
 
 bool inspect_jpeg_gainmap(const void* data, size_t size) {
@@ -2457,6 +2482,7 @@ uhdr_error_info_t uhdr_decode(uhdr_codec_private_t* dec) {
 
     handle->m_decoded_img_buffer = std::move(decodedImage);
     handle->m_gainmap_img_buffer = std::move(decodedGainMap);
+    set_jxl_resize_callbacks(handle);
     if (handle->m_effects.size() != 0) status = ultrahdr::apply_effects(handle);
     return status;
   }

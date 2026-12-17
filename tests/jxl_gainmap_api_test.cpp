@@ -1042,6 +1042,47 @@ TEST(JxlGainMapApiTest, MissingAlternateEncodingInheritsP3PrimaryGamut) {
   }
 }
 
+TEST(JxlGainMapApiTest, ResizePreservesAllBaseAndMapQuadrants) {
+  std::vector<uint8_t> fixture = makeJxlGainMapFixture(JxlFixtureOptions{}, nullptr);
+  ASSERT_FALSE(fixture.empty());
+  uhdr_compressed_image_t input = asCompressedImage(&fixture);
+  DecoderPtr decoder(uhdr_create_decoder());
+  ASSERT_NE(decoder, nullptr);
+  ASSERT_EQ(uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code,
+            UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_dec_set_out_color_transfer(decoder.get(), UHDR_CT_LINEAR).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_dec_set_out_max_display_boost(decoder.get(), 2.0f).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_add_effect_resize(decoder.get(), 4, 4).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_decode(decoder.get()).error_code, UHDR_CODEC_OK);
+
+  const uhdr_raw_image_t* output = uhdr_get_decoded_image(decoder.get());
+  const uhdr_raw_image_t* map = uhdr_get_decoded_gainmap_image(decoder.get());
+  ASSERT_NE(output, nullptr);
+  ASSERT_NE(map, nullptr);
+  ASSERT_EQ(output->w, 4u);
+  ASSERT_EQ(output->h, 4u);
+  ASSERT_EQ(map->w, 4u);
+  ASSERT_EQ(map->h, 4u);
+  const auto* rgba = static_cast<const uint16_t*>(output->planes[UHDR_PLANE_PACKED]);
+  const auto* map_rgba = static_cast<const uint16_t*>(map->planes[UHDR_PLANE_PACKED]);
+  ASSERT_NE(rgba, nullptr);
+  ASSERT_NE(map_rgba, nullptr);
+  const uint8_t alpha[] = {0, 64, 192, 255};
+  const uint8_t gain[] = {0, 64, 128, 255};
+  for (unsigned y : {0u, 3u}) {
+    for (unsigned x : {0u, 3u}) {
+      const unsigned quadrant = (y == 0 ? 0 : 2) + (x == 0 ? 0 : 1);
+      const size_t pixel = (static_cast<size_t>(y) * output->stride[UHDR_PLANE_PACKED] + x) * 4;
+      const size_t map_pixel = (static_cast<size_t>(y) * map->stride[UHDR_PLANE_PACKED] + x) * 4;
+      EXPECT_NEAR(ultrahdr::halfToFloat(rgba[pixel + 3]), alpha[quadrant] / 255.0f, 0.001f)
+          << "x=" << x << " y=" << y;
+      EXPECT_NEAR(ultrahdr::halfToFloat(map_rgba[map_pixel]), gain[quadrant] / 255.0f, 0.002f)
+          << "x=" << x << " y=" << y;
+    }
+  }
+}
+
 TEST(JxlGainMapApiTest, LargeOddImageDecodeIsStableAfterDecoderReset) {
   JxlFixtureOptions options;
   options.image_width = 1025;
