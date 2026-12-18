@@ -24,7 +24,9 @@
 #include <limits>
 #include "ultrahdr_api.h"
 
+#include "ultrahdr/editorhelper.h"
 #include "ultrahdr/gainmapmath.h"
+#include "ultrahdr/icc.h"
 #include "ultrahdr/ultrahdrcommon.h"
 #include "ultrahdr/jpegr.h"
 #include "ultrahdr/jpegrutils.h"
@@ -3437,6 +3439,158 @@ TEST(JpegRTest, CopyJpegWithoutExifValidatesInputsAndStripsSegment) {
   const std::vector<uint8_t> expected = {0xff, 0xd8, 0xff, 0xd9};
   ASSERT_EQ(dst.data_sz, expected.size());
   EXPECT_EQ(std::memcmp(dst.data, expected.data(), expected.size()), 0);
+}
+
+namespace {
+
+uint32_t readBE32Test(const uint8_t* p) {
+  return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+         (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+void writeBE32Test(uint8_t* p, uint32_t v) {
+  p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+  p[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+  p[2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+  p[3] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+// Appends a synthetic custom vendor tag ('cust') to an APP2-framed ICC profile produced by
+// IccHelper::writeIccProfile so tests can verify custom/large ICC tags survive APP2 chunking.
+std::vector<uint8_t> appendCustomVendorTagToApp2Icc(DataStruct& app2_icc,
+                                                    const std::vector<uint8_t>& vendor_payload) {
+  const uint8_t* src = static_cast<const uint8_t*>(app2_icc.getData());
+  const size_t src_len = app2_icc.getLength();
+  const uint8_t* prof = src + kICCIdentifierSize;
+  const size_t old_prof_sz = readBE32Test(prof);
+  const size_t old_tag_cnt = readBE32Test(prof + offsetof(ICCHeader, tag_count));
+  const size_t old_table_end = sizeof(ICCHeader) + old_tag_cnt * kICCTagTableEntrySize;
+  const size_t new_tag_cnt = old_tag_cnt + 1;
+  const size_t delta = kICCTagTableEntrySize;
+  const size_t padded_vendor = ALIGNM(vendor_payload.size(), 4);
+  const size_t new_prof_sz = ALIGNM(old_prof_sz + delta, 4) + padded_vendor;
+
+  std::vector<uint8_t> out(kICCIdentifierSize + new_prof_sz, 0);
+  std::memcpy(out.data(), src, kICCIdentifierSize);
+  uint8_t* dst = out.data() + kICCIdentifierSize;
+  std::memcpy(dst, prof, sizeof(ICCHeader));
+  writeBE32Test(dst + offsetof(ICCHeader, size), static_cast<uint32_t>(new_prof_sz));
+  writeBE32Test(dst + offsetof(ICCHeader, tag_count), static_cast<uint32_t>(new_tag_cnt));
+
+  for (size_t i = 0; i < old_tag_cnt; ++i) {
+    const uint8_t* old_e = prof + sizeof(ICCHeader) + i * kICCTagTableEntrySize;
+    uint8_t* new_e = dst + sizeof(ICCHeader) + i * kICCTagTableEntrySize;
+    writeBE32Test(new_e, readBE32Test(old_e));
+    writeBE32Test(new_e + 4, static_cast<uint32_t>(readBE32Test(old_e + 4) + delta));
+    writeBE32Test(new_e + 8, readBE32Test(old_e + 8));
+  }
+  const size_t vendor_off = ALIGNM(old_prof_sz + delta, 4);
+  uint8_t* cust_e = dst + sizeof(ICCHeader) + old_tag_cnt * kICCTagTableEntrySize;
+  writeBE32Test(cust_e, SetFourByteTag('c', 'u', 's', 't'));
+  writeBE32Test(cust_e + 4, static_cast<uint32_t>(vendor_off));
+  writeBE32Test(cust_e + 8, static_cast<uint32_t>(vendor_payload.size()));
+
+  const size_t body_len = old_prof_sz - old_table_end;
+  if (src_len >= kICCIdentifierSize + old_prof_sz) {
+    std::memcpy(dst + old_table_end + delta, prof + old_table_end, body_len);
+  }
+  std::memcpy(dst + vendor_off, vendor_payload.data(), vendor_payload.size());
+  return out;
+}
+
+bool extractIccTagPayload(const uint8_t* icc_bytes, size_t icc_len, uint32_t target_sig,
+                          std::vector<uint8_t>& out_payload) {
+  const uint8_t* prof = icc_bytes;
+  size_t prof_len = icc_len;
+  if (icc_len >= kICCIdentifierSize + sizeof(ICCHeader) &&
+      std::memcmp(icc_bytes, kICCIdentifier, sizeof(kICCIdentifier)) == 0) {
+    prof = icc_bytes + kICCIdentifierSize;
+    prof_len = icc_len - kICCIdentifierSize;
+  }
+  if (prof_len < sizeof(ICCHeader)) return false;
+  const size_t tag_cnt = readBE32Test(prof + offsetof(ICCHeader, tag_count));
+  if (sizeof(ICCHeader) + tag_cnt * kICCTagTableEntrySize > prof_len) return false;
+  for (size_t i = 0; i < tag_cnt; ++i) {
+    const uint8_t* e = prof + sizeof(ICCHeader) + i * kICCTagTableEntrySize;
+    if (readBE32Test(e) == target_sig) {
+      const size_t off = readBE32Test(e + 4);
+      const size_t sz = readBE32Test(e + 8);
+      if (off > prof_len || sz > prof_len - off) return false;
+      out_payload.assign(prof + off, prof + off + sz);
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST(JpegRTest, LargeIccProfileMultiChunkApp2RoundTrip) {
+  constexpr unsigned int kW = 64;
+  constexpr unsigned int kH = 64;
+  uhdr_raw_image_ext_t hdr(UHDR_IMG_FMT_32bppRGBA1010102, UHDR_CG_BT_2100, UHDR_CT_HLG,
+                           UHDR_CR_FULL_RANGE, kW, kH, 64);
+  uhdr_raw_image_ext_t sdr(UHDR_IMG_FMT_32bppRGBA8888, UHDR_CG_DISPLAY_P3, UHDR_CT_SRGB,
+                           UHDR_CR_FULL_RANGE, kW, kH, 64);
+  auto* hdr_px = static_cast<uint32_t*>(hdr.planes[UHDR_PLANE_PACKED]);
+  auto* sdr_px = static_cast<uint32_t*>(sdr.planes[UHDR_PLANE_PACKED]);
+  for (unsigned int y = 0; y < kH; ++y) {
+    for (unsigned int x = 0; x < kW; ++x) {
+      const float t = static_cast<float>(x) / static_cast<float>(kW - 1);
+      const uint32_t s8 = static_cast<uint32_t>(std::clamp(t * 255.0f, 0.0f, 255.0f));
+      sdr_px[y * sdr.stride[UHDR_PLANE_PACKED] + x] = s8 | (s8 << 8) | (s8 << 16) | (255u << 24);
+      const uint32_t h10 = static_cast<uint32_t>(std::clamp(t * 1023.0f, 0.0f, 1023.0f));
+      hdr_px[y * hdr.stride[UHDR_PLANE_PACKED] + x] = h10 | (h10 << 10) | (h10 << 20) | (3u << 30);
+    }
+  }
+
+  // Build a >70 KiB Display P3 ICC profile carrying a deterministic 70 KiB custom vendor tag.
+  std::shared_ptr<DataStruct> base_icc =
+      IccHelper::writeIccProfile(UHDR_CT_SRGB, UHDR_CG_DISPLAY_P3);
+  ASSERT_NE(base_icc, nullptr);
+  std::vector<uint8_t> vendor_blob(70u * 1024u);
+  for (size_t i = 0; i < vendor_blob.size(); ++i) {
+    vendor_blob[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+  }
+  const std::vector<uint8_t> large_app2_icc =
+      appendCustomVendorTagToApp2Icc(*base_icc, vendor_blob);
+  ASSERT_GT(large_app2_icc.size(), 70u * 1024u);
+
+  auto sdr_yuv = convert_raw_input_to_ycbcr(&sdr);
+  ASSERT_EQ(JpegR().convertYuv(sdr_yuv.get(), sdr_yuv->cg, UHDR_CG_DISPLAY_P3).error_code,
+            UHDR_CODEC_OK);
+  JpegEncoderHelper sdr_enc;
+  ASSERT_EQ(sdr_enc.compressImage(sdr_yuv.get(), 92, large_app2_icc.data(), large_app2_icc.size())
+                .error_code,
+            UHDR_CODEC_OK);
+  uhdr_compressed_image_t sdr_jpg = sdr_enc.getCompressedImage();
+  sdr_jpg.cg = UHDR_CG_DISPLAY_P3;
+
+  // Verify JpegEncoderHelper + JpegDecoderHelper round-trip the >70 KiB multi-chunk ICC profile.
+  {
+    JpegDecoderHelper src_dec;
+    ASSERT_EQ(src_dec.parseImage(sdr_jpg.data, sdr_jpg.data_sz).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(src_dec.getICCSize(), large_app2_icc.size());
+    EXPECT_EQ(std::memcmp(src_dec.getICCPtr(), large_app2_icc.data(), large_app2_icc.size()), 0);
+  }
+
+  // Verify JpegR::encodeJPEGR (API-3) / appendGainMap preserves the >70 KiB profile across chunks.
+  uhdr_compressed_image_ext_t encoded(UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED,
+                                      large_app2_icc.size() + 256u * 1024u);
+  ASSERT_EQ(JpegR().encodeJPEGR(&hdr, &sdr_jpg, &encoded).error_code, UHDR_CODEC_OK);
+
+  jpeg_info_struct prim_info, gm_info;
+  jpegr_info_struct info{0, 0, &prim_info, &gm_info};
+  ASSERT_EQ(JpegR().getJPEGRInfo(&encoded, &info).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(prim_info.iccData.size(), large_app2_icc.size());
+  EXPECT_EQ(std::memcmp(prim_info.iccData.data(), large_app2_icc.data(), large_app2_icc.size()), 0);
+  EXPECT_EQ(IccHelper::readIccColorGamut(prim_info.iccData.data(), prim_info.iccData.size()),
+            UHDR_CG_DISPLAY_P3);
+
+  std::vector<uint8_t> vendor_out;
+  ASSERT_TRUE(extractIccTagPayload(prim_info.iccData.data(), prim_info.iccData.size(),
+                                   SetFourByteTag('c', 'u', 's', 't'), vendor_out));
+  EXPECT_EQ(vendor_out, vendor_blob);
 }
 
 }  // namespace ultrahdr

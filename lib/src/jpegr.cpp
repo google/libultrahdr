@@ -17,6 +17,7 @@
 
 #include <cmath>
 #include <condition_variable>
+#include <cstdarg>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -220,6 +221,82 @@ class AlogMessageWriter : public MessageWriter {
 };
 
 unsigned int GetCPUCoreCount() { return (std::max)(1u, std::thread::hardware_concurrency()); }
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
+static uhdr_error_info_t makeJpegrError(uhdr_codec_err_t code, const char* fmt, ...) {
+  uhdr_error_info_t status{};
+  status.error_code = code;
+  status.has_detail = 1;
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(status.detail, sizeof status.detail, fmt, args);
+  va_end(args);
+  return status;
+}
+
+static constexpr size_t kMaxJpegAppSegmentPayloadBytes = 65533;
+static constexpr size_t kMaxIccApp2ChunkPayloadBytes =
+    kMaxJpegAppSegmentPayloadBytes - kICCIdentifierSize;
+static constexpr size_t kMaxIccApp2Chunks = 255;
+static constexpr size_t kMaxIccTotalWithHeaderBytes =
+    kICCIdentifierSize + kMaxIccApp2Chunks * kMaxIccApp2ChunkPayloadBytes;
+
+static uhdr_error_info_t writeIccApp2Segments(uhdr_compressed_image_t* dest, const void* pIcc,
+                                              size_t icc_size, size_t& pos) {
+  if (pIcc == nullptr || icc_size == 0) {
+    return g_no_error;
+  }
+  if (icc_size <= kMaxJpegAppSegmentPayloadBytes) {
+    const size_t length = icc_size + 2;
+    const uint8_t lengthH = static_cast<uint8_t>((length >> 8) & 0xff);
+    const uint8_t lengthL = static_cast<uint8_t>(length & 0xff);
+    UHDR_ERR_CHECK(Write(dest, &photos_editing_formats::image_io::JpegMarker::kStart, 1, pos));
+    UHDR_ERR_CHECK(Write(dest, &photos_editing_formats::image_io::JpegMarker::kAPP2, 1, pos));
+    UHDR_ERR_CHECK(Write(dest, &lengthH, 1, pos));
+    UHDR_ERR_CHECK(Write(dest, &lengthL, 1, pos));
+    UHDR_ERR_CHECK(Write(dest, pIcc, icc_size, pos));
+    return g_no_error;
+  }
+
+  const uint8_t* icc_bytes = static_cast<const uint8_t*>(pIcc);
+  if (icc_size <= kICCIdentifierSize ||
+      memcmp(icc_bytes, kICCIdentifier, sizeof(kICCIdentifier)) != 0) {
+    return makeJpegrError(UHDR_CODEC_ERROR,
+                          "ICC segment length %zu exceeds 65535 byte JPEG APP2 limit and lacks "
+                          "ICC_PROFILE header",
+                          icc_size + 2);
+  }
+  const uint8_t* raw_icc = icc_bytes + kICCIdentifierSize;
+  const size_t raw_len = icc_size - kICCIdentifierSize;
+  if (icc_size > kMaxIccTotalWithHeaderBytes) {
+    return makeJpegrError(UHDR_CODEC_ERROR,
+                          "ICC profile size %zu exceeds max multi-chunk APP2 payload (%zu bytes)",
+                          raw_len, kMaxIccApp2Chunks * kMaxIccApp2ChunkPayloadBytes);
+  }
+  const size_t num_chunks =
+      (raw_len + kMaxIccApp2ChunkPayloadBytes - 1) / kMaxIccApp2ChunkPayloadBytes;
+
+  uint8_t chunk_hdr[kICCIdentifierSize];
+  memcpy(chunk_hdr, kICCIdentifier, sizeof(kICCIdentifier));
+  chunk_hdr[13] = static_cast<uint8_t>(num_chunks);
+  for (size_t c = 0; c < num_chunks; ++c) {
+    const size_t offset = c * kMaxIccApp2ChunkPayloadBytes;
+    const size_t chunk_len = (std::min)(kMaxIccApp2ChunkPayloadBytes, raw_len - offset);
+    const size_t length = 2 + kICCIdentifierSize + chunk_len;
+    const uint8_t lengthH = static_cast<uint8_t>((length >> 8) & 0xff);
+    const uint8_t lengthL = static_cast<uint8_t>(length & 0xff);
+    chunk_hdr[12] = static_cast<uint8_t>(c + 1);
+    UHDR_ERR_CHECK(Write(dest, &photos_editing_formats::image_io::JpegMarker::kStart, 1, pos));
+    UHDR_ERR_CHECK(Write(dest, &photos_editing_formats::image_io::JpegMarker::kAPP2, 1, pos));
+    UHDR_ERR_CHECK(Write(dest, &lengthH, 1, pos));
+    UHDR_ERR_CHECK(Write(dest, &lengthL, 1, pos));
+    UHDR_ERR_CHECK(Write(dest, chunk_hdr, kICCIdentifierSize, pos));
+    UHDR_ERR_CHECK(Write(dest, raw_icc + offset, chunk_len, pos));
+  }
+  return g_no_error;
+}
 
 JpegR::JpegR(void* uhdrGLESCtxt, int mapDimensionScaleFactor, int mapCompressQuality,
              bool useMultiChannelGainMap, float gamma, uhdr_enc_preset_t preset,
@@ -1379,14 +1456,7 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
 
   // Write ICC
   if (pIcc != nullptr && icc_size > 0) {
-    const size_t length = icc_size + 2;
-    const uint8_t lengthH = ((length >> 8) & 0xff);
-    const uint8_t lengthL = (length & 0xff);
-    UHDR_ERR_CHECK(Write(dest, &photos_editing_formats::image_io::JpegMarker::kStart, 1, pos));
-    UHDR_ERR_CHECK(Write(dest, &photos_editing_formats::image_io::JpegMarker::kAPP2, 1, pos));
-    UHDR_ERR_CHECK(Write(dest, &lengthH, 1, pos));
-    UHDR_ERR_CHECK(Write(dest, &lengthL, 1, pos));
-    UHDR_ERR_CHECK(Write(dest, pIcc, icc_size, pos));
+    UHDR_ERR_CHECK(writeIccApp2Segments(dest, pIcc, icc_size, pos));
   }
 
   // Prepare and write ISO 21496-1 metadata
