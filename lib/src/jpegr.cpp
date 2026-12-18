@@ -22,7 +22,6 @@
 #include <mutex>
 #include <thread>
 
-#include "ultrahdr/editorhelper.h"
 #include "ultrahdr/gainmapmetadata.h"
 #include "ultrahdr/ultrahdrcommon.h"
 #include "ultrahdr/jpegr.h"
