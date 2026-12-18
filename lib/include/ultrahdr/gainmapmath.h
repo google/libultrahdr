@@ -217,52 +217,6 @@ inline float halfToFloat(uint16_t bits) {
 #endif  // defined(__ANDROID__)
 
 ////////////////////////////////////////////////////////////////////////////////
-// Use Shepard's method for inverse distance weighting. For more information:
-// en.wikipedia.org/wiki/Inverse_distance_weighting#Shepard's_method
-struct ShepardsIDW {
-  ShepardsIDW(int mapScaleFactor)
-      : mMapScaleFactor{0},
-        mWeights{nullptr},
-        mWeightsNR{nullptr},
-        mWeightsNB{nullptr},
-        mWeightsC{nullptr} {
-    if (mapScaleFactor >= 1 && mapScaleFactor <= kMapDimensionScaleFactorMax) {
-      mMapScaleFactor = mapScaleFactor;
-      const size_t size =
-          static_cast<size_t>(mMapScaleFactor) * static_cast<size_t>(mMapScaleFactor) * 4;
-      mWeights = new float[size];
-      mWeightsNR = new float[size];
-      mWeightsNB = new float[size];
-      mWeightsC = new float[size];
-      fillShepardsIDW(mWeights, 1, 1);
-      fillShepardsIDW(mWeightsNR, 0, 1);
-      fillShepardsIDW(mWeightsNB, 1, 0);
-      fillShepardsIDW(mWeightsC, 0, 0);
-    }
-  }
-
-  ShepardsIDW(const ShepardsIDW&) = delete;
-  ShepardsIDW& operator=(const ShepardsIDW&) = delete;
-
-  ~ShepardsIDW() {
-    delete[] mWeights;
-    delete[] mWeightsNR;
-    delete[] mWeightsNB;
-    delete[] mWeightsC;
-  }
-
-  int mMapScaleFactor;
-  // curr, right, bottom, bottom-right are used during interpolation. hence table weight size is 4.
-  float* mWeights;    // default
-  float* mWeightsNR;  // no right
-  float* mWeightsNB;  // no bottom
-  float* mWeightsC;   // no right & bottom
-
-  float euclideanDistance(float x1, float x2, float y1, float y2);
-  void fillShepardsIDW(float* weights, int incR, int incB);
-};
-
-////////////////////////////////////////////////////////////////////////////////
 // sRGB transformations.
 // for all functions range in and out [0.0, 1.0]
 
@@ -532,18 +486,6 @@ Color applyGainLUT(Color e, float gain, GainLUT& gainLUT, uhdr_gainmap_metadata_
 Color applyGain(Color e, Color gain, uhdr_gainmap_metadata_ext_t* metadata);
 Color applyGain(Color e, Color gain, uhdr_gainmap_metadata_ext_t* metadata, float gainmapWeight);
 Color applyGainLUT(Color e, Color gain, GainLUT& gainLUT, uhdr_gainmap_metadata_ext_t* metadata);
-
-/*
- * Sample the gain value for the map from a given x,y coordinate on a scale
- * that is map scale factor larger than the map size.
- */
-float sampleMap(uhdr_raw_image_t* map, float map_scale_factor, size_t x, size_t y);
-float sampleMap(uhdr_raw_image_t* map, size_t map_scale_factor, size_t x, size_t y,
-                ShepardsIDW& weightTables);
-Color sampleMap3Channel(uhdr_raw_image_t* map, float map_scale_factor, size_t x, size_t y,
-                        bool has_alpha);
-Color sampleMap3Channel(uhdr_raw_image_t* map, size_t map_scale_factor, size_t x, size_t y,
-                        ShepardsIDW& weightTables, bool has_alpha);
 
 ////////////////////////////////////////////////////////////////////////////////
 // function selectors
