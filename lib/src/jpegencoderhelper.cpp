@@ -251,9 +251,11 @@ uhdr_error_info_t JpegEncoderHelper::compressYCbCr(jpeg_compress_struct* cinfo,
   size_t alignedPlaneWidth[kMaxNumComponents]{};
   JSAMPARRAY subImage[kMaxNumComponents];
 
+  bool useTmpRow[kMaxNumComponents]{};
   for (int i = 0; i < cinfo->num_components; i++) {
     alignedPlaneWidth[i] = ALIGNM(mPlaneWidth[i], DCTSIZE);
-    if (strides[i] < alignedPlaneWidth[i]) {
+    useTmpRow[i] = strides[i] < alignedPlaneWidth[i] || mPlaneWidth[i] < alignedPlaneWidth[i];
+    if (useTmpRow[i]) {
       mPlanesMCURow[i] = std::make_unique<uint8_t[]>(alignedPlaneWidth[i] * DCTSIZE *
                                                      cinfo->comp_info[i].v_samp_factor);
       uint8_t* mem = mPlanesMCURow[i].get();
@@ -270,7 +272,7 @@ uhdr_error_info_t JpegEncoderHelper::compressYCbCr(jpeg_compress_struct* cinfo,
         memset(mPlanesMCURow[i].get(), 128, alignedPlaneWidth[i]);
       }
     }
-    subImage[i] = strides[i] < alignedPlaneWidth[i] ? mcuRowsTmp[i] : mcuRows[i];
+    subImage[i] = useTmpRow[i] ? mcuRowsTmp[i] : mcuRows[i];
   }
 
   while (cinfo->next_scanline < cinfo->image_height) {
@@ -286,11 +288,15 @@ uhdr_error_info_t JpegEncoderHelper::compressYCbCr(jpeg_compress_struct* cinfo,
 
         if (scanline < mPlaneHeight[i]) {
           mcuRows[i][j] = const_cast<uint8_t*>(planes[i] + (size_t)scanline * strides[i]);
-          if (strides[i] < alignedPlaneWidth[i]) {
+          if (useTmpRow[i]) {
             memcpy(mcuRowsTmp[i][j], mcuRows[i][j], mPlaneWidth[i]);
           }
         } else {
-          mcuRows[i][j] = mPlanesMCURow[i].get();
+          if (useTmpRow[i]) {
+            memset(mcuRowsTmp[i][j], i > 0 ? 128 : 0, mPlaneWidth[i]);
+          } else {
+            mcuRows[i][j] = mPlanesMCURow[i].get();
+          }
         }
       }
     }

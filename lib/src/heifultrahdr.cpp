@@ -106,19 +106,21 @@ static struct heif_error fill_img_plane(heif_image* img, heif_channel channel, v
 }
 
 static uint8_t get_alpha_value(const uhdr_raw_image_t* image, size_t x, size_t y) {
+  const auto* base = static_cast<const uint8_t*>(image->planes[UHDR_PLANE_PACKED]);
+  const size_t pixel_index = y * static_cast<size_t>(image->stride[UHDR_PLANE_PACKED]) + x;
   if (image->fmt == UHDR_IMG_FMT_32bppRGBA8888) {
-    const auto* row = static_cast<const uint32_t*>(image->planes[UHDR_PLANE_PACKED]) +
-                      y * image->stride[UHDR_PLANE_PACKED];
-    return static_cast<uint8_t>(row[x] >> 24);
+    uint32_t pixel = 0;
+    memcpy(&pixel, base + pixel_index * sizeof(uint32_t), sizeof(pixel));
+    return static_cast<uint8_t>(pixel >> 24);
   }
   if (image->fmt == UHDR_IMG_FMT_32bppRGBA1010102) {
-    const auto* row = static_cast<const uint32_t*>(image->planes[UHDR_PLANE_PACKED]) +
-                      y * image->stride[UHDR_PLANE_PACKED];
-    return static_cast<uint8_t>(((row[x] >> 30) & 0x3u) * 85u);
+    uint32_t pixel = 0;
+    memcpy(&pixel, base + pixel_index * sizeof(uint32_t), sizeof(pixel));
+    return static_cast<uint8_t>(((pixel >> 30) & 0x3u) * 85u);
   }
-  const auto* row = static_cast<const uint16_t*>(image->planes[UHDR_PLANE_PACKED]) +
-                    y * image->stride[UHDR_PLANE_PACKED] * 4;
-  float alpha = halfToFloat(row[x * 4 + 3]);
+  uint16_t alpha_half = 0;
+  memcpy(&alpha_half, base + (pixel_index * 4 + 3) * sizeof(uint16_t), sizeof(alpha_half));
+  float alpha = halfToFloat(alpha_half);
   if (std::isnan(alpha)) alpha = 0.0f;
   alpha = std::clamp(alpha, 0.0f, 1.0f);
   return static_cast<uint8_t>(alpha * 255.0f + 0.5f);
