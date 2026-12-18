@@ -15,11 +15,14 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include "ultrahdr/editorhelper.h"
@@ -47,6 +50,61 @@ uhdr_error_info_t applyGainMapGLES(uhdr_raw_image_t* sdr_intent, uhdr_raw_image_
                                    uhdr_color_gamut_t sdr_cg, uhdr_color_gamut_t hdr_cg,
                                    uhdr_opengl_ctxt_t* opengl_ctxt);
 #endif
+
+namespace {
+
+constexpr size_t kAppleMapPowerTableSize = 1024;
+constexpr float kAppleMapPowerTableError = 8.0e-7f;
+constexpr double kAppleMapPowerTableGainStopBudget = 9.0e-6;
+
+class AppleMapPowerTable {
+ public:
+  explicit AppleMapPowerTable(float headroom) {
+    const double boost_error = std::log2(1.0 + (headroom - 1.0) * kAppleMapPowerTableError);
+    m_use_table = std::isfinite(boost_error) && boost_error <= kAppleMapPowerTableGainStopBudget;
+    if (m_use_table) {
+      for (size_t i = 0; i < m_values.size(); ++i) {
+        const float value = static_cast<float>(i) / static_cast<float>(m_values.size() - 1);
+        m_values[i] = std::pow(value, 2.2f);
+      }
+    }
+  }
+
+  float evaluate(float value) const {
+    value = CLIP3(value, 0.0f, 1.0f);
+    if (!m_use_table) return std::pow(value, 2.2f);
+    const float position = value * static_cast<float>(m_values.size() - 1);
+    const size_t lower = static_cast<size_t>(position);
+    if (lower >= m_values.size() - 1) return m_values.back();
+    const float fraction = position - static_cast<float>(lower);
+    return m_values[lower] + fraction * (m_values[lower + 1] - m_values[lower]);
+  }
+
+ private:
+  std::array<float, kAppleMapPowerTableSize> m_values{};
+  bool m_use_table = false;
+};
+
+float sampleAppleMap(const uhdr_raw_image_t* map, unsigned int x, unsigned int y,
+                    unsigned int output_width, unsigned int output_height) {
+  const auto* pixels = static_cast<const uint8_t*>(map->planes[UHDR_PLANE_Y]);
+  double source_x = (static_cast<double>(x) + 0.5) * map->w / output_width - 0.5;
+  double source_y = (static_cast<double>(y) + 0.5) * map->h / output_height - 0.5;
+  source_x = (std::max)(0.0, (std::min)(source_x, static_cast<double>(map->w - 1)));
+  source_y = (std::max)(0.0, (std::min)(source_y, static_cast<double>(map->h - 1)));
+  const unsigned int x0 = static_cast<unsigned int>(source_x);
+  const unsigned int y0 = static_cast<unsigned int>(source_y);
+  const unsigned int x1 = (std::min)(x0 + 1, map->w - 1);
+  const unsigned int y1 = (std::min)(y0 + 1, map->h - 1);
+  const double fx = source_x - x0;
+  const double fy = source_y - y0;
+  const size_t stride = map->stride[UHDR_PLANE_Y];
+  const double top = pixels[y0 * stride + x0] * (1.0 - fx) + pixels[y0 * stride + x1] * fx;
+  const double bottom = pixels[y1 * stride + x0] * (1.0 - fx) + pixels[y1 * stride + x1] * fx;
+  return static_cast<float>((top * (1.0 - fy) + bottom * fy) / 255.0);
+}
+
+}  // namespace
 
 // Gain map metadata
 #ifdef UHDR_WRITE_XMP
@@ -1569,6 +1627,10 @@ uhdr_error_info_t JpegR::getJPEGRInfo(uhdr_compressed_image_t* uhdr_compressed_i
 uhdr_error_info_t UltraHdr::parseGainMapMetadata(uint8_t* iso_data, size_t iso_size, uint8_t* xmp_data,
                                                  size_t xmp_size, uint8_t* exif_data, int exif_size,
                                                  uhdr_gainmap_metadata_ext_t* uhdr_metadata) {
+  if (uhdr_metadata != nullptr) {
+    uhdr_metadata->is_apple_gainmap = false;
+    uhdr_metadata->apple_gainmap_version = 0;
+  }
   if (iso_size > 0) {
     if (iso_size < kIsoNameSpace.size() + 1) {
       uhdr_error_info_t status;
@@ -1650,6 +1712,16 @@ uhdr_error_info_t JpegR::decodeJPEGR(uhdr_compressed_image_t* uhdr_compressed_im
       gainmap_metadata->hdr_capacity_min = uhdr_metadata.hdr_capacity_min;
       gainmap_metadata->hdr_capacity_max = uhdr_metadata.hdr_capacity_max;
       gainmap_metadata->use_base_cg = uhdr_metadata.use_base_cg;
+    }
+    if (uhdr_metadata.is_apple_gainmap &&
+        (jpeg_dec_obj_gm.getNumComponentsInImage() != 1 ||
+         jpeg_dec_obj_gm.getDataPrecision() != 8)) {
+      uhdr_error_info_t status;
+      status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "Apple gain map must be an 8-bit monochrome JPEG");
+      return status;
     }
   }
 
@@ -1798,7 +1870,31 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
              gainmap_metadata->version.c_str());
     return status;
   }
-  UHDR_ERR_CHECK(uhdr_validate_gainmap_metadata_descriptor(gainmap_metadata));
+  if (gainmap_metadata->is_apple_gainmap) {
+    const float headroom = gainmap_metadata->hdr_capacity_max;
+    bool valid_apple_metadata = gainmap_metadata->apple_gainmap_version == 65536 ||
+                                gainmap_metadata->apple_gainmap_version == 131072;
+    valid_apple_metadata = valid_apple_metadata && std::isfinite(headroom) && headroom >= 1.0f &&
+                           gainmap_metadata->hdr_capacity_min == 1.0f &&
+                           gainmap_metadata->use_base_cg;
+    for (int channel = 0; channel < 3; ++channel) {
+      valid_apple_metadata = valid_apple_metadata &&
+                             gainmap_metadata->min_content_boost[channel] == 1.0f &&
+                             gainmap_metadata->max_content_boost[channel] == headroom &&
+                             gainmap_metadata->gamma[channel] == 1.0f &&
+                             gainmap_metadata->offset_sdr[channel] == 0.0f &&
+                             gainmap_metadata->offset_hdr[channel] == 0.0f;
+    }
+    if (!valid_apple_metadata) {
+      uhdr_error_info_t status;
+      status.error_code = UHDR_CODEC_ERROR;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail, "invalid Apple gain-map metadata");
+      return status;
+    }
+  } else {
+    UHDR_ERR_CHECK(uhdr_validate_gainmap_metadata_descriptor(gainmap_metadata));
+  }
   if (sdr_intent->fmt != UHDR_IMG_FMT_24bppYCbCr444 &&
       sdr_intent->fmt != UHDR_IMG_FMT_16bppYCbCr422 &&
       sdr_intent->fmt != UHDR_IMG_FMT_12bppYCbCr420 &&
@@ -1830,6 +1926,14 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
   }
   UHDR_ERR_CHECK(validateApplyGainMapImagePlanes(sdr_intent, "base"));
   UHDR_ERR_CHECK(validateApplyGainMapImagePlanes(gainmap_img, "gainmap"));
+  if (gainmap_metadata->is_apple_gainmap && gainmap_img->fmt != UHDR_IMG_FMT_8bppYCbCr400) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_UNSUPPORTED_FEATURE;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "Apple gain map must decode as an 8-bit monochrome JPEG");
+    return status;
+  }
 
   uhdr_color_gamut_t sdr_cg =
       sdr_intent->cg == UHDR_CG_UNSPECIFIED ? UHDR_CG_BT_709 : sdr_intent->cg;
@@ -1849,7 +1953,7 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
   }
 
 #ifdef UHDR_ENABLE_GLES
-  if (mUhdrGLESCtxt != nullptr) {
+  if (mUhdrGLESCtxt != nullptr && !gainmap_metadata->is_apple_gainmap) {
     if (((sdr_intent->fmt == UHDR_IMG_FMT_12bppYCbCr420 && sdr_intent->w % 2 == 0 &&
           sdr_intent->h % 2 == 0) ||
          (sdr_intent->fmt == UHDR_IMG_FMT_16bppYCbCr422 && sdr_intent->w % 2 == 0) ||
@@ -1873,7 +1977,9 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
   float display_boost = (std::min)(max_display_boost, gainmap_metadata->hdr_capacity_max);
 
   float gainmap_weight;
-  if (display_boost != gainmap_metadata->hdr_capacity_max) {
+  if (gainmap_metadata->is_apple_gainmap) {
+    gainmap_weight = 1.0f;
+  } else if (display_boost != gainmap_metadata->hdr_capacity_max) {
     gainmap_weight =
         (log2(display_boost) - log2(gainmap_metadata->hdr_capacity_min)) /
         (log2(gainmap_metadata->hdr_capacity_max) - log2(gainmap_metadata->hdr_capacity_min));
@@ -1882,7 +1988,14 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
   } else {
     gainmap_weight = 1.0f;
   }
-  GainLUT gainLUT(gainmap_metadata, gainmap_weight);
+  std::optional<GainLUT> gainLUT;
+  if (!gainmap_metadata->is_apple_gainmap) {
+    gainLUT.emplace(gainmap_metadata, gainmap_weight);
+  }
+  std::unique_ptr<AppleMapPowerTable> appleMapPower;
+  if (gainmap_metadata->is_apple_gainmap) {
+    appleMapPower = std::make_unique<AppleMapPowerTable>(gainmap_metadata->hdr_capacity_max);
+  }
 
   GetPixelFn get_pixel_fn = getPixelFn(sdr_intent->fmt);
   if (get_pixel_fn == nullptr) {
@@ -1901,7 +2014,8 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
 #if !USE_APPLY_GAIN_LUT
        gainmap_weight,
 #endif
-       gainmap_is_same_size, gainmap_is_monochrome, get_pixel_fn]() -> void {
+       gainmap_is_same_size, gainmap_is_monochrome, get_pixel_fn, gainmap_img,
+       apple = gainmap_metadata->is_apple_gainmap, display_boost, &appleMapPower]() -> void {
     unsigned int width = sdr_intent->w;
     unsigned int rowStart, rowEnd;
     const bool isSdrIntentRgb = isPixelFormatRgb(sdr_intent->fmt);
@@ -1926,12 +2040,18 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
 #endif
           rgb_sdr = sdrGamutConversionFn(rgb_sdr);
           Color rgb_hdr;
-          if (gainmap_is_monochrome) {
+          if (apple) {
+            const float map_value =
+                sampleAppleMap(gainmap_img, x, y, sdr_intent->w, sdr_intent->h);
+            const float gain =
+                1.0f + (display_boost - 1.0f) * appleMapPower->evaluate(map_value);
+            rgb_hdr = rgb_sdr * gain;
+          } else if (gainmap_is_monochrome) {
             float gain;
             gain = gainmap_is_same_size ? gainmapSampler.direct(x, y).r : gainmap_row.sample(x).r;
 
 #if USE_APPLY_GAIN_LUT
-            rgb_hdr = applyGainLUT(rgb_sdr, gain, gainLUT, gainmap_metadata);
+            rgb_hdr = applyGainLUT(rgb_sdr, gain, *gainLUT, gainmap_metadata);
 #else
             rgb_hdr = applyGain(rgb_sdr, gain, gainmap_metadata, gainmap_weight);
 #endif
@@ -1940,7 +2060,7 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
             gain = gainmap_is_same_size ? gainmapSampler.direct(x, y) : gainmap_row.sample(x);
 
 #if USE_APPLY_GAIN_LUT
-            rgb_hdr = applyGainLUT(rgb_sdr, gain, gainLUT, gainmap_metadata);
+            rgb_hdr = applyGainLUT(rgb_sdr, gain, *gainLUT, gainmap_metadata);
 #else
             rgb_hdr = applyGain(rgb_sdr, gain, gainmap_metadata, gainmap_weight);
 #endif
@@ -2247,6 +2367,7 @@ uhdr_error_info_t JpegR::parseJpegInfo(uhdr_compressed_image_t* jpeg_image, j_in
     image_info->width = imgWidth;
     image_info->height = imgHeight;
     image_info->numComponents = numComponents;
+    image_info->bitDepth = jpeg_dec_obj.getDataPrecision();
     if (copy_image_data) {
       image_info->imgData.resize(jpeg_image->data_sz, 0);
       memcpy(static_cast<void*>(image_info->imgData.data()), jpeg_image->data, jpeg_image->data_sz);
