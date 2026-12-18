@@ -212,6 +212,13 @@ typedef enum uhdr_mirror_direction {
   UHDR_MIRROR_HORIZONTAL,  /**< flip image over y axis */
 } uhdr_mirror_direction_t; /**< alias for enum uhdr_mirror_direction */
 
+/*!\brief Encoder Headroom Adaptive Gain Curves (SMPTE ST 2094-50 / ICC HAGC) mode */
+typedef enum uhdr_hagc_mode {
+  UHDR_HAGC_DISABLED = 0,            /**< Do not emit ICC HAGC metadata (default) */
+  UHDR_HAGC_DERIVE_FROM_GAINMAP = 1, /**< Derive SMPTE ST 2094-50 curves from gain map and embed in
+                                        primary image ICC v4.4 'HAGC' tag */
+} uhdr_hagc_mode_t;                  /**< alias for enum uhdr_hagc_mode */
+
 // ===============================================================================================
 // Structure Definitions
 // ===============================================================================================
@@ -504,6 +511,79 @@ UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_preset(uhdr_codec_private_t* enc,
 UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_output_format(uhdr_codec_private_t* enc,
                                                          uhdr_codec_t media_type);
 
+/*!\brief Configure Headroom Adaptive Gain Curves (SMPTE ST 2094-50 / ICC HAGC) emission mode.
+ * Default configuration is #UHDR_HAGC_DISABLED. When #UHDR_HAGC_DERIVE_FROM_GAINMAP is enabled for
+ * #UHDR_CODEC_JPG output, the encoder derives SMPTE ST 2094-50 Annex C curves from the SDR base
+ * image and gain map and embeds them into the primary image ICC v4.4 'HAGC' tag without
+ * re-encoding compressed base image pixel scans.
+ *
+ * \param[in]  enc   encoder instance.
+ * \param[in]  mode  HAGC mode (#UHDR_HAGC_DISABLED or #UHDR_HAGC_DERIVE_FROM_GAINMAP).
+ *
+ * \return uhdr_error_info_t #UHDR_CODEC_OK if operation succeeds,
+ *                           #UHDR_CODEC_INVALID_PARAM if enc or mode is invalid,
+ *                           #UHDR_CODEC_INVALID_OPERATION if the encoder is no longer configurable.
+ */
+UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_hagc_mode(uhdr_codec_private_t* enc,
+                                                     uhdr_hagc_mode_t mode);
+
+/*!\brief Set pre-encoded Headroom Adaptive Gain Curves (SMPTE ST 2094-50:2026 Annex C) metadata
+ * payload for embedding in the primary image ICC v4.4 'HAGC' tag.
+ *
+ * When configured for #UHDR_CODEC_JPG output, the validated bare Annex C payload is embedded
+ * directly into the primary image ICC v4.4 'HAGC' tag across all JPEG encode paths (API-0 through
+ * API-4) without running GainMap-to-HAGC curve derivation.
+ *
+ * This setting is mutually exclusive with #UHDR_HAGC_DERIVE_FROM_GAINMAP: calling uhdr_encode()
+ * when both pre-encoded HAGC data and #UHDR_HAGC_DERIVE_FROM_GAINMAP are configured fails with
+ * #UHDR_CODEC_INVALID_OPERATION. Calling this function again before uhdr_encode() replaces the
+ * previously configured payload, and uhdr_reset_encoder() clears it.
+ *
+ * \param[in]  enc   encoder instance.
+ * \param[in]  hagc  bare SMPTE ST 2094-50:2026 Annex C payload descriptor (non-null data,
+ *                   capacity >= data_sz, 2..65533 bytes, without ITU-T T.35 0xB5 framing). The
+ *                   library copies the payload bytes before returning.
+ *
+ * \return uhdr_error_info_t #UHDR_CODEC_OK if operation succeeds,
+ *                           #UHDR_CODEC_INVALID_PARAM if enc is not a valid encoder instance or
+ *                           hagc is null, empty, oversized, or non-conformant,
+ *                           #UHDR_CODEC_INVALID_OPERATION if the encoder is no longer configurable.
+ */
+UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_hagc_data(uhdr_codec_private_t* enc,
+                                                     const uhdr_mem_block_t* hagc);
+
+/*!\brief Build a standalone raw ICC v4.4 profile (`'acsp'` header at offset 0, with no 14-byte
+ * JPEG APP2 prefix) containing a validated SMPTE ST 2094-50:2026 (HAGC) `'HAGC'` tag.
+ *
+ * Intended for callers muxing HAGC ICC profiles outside uhdr_encode(), such as ISO BMFF
+ * `'colr'('prof')` boxes (HEIF/HEIC, AVIF, MP4 via Android MediaMuxer `"icc-profile"`) or
+ * `libjpeg` `jpeg_write_icc_profile()` for plain 8-bit SDR JPEG.
+ *
+ * Supports two-step buffer sizing:
+ * - Size query: pass `out_icc->data == NULL` and `out_icc->capacity == 0`; on success the exact
+ *   required byte count is written to `out_icc->data_sz`.
+ * - Write: pass a caller buffer in `out_icc->data` with `out_icc->capacity`; if sufficient, the
+ *   raw `'acsp'` ICC v4.4 bytes are written to `out_icc->data` and `out_icc->data_sz` is updated.
+ *   If `out_icc->capacity` is too small, `out_icc->data_sz` is set to the required size and
+ *   #UHDR_CODEC_MEM_ERROR is returned.
+ *
+ * \param[in]      ct       color transfer (#UHDR_CT_SRGB, #UHDR_CT_LINEAR, #UHDR_CT_HLG, or
+ *                          #UHDR_CT_PQ).
+ * \param[in]      cg       color gamut (#UHDR_CG_BT_709, #UHDR_CG_DISPLAY_P3, or #UHDR_CG_BT_2100).
+ * \param[in]      hagc     bare SMPTE ST 2094-50:2026 Annex C payload descriptor (2..65533 bytes,
+ *                          without ITU-T T.35 0xB5 framing).
+ * \param[in, out] out_icc  output memory block receiving the raw `'acsp'` ICC profile (or required
+ *                          size when `out_icc->data == NULL && out_icc->capacity == 0`).
+ *
+ * \return uhdr_error_info_t #UHDR_CODEC_OK on success,
+ *                           #UHDR_CODEC_INVALID_PARAM on invalid color aspects, hagc, or out_icc,
+ *                           #UHDR_CODEC_MEM_ERROR if out_icc->capacity is smaller than required.
+ */
+UHDR_EXTERN uhdr_error_info_t uhdr_create_icc_with_hagc(uhdr_color_transfer_t ct,
+                                                        uhdr_color_gamut_t cg,
+                                                        const uhdr_mem_block_t* hagc,
+                                                        uhdr_mem_block_t* out_icc);
+
 /*!\brief Encode process call
  * After initializing the encoder context, call to this function will submit data for encoding. If
  * the call is successful, the encoded output is stored internally and is accessible via
@@ -611,12 +691,14 @@ UHDR_EXTERN void uhdr_reset_encoder(uhdr_codec_private_t* enc);
  * @param[in]  data  pointer to input compressed stream
  * @param[in]  size  size of compressed stream
  *
- * @returns 1 if the input data has a primary image, gain map image and gain map metadata. 0 if any
- *          errors are encountered during parsing process or if the image does not have primary
- *          image or gainmap image or gainmap metadata
+ * @returns 1 if the input data has a primary image, gain map image and gain map metadata, or if it
+ *          is a single-image JPEG whose ICC profile carries a valid SMPTE ST 2094-50 ('HAGC') tag.
+ *          0 if any errors are encountered during parsing or if neither HDR representation is
+ *          present.
  *
  * This is a structural check and does not guarantee that the current runtime can decode the image.
- * The legacy implementation retains its historical decoder-probe behavior.
+ * The legacy implementation retains its historical decoder-probe behavior. Use
+ * uhdr_is_supported_gainmap_image() to require a dual-image gain map structure.
  */
 UHDR_EXTERN int is_uhdr_image(void* data, int size);
 
@@ -635,7 +717,8 @@ UHDR_EXTERN int is_uhdr_image(void* data, int size);
  * payload is complete or that every payload or codec profile will decode successfully.
  *
  * Because this function includes runtime and layout checks, a structurally recognized image may
- * return 1 from is_uhdr_image() but 0 here.
+ * return 1 from is_uhdr_image() but 0 here. Single-image JPEGs carrying only an ICC 'HAGC' tag
+ * (without a secondary gain map image) also return 0 here even though is_uhdr_image() returns 1.
  * This function is the strict MPF validator for JPEG routing and covers the fields needed to
  * associate the exact secondary image; unrelated primary-image size bookkeeping is tolerated for
  * compatibility with existing Apple-authored files. The legacy is_uhdr_image() probe is not
@@ -755,7 +838,8 @@ UHDR_EXTERN int uhdr_dec_get_image_height(uhdr_codec_private_t* dec);
  *
  * \param[in]  dec  decoder instance.
  *
- * \return -1 if probe call is unsuccessful, gain map image width otherwise
+ * \return -1 if probe call is unsuccessful, 0 for a single-image HAGC-only JPEG without a
+ *         secondary gain map image, or the gain map image width otherwise
  */
 UHDR_EXTERN int uhdr_dec_get_gainmap_width(uhdr_codec_private_t* dec);
 
@@ -763,7 +847,8 @@ UHDR_EXTERN int uhdr_dec_get_gainmap_width(uhdr_codec_private_t* dec);
  *
  * \param[in]  dec  decoder instance.
  *
- * \return -1 if probe call is unsuccessful, gain map image height otherwise
+ * \return -1 if probe call is unsuccessful, 0 for a single-image HAGC-only JPEG without a
+ *         secondary gain map image, or the gain map image height otherwise
  */
 UHDR_EXTERN int uhdr_dec_get_gainmap_height(uhdr_codec_private_t* dec);
 
@@ -796,8 +881,9 @@ UHDR_EXTERN uhdr_mem_block_t* uhdr_dec_get_base_image(uhdr_codec_private_t* dec)
  *
  * \param[in]  dec  decoder instance.
  *
- * \return nullptr if probe process call is unsuccessful, memory block with gainmap image data
- * otherwise
+ * \return nullptr if probe process call is unsuccessful or if the stream is a single-image
+ *         HAGC-only JPEG without a secondary gain map image, memory block with gainmap image data
+ *         otherwise
  */
 UHDR_EXTERN uhdr_mem_block_t* uhdr_dec_get_gainmap_image(uhdr_codec_private_t* dec);
 
@@ -806,6 +892,8 @@ UHDR_EXTERN uhdr_mem_block_t* uhdr_dec_get_gainmap_image(uhdr_codec_private_t* d
  * \param[in]  dec  decoder instance.
  *
  * \return nullptr if probe process call is unsuccessful, gainmap metadata descriptor otherwise
+ *         (for a single-image HAGC-only JPEG, populated with effective boost/headroom metadata
+ *         derived from the ICC 'HAGC' tag)
  */
 UHDR_EXTERN uhdr_gainmap_metadata_t* uhdr_dec_get_gainmap_metadata(uhdr_codec_private_t* dec);
 
@@ -852,7 +940,9 @@ UHDR_EXTERN uhdr_raw_image_t* uhdr_get_decoded_image(uhdr_codec_private_t* dec);
  *
  * \param[in]  dec  decoder instance.
  *
- * \return nullptr if decoded process call is unsuccessful, raw image descriptor otherwise
+ * \return nullptr if decode process call is unsuccessful or if the decoded stream is a
+ *         single-image HAGC-only JPEG without a secondary gain map image, raw image descriptor
+ *         otherwise
  */
 UHDR_EXTERN uhdr_raw_image_t* uhdr_get_decoded_gainmap_image(uhdr_codec_private_t* dec);
 
