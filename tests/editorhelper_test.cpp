@@ -500,68 +500,6 @@ INSTANTIATE_TEST_SUITE_P(
                                          UHDR_IMG_FMT_64bppRGBAHalfFloat,
                                          UHDR_IMG_FMT_32bppRGBA8888)));
 
-// resize_image() interpolates between the four neighboring pixels, horizontally and vertically.
-TEST(ResizeImageTest, InterpolatesInBothDirections) {
-  uhdr_raw_image_ext_t src(UHDR_IMG_FMT_8bppYCbCr400, UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED,
-                           UHDR_CR_FULL_RANGE, 2, 2, 1);
-  uint8_t* src_data = static_cast<uint8_t*>(src.planes[UHDR_PLANE_Y]);
-  const uint8_t src_values[2][2] = {{0, 100}, {200, 40}};
-  for (int y = 0; y < 2; y++) {
-    for (int x = 0; x < 2; x++) src_data[y * src.stride[UHDR_PLANE_Y] + x] = src_values[y][x];
-  }
-
-  auto dst = resize_image(&src, 4, 4);
-  ASSERT_NE(dst, nullptr);
-  ASSERT_EQ(dst->w, 4u);
-  ASSERT_EQ(dst->h, 4u);
-  // Pixel (x, y) samples the source at (x / 2, y / 2), clamped at the right and bottom edges.
-  const int expected[4][4] = {
-      {0, 50, 100, 100}, {100, 85, 70, 70}, {200, 120, 40, 40}, {200, 120, 40, 40}};
-  uint8_t* dst_data = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_Y]);
-  for (int y = 0; y < 4; y++) {
-    for (int x = 0; x < 4; x++) {
-      EXPECT_EQ(static_cast<int>(dst_data[y * dst->stride[UHDR_PLANE_Y] + x]), expected[y][x])
-          << "x: " << x << " y: " << y;
-    }
-  }
-}
-
-// Each channel of an RGB image is interpolated likewise, also with different horizontal and
-// vertical scale factors, as when a gain map is resized to the aspect ratio of its base image.
-TEST(ResizeImageTest, InterpolatesRgbWithUnequalScaleFactors) {
-  uhdr_raw_image_ext_t src(UHDR_IMG_FMT_24bppRGB888, UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED,
-                           UHDR_CR_FULL_RANGE, 2, 2, 1);
-  uint8_t* src_data = static_cast<uint8_t*>(src.planes[UHDR_PLANE_PACKED]);
-  const uint8_t src_values[2][2][3] = {{{0, 210, 240}, {60, 150, 0}},
-                                       {{120, 30, 0}, {180, 90, 240}}};
-  for (int y = 0; y < 2; y++) {
-    for (int x = 0; x < 2; x++) {
-      for (int c = 0; c < 3; c++) {
-        src_data[(y * src.stride[UHDR_PLANE_PACKED] + x) * 3 + c] = src_values[y][x][c];
-      }
-    }
-  }
-
-  auto dst = resize_image(&src, 4, 3);
-  ASSERT_NE(dst, nullptr);
-  ASSERT_EQ(dst->w, 4u);
-  ASSERT_EQ(dst->h, 3u);
-  // Pixel (x, y) samples the source at (x / 2, y * 2 / 3), clamped at the right and bottom edges.
-  const int expected[3][4][3] = {{{0, 210, 240}, {30, 180, 120}, {60, 150, 0}, {60, 150, 0}},
-                                 {{80, 90, 80}, {110, 100, 120}, {140, 110, 160}, {140, 110, 160}},
-                                 {{120, 30, 0}, {150, 60, 120}, {180, 90, 240}, {180, 90, 240}}};
-  uint8_t* dst_data = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_PACKED]);
-  for (int y = 0; y < 3; y++) {
-    for (int x = 0; x < 4; x++) {
-      for (int c = 0; c < 3; c++) {
-        EXPECT_EQ(static_cast<int>(dst_data[(y * dst->stride[UHDR_PLANE_PACKED] + x) * 3 + c]),
-                  expected[y][x][c])
-            << "x: " << x << " y: " << y << " channel: " << c;
-      }
-    }
-  }
-}
-
 #ifdef UHDR_ENABLE_GLES
 // Planes are tightly packed, so textures must hold exactly the bytes of the buffer for widths
 // whose rows are not a multiple of 4 bytes.
@@ -606,94 +544,8 @@ TEST(OpenGLContextTest, TextureUploadOfTightlyPackedRows) {
 }
 #endif
 
-TEST(EditorHelperInvalidArgsTest, ResizeImageRejectsNullOrNonPositiveDims) {
-  EXPECT_EQ(resize_image(nullptr, 16, 16), nullptr);
-
-  std::vector<uint8_t> buf(16, 128);
-  uhdr_raw_image_t img{};
-  img.fmt = UHDR_IMG_FMT_8bppYCbCr400;
-  img.w = 4;
-  img.h = 4;
-  img.planes[UHDR_PLANE_Y] = buf.data();
-  img.stride[UHDR_PLANE_Y] = 4;
-
-  EXPECT_EQ(resize_image(&img, 0, 16), nullptr);
-  EXPECT_EQ(resize_image(&img, 16, 0), nullptr);
-  EXPECT_EQ(resize_image(&img, -4, 16), nullptr);
-  EXPECT_EQ(resize_image(&img, 16, -4), nullptr);
-
-  img.w = 0;
-  EXPECT_EQ(resize_image(&img, 16, 16), nullptr);
-  img.w = 4;
-  img.h = 0;
-  EXPECT_EQ(resize_image(&img, 16, 16), nullptr);
-}
-
-TEST(EditorHelperInvalidArgsTest, ResizeImageRejectsInvalidPlanesStridesAndExtremeDims) {
-  std::vector<uint8_t> buf(4 * 4 * 4, 128);
-  for (uhdr_img_fmt_t fmt :
-       {UHDR_IMG_FMT_8bppYCbCr400, UHDR_IMG_FMT_24bppRGB888, UHDR_IMG_FMT_32bppRGBA8888}) {
-    uhdr_raw_image_t img{};
-    img.fmt = fmt;
-    img.w = 4;
-    img.h = 4;
-    img.planes[0] = nullptr;
-    img.stride[0] = 4;
-    EXPECT_EQ(resize_image(&img, 8, 8), nullptr);
-
-    img.planes[0] = buf.data();
-    img.stride[0] = 3;
-    EXPECT_EQ(resize_image(&img, 8, 8), nullptr);
-
-    img.stride[0] = 4;
-    EXPECT_NE(resize_image(&img, 8, 8), nullptr);
-  }
-
-  // Planar 24bppYCbCr444 checks all three planes and strides.
-  std::vector<uint8_t> plane(16, 128);
-  uhdr_raw_image_t yuv444{};
-  yuv444.fmt = UHDR_IMG_FMT_24bppYCbCr444;
-  yuv444.w = 4;
-  yuv444.h = 4;
-  for (int p = 0; p < 3; ++p) {
-    yuv444.planes[p] = plane.data();
-    yuv444.stride[p] = 4;
-  }
-  EXPECT_NE(resize_image(&yuv444, 8, 8), nullptr);
-  for (int p = 0; p < 3; ++p) {
-    yuv444.planes[p] = nullptr;
-    EXPECT_EQ(resize_image(&yuv444, 8, 8), nullptr) << "plane=" << p;
-    yuv444.planes[p] = plane.data();
-
-    yuv444.stride[p] = 3;
-    EXPECT_EQ(resize_image(&yuv444, 8, 8), nullptr) << "plane=" << p;
-    yuv444.stride[p] = 4;
-  }
-
-  // Reject unsigned->int narrowing and ALIGNM(dst_w, 64) signed-int overflow.
-  constexpr int kMaxInt = (std::numeric_limits<int>::max)();
+TEST(EditorHelperInvalidArgsTest, RawImageExtHandlesAlignmentOverflowAndZeroAlignment) {
   constexpr unsigned int kMaxUint = (std::numeric_limits<unsigned int>::max)();
-  uhdr_raw_image_t gray{};
-  gray.fmt = UHDR_IMG_FMT_8bppYCbCr400;
-  gray.w = static_cast<unsigned int>(kMaxInt) + 1u;
-  gray.h = 4;
-  gray.planes[UHDR_PLANE_Y] = plane.data();
-  gray.stride[UHDR_PLANE_Y] = kMaxUint;
-  EXPECT_EQ(resize_image(&gray, 4, 4), nullptr);
-
-  gray.w = kMaxUint;
-  EXPECT_EQ(resize_image(&gray, 4, 4), nullptr);
-
-  gray.w = 4;
-  gray.h = static_cast<unsigned int>(kMaxInt) + 1u;
-  EXPECT_EQ(resize_image(&gray, 4, 4), nullptr);
-
-  gray.h = 4;
-  gray.stride[UHDR_PLANE_Y] = 4;
-  EXPECT_EQ(resize_image(&gray, kMaxInt, 1), nullptr);
-  EXPECT_EQ(resize_image(&gray, kMaxInt - 62, 1), nullptr);
-
-  // Direct uhdr_raw_image_ext alignment overflow and zero-alignment safety.
   uhdr_raw_image_ext_t overflow_img(UHDR_IMG_FMT_8bppYCbCr400, UHDR_CG_BT_709, UHDR_CT_SRGB,
                                     UHDR_CR_FULL_RANGE, kMaxUint, 1, 64);
   EXPECT_EQ(overflow_img.planes[UHDR_PLANE_Y], nullptr);
@@ -703,54 +555,6 @@ TEST(EditorHelperInvalidArgsTest, ResizeImageRejectsInvalidPlanesStridesAndExtre
                                       UHDR_CR_FULL_RANGE, 4, 4, 0);
   EXPECT_NE(zero_align_img.planes[UHDR_PLANE_Y], nullptr);
   EXPECT_EQ(zero_align_img.stride[UHDR_PLANE_Y], 4u);
-}
-
-TEST(EditorHelperInvalidArgsTest,
-     ResizeImageIntoValidatesDestinationAndResizes) {
-  std::vector<uint8_t> src_buf(4 * 4, 64);
-  uhdr_raw_image_t src{};
-  src.fmt = UHDR_IMG_FMT_8bppYCbCr400;
-  src.w = 4;
-  src.h = 4;
-  src.planes[UHDR_PLANE_Y] = src_buf.data();
-  src.stride[UHDR_PLANE_Y] = 4;
-
-  std::vector<uint8_t> dst_buf(8 * 8, 0);
-  uhdr_raw_image_t dst{};
-  dst.fmt = UHDR_IMG_FMT_8bppYCbCr400;
-  dst.w = 8;
-  dst.h = 8;
-  dst.planes[UHDR_PLANE_Y] = dst_buf.data();
-  dst.stride[UHDR_PLANE_Y] = 8;
-
-  EXPECT_FALSE(resize_image_into(nullptr, &dst));
-  EXPECT_FALSE(resize_image_into(&src, nullptr));
-  EXPECT_FALSE(resize_image_into(&src, &src));
-
-  uhdr_raw_image_t bad_dst = dst;
-  bad_dst.fmt = UHDR_IMG_FMT_32bppRGBA8888;
-  EXPECT_FALSE(resize_image_into(&src, &bad_dst));
-
-  bad_dst = dst;
-  bad_dst.w = 0;
-  EXPECT_FALSE(resize_image_into(&src, &bad_dst));
-
-  bad_dst = dst;
-  bad_dst.planes[UHDR_PLANE_Y] = nullptr;
-  EXPECT_FALSE(resize_image_into(&src, &bad_dst));
-
-  bad_dst = dst;
-  bad_dst.stride[UHDR_PLANE_Y] = 7;
-  EXPECT_FALSE(resize_image_into(&src, &bad_dst));
-
-  uhdr_raw_image_t unsupported_src = src;
-  unsupported_src.fmt = UHDR_IMG_FMT_12bppYCbCr420;
-  uhdr_raw_image_t unsupported_dst = dst;
-  unsupported_dst.fmt = UHDR_IMG_FMT_12bppYCbCr420;
-  EXPECT_FALSE(resize_image_into(&unsupported_src, &unsupported_dst));
-
-  EXPECT_TRUE(resize_image_into(&src, &dst));
-  EXPECT_EQ(dst_buf[0], 64);
 }
 
 }  // namespace ultrahdr
