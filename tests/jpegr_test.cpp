@@ -2368,6 +2368,46 @@ TEST(JpegRTest, rejectAppleExifOffsetsPastEnd) {
   }
 }
 
+TEST(JpegRTest, rejectInvalidAppleXmpHeadroom) {
+  const std::string nameSpace = "http://ns.adobe.com/xap/1.0/\0";
+  const size_t nameSpaceLength = nameSpace.size() + 1;
+  auto buildAppleXmp = [&](const std::string& headroom) {
+    const std::string xmp =
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+        "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description "
+        "xmlns:HDRGainMap=\"http://ns.apple.com/HDRGainMap/1.0/\">"
+        "<HDRGainMap:HDRGainMapVersion>65536</HDRGainMap:HDRGainMapVersion>"
+        "<HDRGainMap:HDRGainMapHeadroom>" +
+        headroom +
+        "</HDRGainMap:HDRGainMapHeadroom>"
+        "</rdf:Description></rdf:RDF></x:xmpmeta>";
+    std::vector<uint8_t> data;
+    data.insert(data.end(), reinterpret_cast<const uint8_t*>(nameSpace.c_str()),
+                reinterpret_cast<const uint8_t*>(nameSpace.c_str()) + nameSpaceLength);
+    data.insert(data.end(), xmp.begin(), xmp.end());
+    return data;
+  };
+
+  uhdr_gainmap_metadata_ext_t metadata;
+  // Null pointers must be rejected cleanly.
+  EXPECT_EQ(getMetadataFromXMP(nullptr, 64, nullptr, 0, &metadata).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  auto validXmp = buildAppleXmp("2.5");
+  EXPECT_EQ(getMetadataFromXMP(validXmp.data(), validXmp.size(), nullptr, 0, nullptr).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(getMetadataFromXMP(validXmp.data(), validXmp.size(), nullptr, 0, &metadata).error_code,
+            UHDR_CODEC_OK);
+
+  // Negative stops yield max_content_boost < min_content_boost (1.0f); huge stops overflow to +Inf.
+  for (const char* invalidHeadroom : {"-1.0", "0.0", "-200.0", "200.0"}) {
+    auto xmpData = buildAppleXmp(invalidHeadroom);
+    EXPECT_EQ(
+        getMetadataFromXMP(xmpData.data(), xmpData.size(), nullptr, 0, &metadata).error_code,
+        UHDR_CODEC_INVALID_PARAM)
+        << "headroom " << invalidHeadroom;
+  }
+}
+
 TEST(JpegRTest, decodeApple) {
   JpegR decoder;
   uhdr_compressed_image_t uhdrCompressedImg;

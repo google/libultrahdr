@@ -658,6 +658,15 @@ static bool getExifAppleHeadroom(const uint8_t* exif, size_t size, float* altHea
 
 uhdr_error_info_t getMetadataFromXMP(uint8_t* xmp_data, size_t xmp_size, uint8_t* exif_data,
                                      int exif_size, uhdr_gainmap_metadata_ext_t* metadata) {
+  if (xmp_data == nullptr || metadata == nullptr) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "received nullptr for xmp_data or gainmap metadata");
+    return status;
+  }
+
   string nameSpace = "http://ns.adobe.com/xap/1.0/\0";
 
   if (xmp_size < nameSpace.size() + 2) {
@@ -769,10 +778,7 @@ uhdr_error_info_t getMetadataFromXMP(uint8_t* xmp_data, size_t xmp_size, uint8_t
       return status;
     }
 
-    uhdr_error_info_t status;
-    status.error_code = UHDR_CODEC_OK;
-    status.has_detail = 0;
-    return status;
+    return uhdr_validate_gainmap_metadata_descriptor(metadata);
   }
 
   // Apply default values to any not-present fields, except for Version,
