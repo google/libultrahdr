@@ -267,6 +267,8 @@ class IccHelper {
   // writes out but should not be considered a reference implementation for
   // robust parsing of ICC profiles or their gamuts.
   static uhdr_color_gamut_t readIccColorGamut(void* icc_data, size_t icc_size);
+  // Recognize a raw Display P3 matrix profile with parametric sRGB curves.
+  static bool isDisplayP3Profile(const uint8_t* profile, size_t size);
 };
 
 }  // namespace ultrahdr
