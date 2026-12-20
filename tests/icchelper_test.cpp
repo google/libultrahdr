@@ -10,6 +10,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
+#include <cstring>
+
 #include "ultrahdr/icc.h"
 
 namespace ultrahdr {
@@ -76,7 +79,7 @@ TEST_F(IccHelperTest, iccIntegerOverflowOffset) {
   memcpy(&tag_count_be, icc_bytes + offsetof(ICCHeader, tag_count), sizeof(tag_count_be));
   size_t tag_count = Endian_SwapBE32(tag_count_be);
   for (size_t tag_idx = 0; tag_idx < tag_count; ++tag_idx) {
-    size_t entry_offset = sizeof(ICCHeader) + tag_idx * 12;
+    size_t entry_offset = sizeof(ICCHeader) + tag_idx * kICCTagTableEntrySize;
     uint32_t sig_be;
     memcpy(&sig_be, icc_bytes + entry_offset, sizeof(sig_be));
     if (sig_be == Endian_SwapBE32(kTAG_cicp)) {
@@ -93,7 +96,7 @@ TEST_F(IccHelperTest, iccIntegerOverflowOffset) {
                                    reinterpret_cast<uint8_t*>(icc->getData()) + icc->getLength());
   icc_bytes = buffer_rxyz.data() + kICCIdentifierSize;
   for (size_t tag_idx = 0; tag_idx < tag_count; ++tag_idx) {
-    size_t entry_offset = sizeof(ICCHeader) + tag_idx * 12;
+    size_t entry_offset = sizeof(ICCHeader) + tag_idx * kICCTagTableEntrySize;
     uint32_t sig_be;
     memcpy(&sig_be, icc_bytes + entry_offset, sizeof(sig_be));
     if (sig_be == Endian_SwapBE32(kTAG_rXYZ)) {
@@ -104,6 +107,44 @@ TEST_F(IccHelperTest, iccIntegerOverflowOffset) {
   }
   // With overflow-safe bounds checks, invalid colorant offset returns UHDR_CG_UNSPECIFIED without crash.
   EXPECT_EQ(IccHelper::readIccColorGamut(buffer_rxyz.data(), buffer_rxyz.size()), UHDR_CG_UNSPECIFIED);
+}
+
+TEST_F(IccHelperTest, iccUnalignedBufferAndTagOffsets) {
+  std::shared_ptr<DataStruct> icc = IccHelper::writeIccProfile(UHDR_CT_SRGB, UHDR_CG_BT_709);
+  ASSERT_NE(icc->getLength(), 0);
+  ASSERT_NE(icc->getData(), nullptr);
+
+  // 1. Shift the entire ICC payload by 1 byte so icc_data is unaligned.
+  std::vector<uint8_t> unaligned_buf(icc->getLength() + 1, 0);
+  memcpy(unaligned_buf.data() + 1, icc->getData(), icc->getLength());
+  EXPECT_EQ(IccHelper::readIccColorGamut(unaligned_buf.data() + 1, icc->getLength()),
+            UHDR_CG_BT_709);
+
+  // 2. Relocate the rXYZ tag payload to an odd (unaligned) offset inside the profile.
+  std::vector<uint8_t> buf(reinterpret_cast<uint8_t*>(icc->getData()),
+                           reinterpret_cast<uint8_t*>(icc->getData()) + icc->getLength());
+  const size_t pad_byte = 1;
+  const size_t new_rxyz_offset = (buf.size() - kICCIdentifierSize) + pad_byte;
+  buf.resize(buf.size() + pad_byte + kColorantTagSize, 0);
+
+  uint8_t* icc_bytes = buf.data() + kICCIdentifierSize;
+  uint32_t tag_count_be;
+  memcpy(&tag_count_be, icc_bytes + offsetof(ICCHeader, tag_count), sizeof(tag_count_be));
+  size_t tag_count = Endian_SwapBE32(tag_count_be);
+  for (size_t tag_idx = 0; tag_idx < tag_count; ++tag_idx) {
+    size_t entry_offset = sizeof(ICCHeader) + tag_idx * kICCTagTableEntrySize;
+    uint32_t sig_be, old_off_be;
+    memcpy(&sig_be, icc_bytes + entry_offset, sizeof(sig_be));
+    if (sig_be == Endian_SwapBE32(kTAG_rXYZ)) {
+      memcpy(&old_off_be, icc_bytes + entry_offset + 4, sizeof(old_off_be));
+      size_t old_off = Endian_SwapBE32(old_off_be);
+      memcpy(icc_bytes + new_rxyz_offset, icc_bytes + old_off, kColorantTagSize);
+      uint32_t new_off_be = Endian_SwapBE32(static_cast<uint32_t>(new_rxyz_offset));
+      memcpy(icc_bytes + entry_offset + 4, &new_off_be, sizeof(new_off_be));
+      break;
+    }
+  }
+  EXPECT_EQ(IccHelper::readIccColorGamut(buf.data(), buf.size()), UHDR_CG_BT_709);
 }
 
 }  // namespace ultrahdr
