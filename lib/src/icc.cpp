@@ -8,6 +8,7 @@
  * except according to those terms.
  */
 
+#include <cstddef>
 #include <cstring>
 #include <cmath>
 

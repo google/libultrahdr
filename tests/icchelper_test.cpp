@@ -10,6 +10,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
+#include <cstring>
+
 #include "ultrahdr/icc.h"
 
 namespace ultrahdr {
@@ -76,7 +79,7 @@ TEST_F(IccHelperTest, iccIntegerOverflowOffset) {
   memcpy(&tag_count_be, icc_bytes + offsetof(ICCHeader, tag_count), sizeof(tag_count_be));
   size_t tag_count = Endian_SwapBE32(tag_count_be);
   for (size_t tag_idx = 0; tag_idx < tag_count; ++tag_idx) {
-    size_t entry_offset = sizeof(ICCHeader) + tag_idx * 12;
+    size_t entry_offset = sizeof(ICCHeader) + tag_idx * kICCTagTableEntrySize;
     uint32_t sig_be;
     memcpy(&sig_be, icc_bytes + entry_offset, sizeof(sig_be));
     if (sig_be == Endian_SwapBE32(kTAG_cicp)) {
@@ -93,7 +96,7 @@ TEST_F(IccHelperTest, iccIntegerOverflowOffset) {
                                    reinterpret_cast<uint8_t*>(icc->getData()) + icc->getLength());
   icc_bytes = buffer_rxyz.data() + kICCIdentifierSize;
   for (size_t tag_idx = 0; tag_idx < tag_count; ++tag_idx) {
-    size_t entry_offset = sizeof(ICCHeader) + tag_idx * 12;
+    size_t entry_offset = sizeof(ICCHeader) + tag_idx * kICCTagTableEntrySize;
     uint32_t sig_be;
     memcpy(&sig_be, icc_bytes + entry_offset, sizeof(sig_be));
     if (sig_be == Endian_SwapBE32(kTAG_rXYZ)) {
@@ -129,7 +132,7 @@ TEST_F(IccHelperTest, iccUnalignedBufferAndTagOffsets) {
   memcpy(&tag_count_be, icc_bytes + offsetof(ICCHeader, tag_count), sizeof(tag_count_be));
   size_t tag_count = Endian_SwapBE32(tag_count_be);
   for (size_t tag_idx = 0; tag_idx < tag_count; ++tag_idx) {
-    size_t entry_offset = sizeof(ICCHeader) + tag_idx * 12;
+    size_t entry_offset = sizeof(ICCHeader) + tag_idx * kICCTagTableEntrySize;
     uint32_t sig_be, old_off_be;
     memcpy(&sig_be, icc_bytes + entry_offset, sizeof(sig_be));
     if (sig_be == Endian_SwapBE32(kTAG_rXYZ)) {
