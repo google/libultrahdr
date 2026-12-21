@@ -806,6 +806,97 @@ TEST_F(UltraHdrApiTest, JpegEncodeApi0AndDecode) {
   uhdr_release_encoder(enc);
 }
 
+// image_io searches every primary-image XMP segment that names the GImage namespace for
+// "GDepth:Mime" and "GImage:Mime". Many such segments must not change what is decoded.
+TEST_F(UltraHdrApiTest, JpegDecodeWithManyPrimaryXmpSegments) {
+  uhdr_codec_private_t* enc = uhdr_create_encoder();
+  ASSERT_NE(enc, nullptr);
+  ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_enc_set_output_format(enc, UHDR_CODEC_JPG).error_code, UHDR_CODEC_OK);
+  ASSERT_EQ(uhdr_encode(enc).error_code, UHDR_CODEC_OK);
+  uhdr_compressed_image_t* output = uhdr_get_encoded_stream(enc);
+  ASSERT_NE(output, nullptr);
+  const std::vector<uint8_t> original(static_cast<uint8_t*>(output->data),
+                                      static_cast<uint8_t*>(output->data) + output->data_sz);
+  uhdr_release_encoder(enc);
+
+  // Insert the segments in the primary image right before its MPF segment, so that the MPF
+  // offsets, which are relative to the MPF segment, stay valid.
+  MpfEntryLocations locations;
+  ASSERT_TRUE(findMpfEntryLocations(original, &locations));
+  ASSERT_GE(locations.signature, 4u);
+  const size_t insert_at = locations.signature - 4;
+  ASSERT_EQ(original[insert_at], 0xff);
+  ASSERT_EQ(original[insert_at + 1], 0xe2);
+
+  const char kXmpId[] = "http://ns.adobe.com/xap/1.0/";
+  const char kGImageNs[] = "http://ns.google.com/photos/1.0/image/";
+  std::vector<uint8_t> filler{0xff, 0xe1, 0, 0};
+  filler.insert(filler.end(), kXmpId, kXmpId + sizeof kXmpId);
+  filler.insert(filler.end(), kGImageNs, kGImageNs + sizeof kGImageNs - 1);
+  filler[2] = static_cast<uint8_t>((filler.size() - 2) >> 8);
+  filler[3] = static_cast<uint8_t>(filler.size() - 2);
+  std::vector<uint8_t> modified(original.begin(), original.begin() + insert_at);
+  for (int i = 0; i < 1000; i++) modified.insert(modified.end(), filler.begin(), filler.end());
+  modified.insert(modified.end(), original.begin() + insert_at, original.end());
+
+  EXPECT_EQ(is_uhdr_image(modified.data(), static_cast<int>(modified.size())), 1);
+
+  struct Decoded {
+    int width = 0, height = 0;
+    uhdr_gainmap_metadata_t metadata{};
+    std::vector<uint8_t> gainmap, pixels;
+  };
+  auto decode = [](std::vector<uint8_t> data, Decoded* out) {
+    uhdr_compressed_image_t image{};
+    image.data = data.data();
+    image.data_sz = image.capacity = data.size();
+    image.cg = UHDR_CG_UNSPECIFIED;
+    image.ct = UHDR_CT_UNSPECIFIED;
+    image.range = UHDR_CR_UNSPECIFIED;
+    uhdr_codec_private_t* dec = uhdr_create_decoder();
+    ASSERT_NE(dec, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(dec, &image).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_probe(dec).error_code, UHDR_CODEC_OK);
+    out->width = uhdr_dec_get_image_width(dec);
+    out->height = uhdr_dec_get_image_height(dec);
+    uhdr_gainmap_metadata_t* metadata = uhdr_dec_get_gainmap_metadata(dec);
+    ASSERT_NE(metadata, nullptr);
+    out->metadata = *metadata;
+    uhdr_mem_block_t* gainmap = uhdr_dec_get_gainmap_image(dec);
+    ASSERT_NE(gainmap, nullptr);
+    out->gainmap.assign(static_cast<uint8_t*>(gainmap->data),
+                        static_cast<uint8_t*>(gainmap->data) + gainmap->data_sz);
+    ASSERT_EQ(uhdr_decode(dec).error_code, UHDR_CODEC_OK);
+    uhdr_raw_image_t* raw = uhdr_get_decoded_image(dec);
+    ASSERT_NE(raw, nullptr);
+    ASSERT_EQ(raw->fmt, UHDR_IMG_FMT_64bppRGBAHalfFloat);
+    const uint8_t* plane = static_cast<uint8_t*>(raw->planes[UHDR_PLANE_PACKED]);
+    for (unsigned int y = 0; y < raw->h; y++) {
+      const uint8_t* row = plane + size_t(y) * raw->stride[UHDR_PLANE_PACKED] * 8;
+      out->pixels.insert(out->pixels.end(), row, row + size_t(raw->w) * 8);
+    }
+    uhdr_release_decoder(dec);
+  };
+  Decoded expected, actual;
+  ASSERT_NO_FATAL_FAILURE(decode(original, &expected));
+  ASSERT_NO_FATAL_FAILURE(decode(modified, &actual));
+  EXPECT_EQ(actual.width, expected.width);
+  EXPECT_EQ(actual.height, expected.height);
+  for (int i = 0; i < 3; i++) {
+    EXPECT_EQ(actual.metadata.max_content_boost[i], expected.metadata.max_content_boost[i]);
+    EXPECT_EQ(actual.metadata.min_content_boost[i], expected.metadata.min_content_boost[i]);
+    EXPECT_EQ(actual.metadata.gamma[i], expected.metadata.gamma[i]);
+    EXPECT_EQ(actual.metadata.offset_sdr[i], expected.metadata.offset_sdr[i]);
+    EXPECT_EQ(actual.metadata.offset_hdr[i], expected.metadata.offset_hdr[i]);
+  }
+  EXPECT_EQ(actual.metadata.hdr_capacity_min, expected.metadata.hdr_capacity_min);
+  EXPECT_EQ(actual.metadata.hdr_capacity_max, expected.metadata.hdr_capacity_max);
+  EXPECT_EQ(actual.metadata.use_base_cg, expected.metadata.use_base_cg);
+  EXPECT_EQ(actual.gainmap, expected.gainmap);
+  EXPECT_EQ(actual.pixels, expected.pixels);
+}
+
 TEST_F(UltraHdrApiTest, JpegEncodeApi1AndDecode) {
   uhdr_codec_private_t* enc = uhdr_create_encoder();
   ASSERT_NE(enc, nullptr);
