@@ -109,11 +109,15 @@ TEST_F(IccHelperTest, iccIntegerOverflowOffset) {
 TEST_F(IccHelperTest, iccPqLutTagsAreFullyWritten) {
   std::shared_ptr<DataStruct> icc = IccHelper::writeIccProfile(UHDR_CT_PQ, UHDR_CG_DISPLAY_P3);
   ASSERT_NE(icc, nullptr);
-  const uint8_t* icc_bytes = reinterpret_cast<const uint8_t*>(icc->getData()) + kICCIdentifierSize;
-  auto read32 = [icc_bytes](size_t offset) {
-    uint32_t value_be;
-    memcpy(&value_be, icc_bytes + offset, sizeof(value_be));
-    return Endian_SwapBE32(value_be);
+  ASSERT_NE(icc->getData(), nullptr);
+  ASSERT_GT(icc->getLength(), kICCIdentifierSize);
+  const uint8_t* data = reinterpret_cast<const uint8_t*>(icc->getData());
+  const std::vector<uint8_t> profile(data + kICCIdentifierSize, data + icc->getLength());
+  auto read32 = [&profile](size_t offset) {
+    return static_cast<uint32_t>(profile.at(offset)) << 24 |
+           static_cast<uint32_t>(profile.at(offset + 1)) << 16 |
+           static_cast<uint32_t>(profile.at(offset + 2)) << 8 |
+           static_cast<uint32_t>(profile.at(offset + 3));
   };
   auto expect_three_curves = [&read32](size_t start, size_t end) {
     size_t curve_length = (end - start) / 3;
@@ -140,7 +144,7 @@ TEST_F(IccHelperTest, iccPqLutTagsAreFullyWritten) {
     size_t clut = tag + clut_offset;
     expect_three_curves(b_curves, clut);
     for (size_t i = 0; i < 3; ++i) {
-      EXPECT_GT(icc_bytes[clut + i], 1);
+      EXPECT_GT(profile.at(clut + i), 1);
     }
     expect_three_curves(tag + read32(tag + 28), tag_end);
   }
