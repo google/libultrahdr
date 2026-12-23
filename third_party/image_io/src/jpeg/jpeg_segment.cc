@@ -1,6 +1,8 @@
 #include "image_io/jpeg/jpeg_segment.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -76,17 +78,26 @@ size_t JpegSegment::Find(size_t location, const char* str) const {
 }
 
 size_t JpegSegment::Find(size_t start_location, Byte value) const {
-  if (!begin_segment_ && !end_segment_) {
+  if ((!begin_segment_ && !end_segment_) || !Contains(start_location)) {
     return GetEnd();
   }
-  size_t value_location = GetEnd();
-  if (begin_segment_ && !end_segment_) {
-    value_location = begin_segment_->Find(start_location, value);
-  } else {
-    value_location =
-      DataSegment::Find(start_location, value, begin_segment_, end_segment_);
+  const size_t seg_end = GetEnd();
+  size_t loc = start_location;
+  const DataSegment* segs[2] = {begin_segment_, end_segment_};
+  for (const DataSegment* seg : segs) {
+    if (!seg || loc >= seg_end) continue;
+    if (loc < seg->GetBegin() || loc >= seg->GetEnd()) continue;
+    const size_t scan_end = std::min(seg_end, seg->GetEnd());
+    const Byte* buf = seg->GetBuffer(loc);
+    if (buf != nullptr && scan_end > loc) {
+      const void* found = std::memchr(buf, value, scan_end - loc);
+      if (found != nullptr) {
+        return loc + static_cast<size_t>(static_cast<const Byte*>(found) - buf);
+      }
+    }
+    loc = scan_end;
   }
-  return Contains(value_location) ? value_location : GetEnd();
+  return seg_end;
 }
 
 std::string JpegSegment::ExtractXmpPropertyValue(
