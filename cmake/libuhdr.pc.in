@@ -6,6 +6,6 @@ Name: @PROJECT_NAME@
 Description: @CMAKE_PROJECT_DESCRIPTION@
 Version: @PROJECT_VERSION@
 Requires.private: libjpeg
-Cflags: -I${includedir}
+Cflags: -I${includedir}@UHDR_PC_CFLAGS@
 Libs: -L${libdir} -l@UHDR_TARGET_NAME@
 Libs.private: @CMAKE_THREAD_LIBS_INIT@ @UHDR_GL_DEPS@

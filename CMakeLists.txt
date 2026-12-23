@@ -927,6 +927,11 @@ if(UHDR_ENABLE_INSTALL)
     include(GNUInstallDirs)
 
     # pkg-config: libuhdr.pc
+    # A mixed install also serves static consumers, which must not use dllimport.
+    set(UHDR_PC_CFLAGS "")
+    if(WIN32 AND MSVC AND BUILD_SHARED_LIBS)
+      set(UHDR_PC_CFLAGS " -DUHDR_USING_SHARED_LIBRARY")
+    endif()
     configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/libuhdr.pc.in"
                    "${CMAKE_CURRENT_BINARY_DIR}/libuhdr.pc" @ONLY NEWLINE_STYLE UNIX)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/libuhdr.pc"
