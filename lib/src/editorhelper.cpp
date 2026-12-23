@@ -79,9 +79,10 @@ template <typename T>
 void resize_buffer(T* src_buffer, T* dst_buffer, int src_w, int src_h, int dst_w, int dst_h,
                    int src_stride, int dst_stride) {
   for (int i = 0; i < dst_h; i++) {
+    const int64_t src_y = static_cast<int64_t>(i) * src_h / dst_h;
     for (int j = 0; j < dst_w; j++) {
-      dst_buffer[i * dst_stride + j] =
-          src_buffer[i * (src_h / dst_h) * src_stride + j * (src_w / dst_w)];
+      const int64_t src_x = static_cast<int64_t>(j) * src_w / dst_w;
+      dst_buffer[static_cast<size_t>(i) * dst_stride + j] = src_buffer[src_y * src_stride + src_x];
     }
   }
 }

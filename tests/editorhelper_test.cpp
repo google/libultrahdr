@@ -365,6 +365,30 @@ TEST_P(EditorHelperTest, Crop) {
 #endif
 }
 
+TEST(EditorHelperResizeTest, ResizeUsesFullSourceExtent) {
+  uint8_t pixels[] = {0,  1,  2,  3,  4,  99, 10, 11, 12, 13, 14, 99,
+                      20, 21, 22, 23, 24, 99, 30, 31, 32, 33, 34, 99};
+  uhdr_raw_image_t src{};
+  src.fmt = UHDR_IMG_FMT_8bppYCbCr400;
+  src.w = 5;
+  src.h = 4;
+  src.planes[UHDR_PLANE_Y] = pixels;
+  src.stride[UHDR_PLANE_Y] = 6;
+
+  // Downsample horizontally and enlarge vertically. The final byte of each row is padding.
+  uhdr_resize_effect_t resize(3, 6);
+  auto dst = apply_resize(&resize, &src, 3, 6);
+  ASSERT_NE(dst, nullptr);
+  const uint8_t expected[][3] = {{0, 1, 3},    {0, 1, 3},    {10, 11, 13},
+                                 {20, 21, 23}, {20, 21, 23}, {30, 31, 33}};
+  const auto* out = static_cast<const uint8_t*>(dst->planes[UHDR_PLANE_Y]);
+  for (int y = 0; y < 6; ++y) {
+    for (int x = 0; x < 3; ++x) {
+      EXPECT_EQ(out[y * dst->stride[UHDR_PLANE_Y] + x], expected[y][x]);
+    }
+  }
+}
+
 TEST_P(EditorHelperTest, Resize) {
   if ((fmt == UHDR_IMG_FMT_12bppYCbCr420 || UHDR_IMG_FMT_24bppYCbCrP010) &&
       (((width / 2) % 2 != 0) || ((height / 2) % 2 != 0))) {
