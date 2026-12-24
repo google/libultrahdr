@@ -1906,6 +1906,96 @@ TEST_F(UltraHdrApiTest, HeifRejectsUnsupportedImageSizes) {
   }
 }
 
+TEST_F(UltraHdrApiTest, HeifTmapWithoutColrDoesNotCrash) {
+  std::vector<uint8_t> data;
+  ASSERT_TRUE(loadFile(kHevcGainmapFileName, data));
+  // In the fixture, item 2 is the 'tmap' derived item and property 8 is its 'colr' box.
+  ASSERT_TRUE(dropItemProperty(data, 2, 8));
+
+  // Probing must not dereference a null Box_colr pointer when 'tmap' lacks a 'colr' property.
+  EXPECT_EQ(is_uhdr_image(data.data(), static_cast<int>(data.size())), 1);
+
+  uhdr_codec_private_t* dec = uhdr_create_decoder();
+  ASSERT_NE(dec, nullptr);
+  uhdr_compressed_image_t input{};
+  input.data = data.data();
+  input.data_sz = data.size();
+  input.capacity = data.size();
+  input.cg = UHDR_CG_UNSPECIFIED;
+  input.ct = UHDR_CT_UNSPECIFIED;
+  input.range = UHDR_CR_UNSPECIFIED;
+  ASSERT_EQ(uhdr_dec_set_image(dec, &input).error_code, UHDR_CODEC_OK);
+  (void)uhdr_dec_probe(dec);
+  uhdr_release_decoder(dec);
+}
+
+TEST_F(UltraHdrApiTest, HeifDerivedImageRawColorProfileSizeMatchesCopy) {
+  std::vector<uint8_t> valid_data;
+  ASSERT_TRUE(loadFile(kHevcGainmapFileName, valid_data));
+
+  // Case 1: Primary item has a raw ICC 'prof' profile, while the derived 'tmap' item only has
+  // an 'nclx' profile. The derived raw profile size must be 0, not the primary image's ICC size.
+  {
+    HeifContextPtr ctx(heif_context_alloc(), heif_context_free);
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_EQ(heif_context_read_from_memory_without_copy(ctx.get(), valid_data.data(),
+                                                         valid_data.size(), nullptr)
+                  .code,
+              heif_error_Ok);
+    heif_image_handle* raw_handle = nullptr;
+    ASSERT_EQ(heif_context_get_primary_image_handle(ctx.get(), &raw_handle).code, heif_error_Ok);
+    HeifHandlePtr handle(raw_handle, heif_image_handle_release);
+    EXPECT_GT(heif_image_handle_get_raw_color_profile_size(handle.get()), 0u);
+    EXPECT_EQ(heif_image_handle_get_derived_image_raw_color_profile_size(handle.get()), 0u);
+  }
+
+  // Case 2: Primary item has no raw ICC profile (property 2 dropped), while the derived 'tmap'
+  // item's 'colr' property (8th ipco box) is changed from 'nclx' to 'prof' with a 7-byte payload.
+  // The reported derived size must match the 7 bytes copied by the getter.
+  {
+    std::vector<uint8_t> data = valid_data;
+    ASSERT_TRUE(dropItemProperty(data, 1, 2));
+    // Locate the 'tmap' colr box (the 3rd 'colr' box in the fixture, after primary's prof & nclx).
+    size_t colr_pos = 0;
+    int colr_seen = 0;
+    for (size_t i = 0; i + 12 <= data.size(); ++i) {
+      if (std::memcmp(&data[i], "colr", 4) == 0) {
+        ++colr_seen;
+        if (colr_seen == 3) {
+          colr_pos = i;
+          break;
+        }
+      }
+    }
+    ASSERT_NE(colr_pos, 0u);
+    ASSERT_LE(colr_pos + 15, data.size());
+    ASSERT_EQ(std::memcmp(&data[colr_pos + 4], "nclx", 4), 0);
+    std::memcpy(&data[colr_pos + 4], "prof", 4);
+
+    HeifContextPtr ctx(heif_context_alloc(), heif_context_free);
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_EQ(heif_context_read_from_memory_without_copy(ctx.get(), data.data(), data.size(),
+                                                         nullptr)
+                  .code,
+              heif_error_Ok);
+    heif_image_handle* raw_handle = nullptr;
+    ASSERT_EQ(heif_context_get_primary_image_handle(ctx.get(), &raw_handle).code, heif_error_Ok);
+    HeifHandlePtr handle(raw_handle, heif_image_handle_release);
+
+    EXPECT_EQ(heif_image_handle_get_raw_color_profile_size(handle.get()), 0u);
+    const size_t derived_size =
+        heif_image_handle_get_derived_image_raw_color_profile_size(handle.get());
+    ASSERT_EQ(derived_size, 7u);
+
+    std::vector<uint8_t> profile_buf(derived_size, 0);
+    ASSERT_EQ(heif_image_handle_get_derived_image_raw_color_profile(handle.get(),
+                                                                    profile_buf.data())
+                  .code,
+              heif_error_Ok);
+    EXPECT_EQ(std::memcmp(profile_buf.data(), &data[colr_pos + 8], 7), 0);
+  }
+}
+
 class OddMultichannelGainMapCodecTest : public ::testing::TestWithParam<uhdr_codec_t> {};
 
 TEST_P(OddMultichannelGainMapCodecTest, PreservesOddGainMapEdges) {
