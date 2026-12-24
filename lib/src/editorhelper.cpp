@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cmath>
 #include <limits>
+#include <vector>
 
 #include "ultrahdr/editorhelper.h"
 #include "ultrahdr/gainmapmath.h"
@@ -78,11 +79,19 @@ void crop_buffer(T* src_buffer, T* dst_buffer, int src_stride, int dst_stride, i
 template <typename T>
 void resize_buffer(T* src_buffer, T* dst_buffer, int src_w, int src_h, int dst_w, int dst_h,
                    int src_stride, int dst_stride) {
+  if (dst_w <= 0 || dst_h <= 0) return;
+
+  // Every row uses the same horizontal mapping.
+  std::vector<int> src_x(dst_w);
+  for (int j = 0; j < dst_w; j++) {
+    src_x[j] = static_cast<int>(static_cast<int64_t>(j) * src_w / dst_w);
+  }
   for (int i = 0; i < dst_h; i++) {
     const int64_t src_y = static_cast<int64_t>(i) * src_h / dst_h;
+    const T* src_row = src_buffer + src_y * src_stride;
+    T* dst_row = dst_buffer + static_cast<int64_t>(i) * dst_stride;
     for (int j = 0; j < dst_w; j++) {
-      const int64_t src_x = static_cast<int64_t>(j) * src_w / dst_w;
-      dst_buffer[static_cast<int64_t>(i) * dst_stride + j] = src_buffer[src_y * src_stride + src_x];
+      dst_row[j] = src_row[src_x[j]];
     }
   }
 }
