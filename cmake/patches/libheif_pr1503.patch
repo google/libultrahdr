@@ -106,10 +106,10 @@ index e8d7e0dc..290b27f4 100644
  
  install(TARGETS heif EXPORT ${PROJECT_NAME}-config
 diff --git a/libheif/api/libheif/heif.cc b/libheif/api/libheif/heif.cc
-index de275a9d..01c5eeab 100644
+index de275a9d..9f1d2b10 100644
 --- a/libheif/api/libheif/heif.cc
 +++ b/libheif/api/libheif/heif.cc
-@@ -657,6 +657,124 @@ struct heif_error heif_context_get_primary_image_ID(struct heif_context* ctx, he
+@@ -657,6 +657,126 @@ struct heif_error heif_context_get_primary_image_ID(struct heif_context* ctx, he
  }
  
  
@@ -202,7 +202,7 @@ index de275a9d..01c5eeab 100644
 +
 +size_t heif_image_handle_get_derived_image_raw_color_profile_size(
 +    const struct heif_image_handle* handle) {
-+  auto profile_icc = handle->image->get_color_profile_icc();
++  auto profile_icc = handle->image->get_derived_img_color_profile_icc();
 +  if (profile_icc) {
 +    return profile_icc->get_data().size();
 +  } else {
@@ -219,7 +219,9 @@ index de275a9d..01c5eeab 100644
 +
 +  auto raw_profile = handle->image->get_derived_img_color_profile_icc();
 +  if (raw_profile) {
-+    memcpy(out_data, raw_profile->get_data().data(), raw_profile->get_data().size());
++    if (!raw_profile->get_data().empty()) {
++      memcpy(out_data, raw_profile->get_data().data(), raw_profile->get_data().size());
++    }
 +  } else {
 +    Error err(heif_error_Color_profile_does_not_exist, heif_suberror_Unspecified);
 +    return err.error_struct(handle->image.get());
@@ -234,7 +236,7 @@ index de275a9d..01c5eeab 100644
  int heif_context_is_top_level_image_ID(struct heif_context* ctx, heif_item_id id)
  {
    const std::vector<std::shared_ptr<ImageItem>> images = ctx->context->get_top_level_images(true);
-@@ -3442,6 +3560,121 @@ struct heif_error heif_context_encode_image(struct heif_context* ctx,
+@@ -3442,6 +3562,121 @@ struct heif_error heif_context_encode_image(struct heif_context* ctx,
  }
  
  
@@ -455,7 +457,7 @@ index 3a438bfc..533a1ebc 100644
  
  
 diff --git a/libheif/context.cc b/libheif/context.cc
-index ab1cbb00..67d61f58 100644
+index ab1cbb00..810d4981 100644
 --- a/libheif/context.cc
 +++ b/libheif/context.cc
 @@ -337,10 +337,12 @@ Error HeifContext::interpret_heif_file()
@@ -485,7 +487,7 @@ index ab1cbb00..67d61f58 100644
        else {
          // anything else is probably something that we don't understand yet
          continue;
-@@ -831,6 +839,41 @@ Error HeifContext::interpret_heif_file()
+@@ -831,6 +839,46 @@ Error HeifContext::interpret_heif_file()
          }
          img_iter->second->add_metadata(metadata);
        }
@@ -510,16 +512,21 @@ index ab1cbb00..67d61f58 100644
 +
 +          auto ipma = m_heif_file->get_ipma_box();
 +          auto ipco = m_heif_file->get_ipco_box();
-+          auto derived_image_colr = ipco->get_property_for_item_ID(id, ipma, fourcc("colr"));
-+          auto colr = std::dynamic_pointer_cast<Box_colr>(derived_image_colr);
-+          auto nclx =
-+              std::dynamic_pointer_cast<const color_profile_nclx>(colr->get_color_profile());
-+          if (nclx) {
-+            baseItem->set_derived_img_color_profile(nclx);
-+          }
-+          auto raw = std::dynamic_pointer_cast<const color_profile_raw>(colr->get_color_profile());
-+          if (raw) {
-+            baseItem->set_derived_img_color_profile(raw);
++          if (ipco && ipma) {
++            auto derived_image_colr = ipco->get_property_for_item_ID(id, ipma, fourcc("colr"));
++            auto colr = std::dynamic_pointer_cast<Box_colr>(derived_image_colr);
++            if (colr) {
++              auto nclx =
++                  std::dynamic_pointer_cast<const color_profile_nclx>(colr->get_color_profile());
++              if (nclx) {
++                baseItem->set_derived_img_color_profile(nclx);
++              }
++              auto raw =
++                  std::dynamic_pointer_cast<const color_profile_raw>(colr->get_color_profile());
++              if (raw) {
++                baseItem->set_derived_img_color_profile(raw);
++              }
++            }
 +          }
 +        }
 +      }
@@ -527,7 +534,7 @@ index ab1cbb00..67d61f58 100644
      }
    }
  
-@@ -1170,6 +1213,29 @@ create_alpha_image_from_image_alpha_channel(const std::shared_ptr<HeifPixelImage
+@@ -1170,6 +1218,29 @@ create_alpha_image_from_image_alpha_channel(const std::shared_ptr<HeifPixelImage
  }
  
  
