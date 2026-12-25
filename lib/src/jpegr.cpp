@@ -636,6 +636,17 @@ uhdr_error_info_t UltraHdr::generateGainMap(uhdr_raw_image_t* sdr_intent,
                                             bool sdr_is_601, bool use_luminance) {
   uhdr_error_info_t status = g_no_error;
 
+  // The gain map is sized from the sdr intent and both intents are sampled at the same
+  // coordinates, so a smaller hdr intent is read out of bounds.
+  if (sdr_intent->w != hdr_intent->w || sdr_intent->h != hdr_intent->h) {
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "sdr intent resolution %dx%d and hdr intent resolution %dx%d do not match",
+             sdr_intent->w, sdr_intent->h, hdr_intent->w, hdr_intent->h);
+    return status;
+  }
+
   if (sdr_intent->fmt != UHDR_IMG_FMT_24bppYCbCr444 &&
       sdr_intent->fmt != UHDR_IMG_FMT_16bppYCbCr422 &&
       sdr_intent->fmt != UHDR_IMG_FMT_12bppYCbCr420 &&
@@ -2320,6 +2331,18 @@ uint8_t ScaleTo8Bit(float value) {
 }
 
 uhdr_error_info_t UltraHdr::toneMap(uhdr_raw_image_t* hdr_intent, uhdr_raw_image_t* sdr_intent) {
+  // Every hdr sample is written to the sdr intent at the same coordinates, so a smaller sdr
+  // intent is written out of bounds.
+  if (sdr_intent->w != hdr_intent->w || sdr_intent->h != hdr_intent->h) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "sdr intent resolution %dx%d and hdr intent resolution %dx%d do not match",
+             sdr_intent->w, sdr_intent->h, hdr_intent->w, hdr_intent->h);
+    return status;
+  }
+
   if (hdr_intent->fmt != UHDR_IMG_FMT_24bppYCbCrP010 &&
       hdr_intent->fmt != UHDR_IMG_FMT_30bppYCbCr444 &&
       hdr_intent->fmt != UHDR_IMG_FMT_32bppRGBA1010102 &&
