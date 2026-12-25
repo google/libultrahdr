@@ -644,7 +644,6 @@ bool is_supported_heif_dimensions(const heif_image_handle* handle) {
 
 #if defined(UHDR_ENABLE_HEIF) && defined(UHDR_HAS_HEIF_ITEM_API)
 
-constexpr size_t kMaxProbeMetadataSize = 64 * 1024;
 constexpr int kMaxProbeAuxiliaryImages = 16;
 
 struct HeifContextDeleter {
@@ -773,7 +772,7 @@ bool inspect_heif_gainmap(const void* data, size_t size) {
   std::unique_ptr<heif_image_handle, HeifHandleDeleter> gainmap(gainmap_raw);
 
   const size_t metadata_size = heif_image_handle_get_gain_map_metadata_size(primary.get());
-  if (metadata_size == 0 || metadata_size > kMaxProbeMetadataSize) return false;
+  if (metadata_size == 0 || metadata_size > ultrahdr::kMaxGainMapMetadataSize) return false;
   std::vector<uint8_t> metadata_bytes(metadata_size);
   if (heif_image_handle_get_gain_map_metadata(primary.get(), metadata_bytes.data()).code !=
       heif_error_Ok) {
@@ -2057,6 +2056,8 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
     if (filetype == heif_filetype_yes_supported || filetype == heif_filetype_maybe) {
       struct heif_context* ctx = heif_context_alloc();
       if (ctx) {
+        heif_context_set_maximum_image_size_limit(
+            ctx, std::max(ultrahdr::kMaxWidth, ultrahdr::kMaxHeight));
         heif_error err = heif_context_read_from_memory_without_copy(
             ctx, static_cast<const uint8_t*>(handle->m_uhdr_compressed_img->data),
             handle->m_uhdr_compressed_img->data_sz, nullptr);
@@ -2097,6 +2098,11 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
                 snprintf(status.detail, sizeof status.detail,
                          "unsupported gain map image dimensions %dx%d", handle->m_gainmap_wd,
                          handle->m_gainmap_ht);
+              } else if (meta_len > ultrahdr::kMaxGainMapMetadataSize) {
+                status.error_code = UHDR_CODEC_ERROR;
+                status.has_detail = 1;
+                snprintf(status.detail, sizeof status.detail,
+                         "unsupported gain map metadata size %zu", meta_len);
               } else if (meta_len > 0) {
                 std::vector<uint8_t> meta(meta_len);
                 err = heif_image_handle_get_gain_map_metadata(base_handle, meta.data());

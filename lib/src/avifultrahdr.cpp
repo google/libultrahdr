@@ -25,6 +25,7 @@
 #include "ultrahdr/avifultrahdr.h"
 #include "ultrahdr/gainmapmath.h"
 #include "ultrahdr/gainmapmetadata.h"
+#include "ultrahdr/ultrahdrcommon.h"
 
 #define UHDR_CG_BT_601 static_cast<uhdr_color_gamut_t>(3)
 
@@ -341,6 +342,14 @@ static heif_error set_internal_color_format(heif_encoder* encoder, enum heif_chr
 static uhdr_error_info_t heif_get_gainmap_metadata(struct heif_image_handle* base_handle,
                                                    uhdr_gainmap_metadata_ext_t* metadata) {
   size_t iso_vec_sz = heif_image_handle_get_gain_map_metadata_size(base_handle);
+  if (iso_vec_sz == 0 || iso_vec_sz > kMaxGainMapMetadataSize) {
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_ERROR;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail, "invalid gain map metadata size %zu",
+             iso_vec_sz);
+    return status;
+  }
   std::vector<uint8_t> iso_vec(iso_vec_sz);
   uhdr_gainmap_metadata_frac metadata_frac;
 
@@ -748,6 +757,7 @@ uhdr_error_info_t AvifUltraHdr::decodeAvifUltraHdr(uhdr_compressed_image_t* uhdr
     snprintf(status.detail, sizeof status.detail, "failed to allocate heif context");
     return status;
   }
+  heif_context_set_maximum_image_size_limit(ctx, std::max(kMaxWidth, kMaxHeight));
   HEIF_ERR_CHECK(heif_context_read_from_memory_without_copy(
       ctx, static_cast<const uint8_t*>(uhdr_compressed_img->data), uhdr_compressed_img->data_sz,
       nullptr))
