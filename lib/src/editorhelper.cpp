@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cstdint>
 #include <cmath>
+#include <limits>
 
 #include "ultrahdr/editorhelper.h"
 #include "ultrahdr/gainmapmath.h"
@@ -97,30 +98,66 @@ double bicubic_interpolate(double p0, double p1, double p2, double p3, double x)
   return w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3;
 }
 
-std::unique_ptr<uhdr_raw_image_ext_t> resize_image(uhdr_raw_image_t* src, int dst_w, int dst_h) {
+static bool hasValidImagePlanes(const uhdr_raw_image_t* img) {
+  if (img->planes[0] == nullptr || img->stride[0] < img->w) {
+    return false;
+  }
+  switch (img->fmt) {
+    case UHDR_IMG_FMT_8bppYCbCr400:
+    case UHDR_IMG_FMT_24bppRGB888:
+    case UHDR_IMG_FMT_32bppRGBA8888:
+    case UHDR_IMG_FMT_32bppRGBA1010102:
+    case UHDR_IMG_FMT_64bppRGBAHalfFloat:
+      return true;
+    case UHDR_IMG_FMT_24bppYCbCr444:
+    case UHDR_IMG_FMT_30bppYCbCr444:
+      return img->planes[UHDR_PLANE_U] != nullptr && img->planes[UHDR_PLANE_V] != nullptr &&
+             img->stride[UHDR_PLANE_U] >= img->w && img->stride[UHDR_PLANE_V] >= img->w;
+    case UHDR_IMG_FMT_16bppYCbCr422:
+    case UHDR_IMG_FMT_12bppYCbCr420: {
+      const unsigned int chroma_w = img->w / 2 + img->w % 2;
+      return img->planes[UHDR_PLANE_U] != nullptr && img->planes[UHDR_PLANE_V] != nullptr &&
+             img->stride[UHDR_PLANE_U] >= chroma_w && img->stride[UHDR_PLANE_V] >= chroma_w;
+    }
+    case UHDR_IMG_FMT_24bppYCbCrP010: {
+      const unsigned int chroma_w = img->w / 2 + img->w % 2;
+      return img->planes[UHDR_PLANE_UV] != nullptr && img->stride[UHDR_PLANE_UV] / 2 >= chroma_w;
+    }
+    default:
+      return false;
+  }
+}
+
+bool resize_image_into(uhdr_raw_image_t* src, uhdr_raw_image_t* dst) {
+  constexpr int kMaxInt = (std::numeric_limits<int>::max)();
+  if (src == nullptr || dst == nullptr || src == dst || src->w == 0 ||
+      src->h == 0 || dst->w == 0 || dst->h == 0 || src->fmt != dst->fmt ||
+      src->w > static_cast<unsigned int>(kMaxInt) ||
+      src->h > static_cast<unsigned int>(kMaxInt) ||
+      dst->w > static_cast<unsigned int>(kMaxInt) ||
+      dst->h > static_cast<unsigned int>(kMaxInt)) {
+    return false;
+  }
+
   GetPixelFn get_pixel_fn = getPixelFn(src->fmt);
-  if (get_pixel_fn == nullptr) {
-    return nullptr;
-  }
-
   PutPixelFn put_pixel_fn = putPixelFn(src->fmt);
-  if (put_pixel_fn == nullptr) {
-    return nullptr;
+  if (get_pixel_fn == nullptr || put_pixel_fn == nullptr ||
+      !hasValidImagePlanes(src) || !hasValidImagePlanes(dst)) {
+    return false;
   }
 
-  std::unique_ptr<uhdr_raw_image_ext_t> dst = std::make_unique<uhdr_raw_image_ext_t>(
-      src->fmt, src->cg, src->ct, src->range, dst_w, dst_h, 64);
-
-  int src_w = src->w;
-  int src_h = src->h;
-  double scale_x = (double)src_w / dst_w;
-  double scale_y = (double)src_h / dst_h;
+  int src_w = static_cast<int>(src->w);
+  int src_h = static_cast<int>(src->h);
+  int dst_w = static_cast<int>(dst->w);
+  int dst_h = static_cast<int>(dst->h);
+  double scale_x = static_cast<double>(src_w) / dst_w;
+  double scale_y = static_cast<double>(src_h) / dst_h;
   for (int y = 0; y < dst_h; y++) {
     for (int x = 0; x < dst_w; x++) {
       double ori_x = x * scale_x;
       double ori_y = y * scale_y;
-      int p0_x = CLIP3((int)floor(ori_x), 0, src_w - 1);
-      int p0_y = CLIP3((int)floor(ori_y), 0, src_h - 1);
+      int p0_x = CLIP3(static_cast<int>(floor(ori_x)), 0, src_w - 1);
+      int p0_y = CLIP3(static_cast<int>(floor(ori_y)), 0, src_h - 1);
       int p1_x = CLIP3((p0_x + 1), 0, src_w - 1);
       int p1_y = p0_y;
       int p2_x = p0_x;
@@ -134,15 +171,36 @@ std::unique_ptr<uhdr_raw_image_ext_t> resize_image(uhdr_raw_image_t* src, int ds
       Color p3 = get_pixel_fn(src, p3_x, p3_y);
 
       Color interp;
-      interp.r = (float)bicubic_interpolate(p0.r, p1.r, p2.r, p3.r, ori_x - p0_x);
+      interp.r = static_cast<float>(
+          bicubic_interpolate(p0.r, p1.r, p2.r, p3.r, ori_x - p0_x));
       if (src->fmt != UHDR_IMG_FMT_8bppYCbCr400) {
-        interp.g = (float)bicubic_interpolate(p0.g, p1.g, p2.g, p3.g, ori_x - p0_x);
-        interp.b = (float)bicubic_interpolate(p0.b, p1.b, p2.b, p3.b, ori_x - p0_x);
+        interp.g = static_cast<float>(
+            bicubic_interpolate(p0.g, p1.g, p2.g, p3.g, ori_x - p0_x));
+        interp.b = static_cast<float>(
+            bicubic_interpolate(p0.b, p1.b, p2.b, p3.b, ori_x - p0_x));
       }
-      put_pixel_fn(dst.get(), x, y, interp);
+      put_pixel_fn(dst, x, y, interp);
     }
   }
-  return dst;
+  return true;
+}
+
+std::unique_ptr<uhdr_raw_image_ext_t> resize_image(uhdr_raw_image_t* src,
+                                                   int dst_w, int dst_h) {
+  constexpr int kAlignStride = 64;
+  constexpr int kMaxInt = (std::numeric_limits<int>::max)();
+  if (src == nullptr || src->w == 0 || src->h == 0 || dst_w <= 0 ||
+      dst_h <= 0 || src->w > static_cast<unsigned int>(kMaxInt) ||
+      src->h > static_cast<unsigned int>(kMaxInt) ||
+      dst_w > kMaxInt - (kAlignStride - 1) || getPixelFn(src->fmt) == nullptr ||
+      putPixelFn(src->fmt) == nullptr || !hasValidImagePlanes(src)) {
+    return nullptr;
+  }
+
+  std::unique_ptr<uhdr_raw_image_ext_t> dst =
+      std::make_unique<uhdr_raw_image_ext_t>(
+          src->fmt, src->cg, src->ct, src->range, dst_w, dst_h, kAlignStride);
+  return resize_image_into(src, dst.get()) ? std::move(dst) : nullptr;
 }
 
 template void mirror_buffer<uint8_t>(uint8_t*, uint8_t*, int, int, int, int,

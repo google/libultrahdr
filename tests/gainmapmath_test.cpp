@@ -13,6 +13,7 @@
 
 #include <array>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include "ultrahdr/gainmapmath.h"
@@ -724,6 +725,67 @@ TEST_F(GainMapMathTest, CopyRawImagePreservesOddYuv420ChromaGeometry) {
   uhdr_raw_image_t malformed = source;
   malformed.stride[UHDR_PLANE_U] = 1;
   EXPECT_EQ(copy_raw_image(&malformed, copy.get()).error_code, UHDR_CODEC_INVALID_PARAM);
+
+  uhdr_raw_image_t malformed_dst_u = *copy;
+  malformed_dst_u.stride[UHDR_PLANE_U] = 1;
+  EXPECT_EQ(copy_raw_image(&source, &malformed_dst_u).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+
+  uhdr_raw_image_t malformed_dst_v = *copy;
+  malformed_dst_v.stride[UHDR_PLANE_V] = 1;
+  EXPECT_EQ(copy_raw_image(&source, &malformed_dst_v).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+}
+
+TEST_F(GainMapMathTest, CopyRawImageRgba8888ToYCbCr400CopiesRedChannel) {
+  constexpr unsigned width = 3;
+  constexpr unsigned height = 2;
+  constexpr unsigned src_stride = 4;
+  constexpr unsigned dst_stride = 5;
+
+  std::vector<uint8_t> src_buf(static_cast<size_t>(src_stride) * height * 4,
+                               0xaa);
+  for (unsigned y = 0; y < height; ++y) {
+    for (unsigned x = 0; x < width; ++x) {
+      const size_t idx = (static_cast<size_t>(y) * src_stride + x) * 4;
+      src_buf[idx + 0] = static_cast<uint8_t>(20 + y * 30 + x * 5);  // R
+      src_buf[idx + 1] = static_cast<uint8_t>(100 + x);              // G
+      src_buf[idx + 2] = static_cast<uint8_t>(150 + y);              // B
+      src_buf[idx + 3] = 255;                                        // A
+    }
+  }
+
+  uhdr_raw_image_t src{};
+  src.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+  src.cg = UHDR_CG_BT_709;
+  src.ct = UHDR_CT_SRGB;
+  src.range = UHDR_CR_FULL_RANGE;
+  src.w = width;
+  src.h = height;
+  src.planes[UHDR_PLANE_PACKED] = src_buf.data();
+  src.stride[UHDR_PLANE_PACKED] = src_stride;
+
+  std::vector<uint8_t> dst_buf(static_cast<size_t>(dst_stride) * height, 0x55);
+  uhdr_raw_image_t dst{};
+  dst.fmt = UHDR_IMG_FMT_8bppYCbCr400;
+  dst.cg = UHDR_CG_BT_709;
+  dst.ct = UHDR_CT_SRGB;
+  dst.range = UHDR_CR_FULL_RANGE;
+  dst.w = width;
+  dst.h = height;
+  dst.planes[UHDR_PLANE_Y] = dst_buf.data();
+  dst.stride[UHDR_PLANE_Y] = dst_stride;
+
+  ASSERT_EQ(copy_raw_image(&src, &dst).error_code, UHDR_CODEC_OK);
+  for (unsigned y = 0; y < height; ++y) {
+    for (unsigned x = 0; x < width; ++x) {
+      const uint8_t expected = static_cast<uint8_t>(20 + y * 30 + x * 5);
+      EXPECT_EQ(dst_buf[static_cast<size_t>(y) * dst_stride + x], expected);
+    }
+    for (unsigned x = width; x < dst_stride; ++x) {
+      EXPECT_EQ(dst_buf[static_cast<size_t>(y) * dst_stride + x], 0x55);
+    }
+  }
 }
 
 TEST_F(GainMapMathTest, CopyRawImagePreservesOddP010ChromaGeometry) {
@@ -1583,7 +1645,6 @@ TEST_F(GainMapMathTest, ColorConversionLookup) {
 TEST_F(GainMapMathTest, EncodeGain) {
   float min_boost = log2(1.0f / 4.0f);
   float max_boost = log2(4.0f);
-  float gamma = 1.0f;
 
   EXPECT_EQ(affineMapGain(computeGain(0.0f, 1.0f), min_boost, max_boost, 1.0f), 255);
   EXPECT_EQ(affineMapGain(computeGain(1.0f, 0.0f), min_boost, max_boost, 1.0f), 0);
@@ -2143,6 +2204,176 @@ TEST_F(GainMapMathTest, AffineMapGainClampsBeforeGamma) {
   EXPECT_EQ(affineMapGain(mid_boost, min_boost, max_boost, 0.5f), 180);
   EXPECT_EQ(affineMapGain(mid_boost, min_boost, max_boost, 1.0f), 128);
   EXPECT_EQ(affineMapGain(mid_boost, min_boost, max_boost, 2.0f), 64);
+}
+
+TEST_F(GainMapMathTest, ShepardsIDWBoundsAndFallback) {
+  // Non-positive and out-of-range scale factors must not allocate weight tables or overflow.
+  for (int scale : {std::numeric_limits<int>::min(), -1, 0, kMapDimensionScaleFactorMax + 1, 4096,
+                    std::numeric_limits<int>::max()}) {
+    ShepardsIDW table(scale);
+    EXPECT_EQ(table.mMapScaleFactor, 0) << "scale=" << scale;
+    EXPECT_EQ(table.mWeights, nullptr) << "scale=" << scale;
+    EXPECT_EQ(table.mWeightsNR, nullptr) << "scale=" << scale;
+    EXPECT_EQ(table.mWeightsNB, nullptr) << "scale=" << scale;
+    EXPECT_EQ(table.mWeightsC, nullptr) << "scale=" << scale;
+  }
+
+  // Boundary valid scale factors allocate weight tables normally.
+  for (int scale : {1, kMapDimensionScaleFactorMax}) {
+    ShepardsIDW table(scale);
+    EXPECT_EQ(table.mMapScaleFactor, scale) << "scale=" << scale;
+    EXPECT_NE(table.mWeights, nullptr) << "scale=" << scale;
+    EXPECT_NE(table.mWeightsNR, nullptr) << "scale=" << scale;
+    EXPECT_NE(table.mWeightsNB, nullptr) << "scale=" << scale;
+    EXPECT_NE(table.mWeightsC, nullptr) << "scale=" << scale;
+  }
+
+  // Fallback when table is unallocated or mismatched must match the on-the-fly float overload.
+  auto gray_map = MapImage();
+  ShepardsIDW empty_table(0);
+  ShepardsIDW oversized_table(4096);
+  ShepardsIDW mismatched_table(2);
+
+  for (size_t scale : {size_t{4}, size_t{129}, size_t{4096}}) {
+    for (size_t y : {size_t{0}, size_t{1}, scale / 2, scale, scale * 3 + scale / 2}) {
+      for (size_t x : {size_t{0}, size_t{1}, scale / 2, scale, scale * 3 + scale / 2}) {
+        const float expected = sampleMap(&gray_map, static_cast<float>(scale), x, y);
+        EXPECT_EQ(sampleMap(&gray_map, scale, x, y, empty_table), expected);
+        EXPECT_EQ(sampleMap(&gray_map, scale, x, y, oversized_table), expected);
+        EXPECT_EQ(sampleMap(&gray_map, scale, x, y, mismatched_table), expected);
+      }
+    }
+  }
+
+  for (bool has_alpha : {false, true}) {
+    const size_t bpp = has_alpha ? 4 : 3;
+    std::vector<uint8_t> rgb_data(2 * 2 * bpp);
+    for (size_t i = 0; i < rgb_data.size(); ++i) {
+      rgb_data[i] = static_cast<uint8_t>((i * 37 + 13) & 0xff);
+    }
+    uhdr_raw_image_t rgb_map{};
+    rgb_map.fmt = has_alpha ? UHDR_IMG_FMT_32bppRGBA8888 : UHDR_IMG_FMT_24bppRGB888;
+    rgb_map.w = 2;
+    rgb_map.h = 2;
+    rgb_map.planes[UHDR_PLANE_PACKED] = rgb_data.data();
+    rgb_map.stride[UHDR_PLANE_PACKED] = 2;
+
+    for (size_t scale : {size_t{4}, size_t{129}, size_t{4096}}) {
+      for (size_t y : {size_t{0}, scale / 2, scale, scale + scale / 2}) {
+        for (size_t x : {size_t{0}, scale / 2, scale, scale + scale / 2}) {
+          const Color expected =
+              sampleMap3Channel(&rgb_map, static_cast<float>(scale), x, y, has_alpha);
+          const Color actual = sampleMap3Channel(&rgb_map, scale, x, y, oversized_table, has_alpha);
+          EXPECT_EQ(actual.r, expected.r);
+          EXPECT_EQ(actual.g, expected.g);
+          EXPECT_EQ(actual.b, expected.b);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(GainMapMathTest, SampleMapRejectsInvalidInputsAndPartialTables) {
+  auto expect_zero_color = [](const Color& c) {
+    EXPECT_EQ(c.r, 0.0f);
+    EXPECT_EQ(c.g, 0.0f);
+    EXPECT_EQ(c.b, 0.0f);
+  };
+
+  auto gray_map = MapImage();
+  std::vector<uint8_t> rgb_data(2 * 2 * 4, 200);
+  uhdr_raw_image_t rgb_map{};
+  rgb_map.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+  rgb_map.w = 2;
+  rgb_map.h = 2;
+  rgb_map.planes[UHDR_PLANE_PACKED] = rgb_data.data();
+  rgb_map.stride[UHDR_PLANE_PACKED] = 2;
+
+  ShepardsIDW empty_table(0);
+  ShepardsIDW valid_table(2);
+
+  // Null map pointers and zero scale factors.
+  for (size_t scale : {size_t{0}, size_t{1}, size_t{2}}) {
+    EXPECT_EQ(sampleMap(nullptr, scale, 0, 0, valid_table), 0.0f);
+    expect_zero_color(sampleMap3Channel(nullptr, scale, 0, 0, valid_table, true));
+  }
+  EXPECT_EQ(sampleMap(nullptr, 2.0f, 0, 0), 0.0f);
+  expect_zero_color(sampleMap3Channel(nullptr, 2.0f, 0, 0, false));
+  EXPECT_EQ(sampleMap(&gray_map, size_t{0}, 1, 1, empty_table), 0.0f);
+  EXPECT_EQ(sampleMap(&gray_map, size_t{0}, 1, 1, valid_table), 0.0f);
+  expect_zero_color(sampleMap3Channel(&rgb_map, size_t{0}, 1, 1, empty_table, true));
+  expect_zero_color(sampleMap3Channel(&rgb_map, size_t{0}, 1, 1, valid_table, true));
+
+  // Non-positive and non-finite float scale factors.
+  for (float bad_scale :
+       {0.0f, -0.0f, -2.0f, std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()}) {
+    EXPECT_EQ(sampleMap(&gray_map, bad_scale, 1, 1), 0.0f);
+    expect_zero_color(sampleMap3Channel(&rgb_map, bad_scale, 1, 1, true));
+  }
+
+  // Tiny positive float scale factor overflowing x / scale to +inf must remain finite without UB.
+  const float tiny_scale = std::numeric_limits<float>::min();
+  EXPECT_TRUE(std::isfinite(sampleMap(&gray_map, tiny_scale, 1, 1)));
+  const Color tiny_rgb = sampleMap3Channel(&rgb_map, tiny_scale, 1, 1, true);
+  EXPECT_TRUE(std::isfinite(tiny_rgb.r) && std::isfinite(tiny_rgb.g) && std::isfinite(tiny_rgb.b));
+
+  // Zero dimensions, null plane pointer, and stride < width.
+  auto check_invalid_maps = [&](uhdr_raw_image_t* g, uhdr_raw_image_t* r) {
+    EXPECT_EQ(sampleMap(g, 2.0f, 0, 0), 0.0f);
+    EXPECT_EQ(sampleMap(g, size_t{1}, 0, 0, valid_table), 0.0f);
+    EXPECT_EQ(sampleMap(g, size_t{2}, 1, 1, valid_table), 0.0f);
+    expect_zero_color(sampleMap3Channel(r, 2.0f, 0, 0, true));
+    expect_zero_color(sampleMap3Channel(r, size_t{1}, 0, 0, valid_table, true));
+    expect_zero_color(sampleMap3Channel(r, size_t{2}, 1, 1, valid_table, true));
+  };
+
+  uhdr_raw_image_t bad_gray = gray_map;
+  uhdr_raw_image_t bad_rgb = rgb_map;
+  bad_gray.w = 0;
+  bad_rgb.w = 0;
+  check_invalid_maps(&bad_gray, &bad_rgb);
+
+  bad_gray = gray_map;
+  bad_rgb = rgb_map;
+  bad_gray.h = 0;
+  bad_rgb.h = 0;
+  check_invalid_maps(&bad_gray, &bad_rgb);
+
+  bad_gray = gray_map;
+  bad_rgb = rgb_map;
+  bad_gray.planes[UHDR_PLANE_Y] = nullptr;
+  bad_rgb.planes[UHDR_PLANE_PACKED] = nullptr;
+  check_invalid_maps(&bad_gray, &bad_rgb);
+
+  bad_gray = gray_map;
+  bad_rgb = rgb_map;
+  bad_gray.stride[UHDR_PLANE_Y] = bad_gray.w - 1;
+  bad_rgb.stride[UHDR_PLANE_PACKED] = bad_rgb.w - 1;
+  check_invalid_maps(&bad_gray, &bad_rgb);
+
+  // Partially null ShepardsIDW weight tables must safely fall back to float sampling.
+  for (int slot = 0; slot < 3; ++slot) {
+    ShepardsIDW partial(2);
+    float** target =
+        slot == 0 ? &partial.mWeightsNR : (slot == 1 ? &partial.mWeightsNB : &partial.mWeightsC);
+    delete[] *target;
+    *target = nullptr;
+    const size_t edge_x = (gray_map.w - 1) * 2 + 1;
+    const size_t edge_y = (gray_map.h - 1) * 2 + 1;
+    EXPECT_EQ(sampleMap(&gray_map, size_t{2}, edge_x, 1, partial),
+              sampleMap(&gray_map, 2.0f, edge_x, 1));
+    EXPECT_EQ(sampleMap(&gray_map, size_t{2}, 1, edge_y, partial),
+              sampleMap(&gray_map, 2.0f, 1, edge_y));
+    EXPECT_EQ(sampleMap(&gray_map, size_t{2}, edge_x, edge_y, partial),
+              sampleMap(&gray_map, 2.0f, edge_x, edge_y));
+
+    const Color expected_c = sampleMap3Channel(&rgb_map, 2.0f, 3, 3, true);
+    const Color actual_c = sampleMap3Channel(&rgb_map, size_t{2}, 3, 3, partial, true);
+    EXPECT_EQ(actual_c.r, expected_c.r);
+    EXPECT_EQ(actual_c.g, expected_c.g);
+    EXPECT_EQ(actual_c.b, expected_c.b);
+  }
 }
 
 }  // namespace ultrahdr

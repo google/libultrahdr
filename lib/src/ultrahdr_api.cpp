@@ -102,6 +102,20 @@ uhdr_memory_block::uhdr_memory_block(size_t capacity) {
   m_capacity = capacity;
 }
 
+namespace {
+bool checkedMul(size_t a, size_t b, size_t* out) {
+  if (a != 0 && b > (std::numeric_limits<size_t>::max)() / a) return false;
+  *out = a * b;
+  return true;
+}
+
+bool checkedAdd(size_t a, size_t b, size_t* out) {
+  if (b > (std::numeric_limits<size_t>::max)() - a) return false;
+  *out = a + b;
+  return true;
+}
+}  // namespace
+
 uhdr_raw_image_ext::uhdr_raw_image_ext(uhdr_img_fmt_t fmt_, uhdr_color_gamut_t cg_,
                                        uhdr_color_transfer_t ct_, uhdr_color_range_t range_,
                                        unsigned w_, unsigned h_, unsigned align_stride_to) {
@@ -112,8 +126,20 @@ uhdr_raw_image_ext::uhdr_raw_image_ext(uhdr_img_fmt_t fmt_, uhdr_color_gamut_t c
 
   this->w = w_;
   this->h = h_;
+  for (int i = 0; i < 3; ++i) {
+    this->planes[i] = nullptr;
+    this->stride[i] = 0;
+  }
 
-  int aligned_width = ALIGNM(w_, align_stride_to);
+  constexpr size_t kMaxUint = (std::numeric_limits<unsigned int>::max)();
+  const size_t align = align_stride_to > 0 ? static_cast<size_t>(align_stride_to) : 1;
+  if (static_cast<size_t>(w_) > kMaxUint - (align - 1)) {
+    return;
+  }
+  const size_t aligned_width = ALIGNM(static_cast<size_t>(w_), align);
+  if (aligned_width > kMaxUint) {
+    return;
+  }
 
   size_t bpp = 1;
   if (fmt_ == UHDR_IMG_FMT_24bppYCbCrP010 || fmt_ == UHDR_IMG_FMT_30bppYCbCr444) {
@@ -126,50 +152,56 @@ uhdr_raw_image_ext::uhdr_raw_image_ext(uhdr_img_fmt_t fmt_, uhdr_color_gamut_t c
     bpp = 8;
   }
 
-  size_t plane_1_sz = bpp * aligned_width * h_;
-  size_t plane_2_sz;
-  size_t plane_3_sz;
+  size_t row_bytes = 0;
+  size_t plane_1_sz = 0;
+  if (!checkedMul(bpp, aligned_width, &row_bytes) || !checkedMul(row_bytes, h_, &plane_1_sz)) {
+    return;
+  }
+  size_t plane_2_sz = 0;
+  size_t plane_3_sz = 0;
   const size_t chroma_width = aligned_width / 2 + aligned_width % 2;
   const size_t chroma_height = h_ / 2 + h_ % 2;
   if (fmt_ == UHDR_IMG_FMT_24bppYCbCrP010) {
-    plane_2_sz = (2 /* planes */ * bpp * chroma_width * chroma_height);
-    plane_3_sz = 0;
+    if (chroma_width > kMaxUint / 2) return;
+    size_t uv_row_bytes = 0;
+    if (!checkedMul(2 /* planes */ * bpp, chroma_width, &uv_row_bytes) ||
+        !checkedMul(uv_row_bytes, chroma_height, &plane_2_sz)) {
+      return;
+    }
   } else if (fmt_ == UHDR_IMG_FMT_30bppYCbCr444 || fmt_ == UHDR_IMG_FMT_24bppYCbCr444) {
-    plane_2_sz = bpp * aligned_width * h_;
-    plane_3_sz = bpp * aligned_width * h_;
+    plane_2_sz = plane_1_sz;
+    plane_3_sz = plane_1_sz;
   } else if (fmt_ == UHDR_IMG_FMT_12bppYCbCr420) {
-    plane_2_sz = (bpp * chroma_width * chroma_height);
-    plane_3_sz = (bpp * chroma_width * chroma_height);
-  } else {
-    plane_2_sz = 0;
-    plane_3_sz = 0;
+    size_t chroma_row_bytes = 0;
+    if (!checkedMul(bpp, chroma_width, &chroma_row_bytes) ||
+        !checkedMul(chroma_row_bytes, chroma_height, &plane_2_sz)) {
+      return;
+    }
+    plane_3_sz = plane_2_sz;
   }
-  size_t total_size = plane_1_sz + plane_2_sz + plane_3_sz;
+  size_t total_size = 0;
+  if (!checkedAdd(plane_1_sz, plane_2_sz, &total_size) ||
+      !checkedAdd(total_size, plane_3_sz, &total_size)) {
+    return;
+  }
   this->m_block = std::make_unique<uhdr_memory_block_t>(total_size);
 
   uint8_t* data = this->m_block->m_buffer.get();
   this->planes[UHDR_PLANE_Y] = data;
-  this->stride[UHDR_PLANE_Y] = aligned_width;
+  this->stride[UHDR_PLANE_Y] = static_cast<unsigned int>(aligned_width);
   if (fmt_ == UHDR_IMG_FMT_24bppYCbCrP010) {
     this->planes[UHDR_PLANE_UV] = data + plane_1_sz;
-    this->stride[UHDR_PLANE_UV] = 2 * chroma_width;
-    this->planes[UHDR_PLANE_V] = nullptr;
-    this->stride[UHDR_PLANE_V] = 0;
+    this->stride[UHDR_PLANE_UV] = static_cast<unsigned int>(2 * chroma_width);
   } else if (fmt_ == UHDR_IMG_FMT_30bppYCbCr444 || fmt_ == UHDR_IMG_FMT_24bppYCbCr444) {
     this->planes[UHDR_PLANE_U] = data + plane_1_sz;
-    this->stride[UHDR_PLANE_U] = aligned_width;
+    this->stride[UHDR_PLANE_U] = static_cast<unsigned int>(aligned_width);
     this->planes[UHDR_PLANE_V] = data + plane_1_sz + plane_2_sz;
-    this->stride[UHDR_PLANE_V] = aligned_width;
+    this->stride[UHDR_PLANE_V] = static_cast<unsigned int>(aligned_width);
   } else if (fmt_ == UHDR_IMG_FMT_12bppYCbCr420) {
     this->planes[UHDR_PLANE_U] = data + plane_1_sz;
-    this->stride[UHDR_PLANE_U] = chroma_width;
+    this->stride[UHDR_PLANE_U] = static_cast<unsigned int>(chroma_width);
     this->planes[UHDR_PLANE_V] = data + plane_1_sz + plane_2_sz;
-    this->stride[UHDR_PLANE_V] = chroma_width;
-  } else {
-    this->planes[UHDR_PLANE_U] = nullptr;
-    this->stride[UHDR_PLANE_U] = 0;
-    this->planes[UHDR_PLANE_V] = nullptr;
-    this->stride[UHDR_PLANE_V] = 0;
+    this->stride[UHDR_PLANE_V] = static_cast<unsigned int>(chroma_width);
   }
 }
 
@@ -944,12 +976,12 @@ UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_gainmap_scale_factor(uhdr_codec_priva
     return status;
   }
 
-  if (gainmap_scale_factor <= 0 || gainmap_scale_factor > 128) {
+  if (gainmap_scale_factor <= 0 || gainmap_scale_factor > ultrahdr::kMapDimensionScaleFactorMax) {
     status.error_code = UHDR_CODEC_INVALID_PARAM;
     status.has_detail = 1;
     snprintf(status.detail, sizeof status.detail,
-             "gainmap scale factor is expected to be in range (0, 128], received %d",
-             gainmap_scale_factor);
+             "gainmap scale factor is expected to be in range (0, %d], received %d",
+             ultrahdr::kMapDimensionScaleFactorMax, gainmap_scale_factor);
     return status;
   }
 
@@ -1568,7 +1600,7 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
   }
 
   uhdr_mem_block_t exif{};
-  if (handle->m_exif.size() > 0) {
+  if (!handle->m_exif.empty()) {
     exif.data = handle->m_exif.data();
     exif.capacity = exif.data_sz = handle->m_exif.size();
   }
@@ -1690,6 +1722,11 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
                 UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED,
                 std::move(output));
       }
+    } else {
+      status.error_code = UHDR_CODEC_INVALID_OPERATION;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "resources required for uhdr_encode() operation are not present");
     }
   }
   else if (handle->m_output_format == UHDR_CODEC_HEIF) {
@@ -1743,6 +1780,11 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
                 UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED,
                 std::move(output));
       }
+    } else {
+      status.error_code = UHDR_CODEC_INVALID_OPERATION;
+      status.has_detail = 1;
+      snprintf(status.detail, sizeof status.detail,
+               "resources required for uhdr_encode() operation are not present");
     }
   }
 #endif
@@ -2039,7 +2081,14 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
             if (err.code == heif_error_Ok && gainmap_handle != nullptr) {
               handle->m_gainmap_wd = heif_image_handle_get_width(gainmap_handle);
               handle->m_gainmap_ht = heif_image_handle_get_height(gainmap_handle);
-              handle->m_gainmap_num_comp = 1;
+              heif_colorspace gm_colorspace = heif_colorspace_undefined;
+              heif_chroma gm_chroma = heif_chroma_undefined;
+              const heif_error cs_err = heif_image_handle_get_preferred_decoding_colorspace(
+                  gainmap_handle, &gm_colorspace, &gm_chroma);
+              handle->m_gainmap_num_comp =
+                  (cs_err.code == heif_error_Ok && gm_colorspace == heif_colorspace_monochrome)
+                      ? 1
+                      : 3;
 
               size_t meta_len = heif_image_handle_get_gain_map_metadata_size(base_handle);
               if (!is_supported_heif_dimensions(gainmap_handle)) {
@@ -2084,6 +2133,17 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
                 snprintf(status.detail, sizeof status.detail, "gain map metadata is empty");
               }
               heif_image_handle_release(gainmap_handle);
+            } else if (status.error_code == UHDR_CODEC_OK) {
+              if (gainmap_handle != nullptr) {
+                heif_image_handle_release(gainmap_handle);
+              }
+              status.error_code = UHDR_CODEC_ERROR;
+              status.has_detail = 1;
+              snprintf(status.detail, sizeof status.detail, "%s",
+                       (err.code != heif_error_Ok && err.message != nullptr &&
+                        err.message[0] != '\0')
+                           ? err.message
+                           : "failed to retrieve gain map image handle");
             }
             heif_image_handle_release(base_handle);
             heif_context_free(ctx);

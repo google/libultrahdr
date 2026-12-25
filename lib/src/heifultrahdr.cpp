@@ -258,8 +258,8 @@ static heif_error map_fmt_to_heif_chroma_vars(uhdr_img_fmt_t fmt, unsigned int w
     chromaHt = h / 2 + h % 2;
   } else if (fmt == UHDR_IMG_FMT_16bppYCbCr422) {
     heif_img_fmt = heif_chroma_422;
-    chromaWd = w;
-    chromaHt = h / 2;
+    chromaWd = w / 2 + w % 2;
+    chromaHt = h;
   } else if (fmt == UHDR_IMG_FMT_24bppYCbCr444) {
     heif_img_fmt = heif_chroma_444;
     chromaWd = w;
@@ -847,21 +847,23 @@ uhdr_error_info_t HeifUltraHdr::decodeHeicUltraHdr(uhdr_compressed_image_t* uhdr
                                     gainmap->planes[UHDR_PLANE_PACKED], gainmap_width,
                                     gainmap_height, gainmap->stride[UHDR_PLANE_PACKED] * 4, 4))
     }
-    if (gainmap_img != nullptr) {
-      status = copy_raw_image(gainmap.get(), gainmap_img);
-      if (status.error_code != UHDR_CODEC_OK) goto CleanUp;
-    }
     err = heif_image_handle_get_derived_image_nclx_color_profile(base_handle, &nclx);
-    if (err.code == heif_error_Ok) {
+    if (err.code == heif_error_Ok && nclx != nullptr) {
       gainmap->cg = map_primaries_inverse(nclx->color_primaries);
       gainmap->ct = map_transfer_inverse(nclx->transfer_characteristics);
       gainmap->range = nclx->full_range_flag ? UHDR_CR_FULL_RANGE : UHDR_CR_LIMITED_RANGE;
-      heif_nclx_color_profile_free(nclx);
-      nclx = nullptr;
     } else {
       gainmap->cg = sdr_intent->cg;
       gainmap->ct = sdr_intent->ct;
       gainmap->range = sdr_intent->range;
+    }
+    if (nclx != nullptr) {
+      heif_nclx_color_profile_free(nclx);
+      nclx = nullptr;
+    }
+    if (gainmap_img != nullptr) {
+      status = copy_raw_image(gainmap.get(), gainmap_img);
+      if (status.error_code != UHDR_CODEC_OK) goto CleanUp;
     }
   }
 

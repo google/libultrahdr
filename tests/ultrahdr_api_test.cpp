@@ -34,7 +34,9 @@ namespace ultrahdr {
 static const char* kYCbCrP010FileName = "raw_p010_image.p010";
 static const char* kYCbCr420FileName = "raw_yuv420_image.yuv420";
 static const char* kSdrJpgFileName = "jpeg_image.jpg";
+#if defined(UHDR_ENABLE_HEIF)
 static const char* kHevcGainmapFileName = "gainmap_hevc_16x16.heic";
+#endif
 static const size_t kImageWidth = 1280;
 static const size_t kImageHeight = 720;
 
@@ -423,7 +425,6 @@ static bool encodeGainmapSideAlphaAvif(std::vector<uint8_t>& output) {
   return heif_context_write(context.get(), &writer, &output).code == heif_error_Ok &&
          !output.empty();
 }
-#endif
 
 static void expectGainMapsEqual(const uhdr_raw_image_t* expected,
                                 const uhdr_raw_image_t* actual) {
@@ -445,6 +446,7 @@ static void expectGainMapsEqual(const uhdr_raw_image_t* expected,
         << "gain map differs at row " << row;
   }
 }
+#endif
 
 class UltraHdrApiTest : public ::testing::Test {
  protected:
@@ -2160,6 +2162,54 @@ TEST_F(UltraHdrApiTest, ContentBoostFloorWithNonUnitGammaClampsBelowMinGain) {
       uhdr_release_encoder(enc);
     }
   }
+}
+
+TEST_F(UltraHdrApiTest, OwnedBufferAndCompressedImageExtTransferAndCopy) {
+  constexpr size_t kSize = 8;
+  auto* raw = static_cast<uint8_t*>(std::malloc(kSize));
+  ASSERT_NE(raw, nullptr);
+  for (size_t i = 0; i < kSize; ++i) {
+    raw[i] = static_cast<uint8_t>(0x10 + i);
+  }
+
+  uhdr_owned_buffer_t owned;
+  owned.reset(raw, kSize);
+  ASSERT_EQ(owned.data(), raw);
+  ASSERT_EQ(owned.size(), kSize);
+
+  EXPECT_EQ(copyOwnedBufferToCompressedImage(owned, nullptr).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+
+  uhdr_compressed_image_t null_dest{};
+  EXPECT_EQ(copyOwnedBufferToCompressedImage(owned, &null_dest).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+
+  std::vector<uint8_t> small_buf(kSize - 1, 0);
+  uhdr_compressed_image_t small_dest{};
+  small_dest.data = small_buf.data();
+  small_dest.capacity = small_buf.size();
+  EXPECT_EQ(copyOwnedBufferToCompressedImage(owned, &small_dest).error_code,
+            UHDR_CODEC_MEM_ERROR);
+  EXPECT_EQ(small_dest.data_sz, 0u);
+
+  std::vector<uint8_t> ok_buf(kSize, 0);
+  uhdr_compressed_image_t ok_dest{};
+  ok_dest.data = ok_buf.data();
+  ok_dest.capacity = ok_buf.size();
+  EXPECT_EQ(copyOwnedBufferToCompressedImage(owned, &ok_dest).error_code,
+            UHDR_CODEC_OK);
+  EXPECT_EQ(ok_dest.data_sz, kSize);
+  EXPECT_EQ(std::memcmp(ok_buf.data(), raw, kSize), 0);
+
+  uhdr_compressed_image_ext_t ext(UHDR_CG_BT_709, UHDR_CT_SRGB,
+                                  UHDR_CR_FULL_RANGE, std::move(owned));
+  EXPECT_EQ(ext.data, raw);
+  EXPECT_EQ(ext.capacity, kSize);
+  EXPECT_EQ(ext.data_sz, kSize);
+  EXPECT_EQ(ext.cg, UHDR_CG_BT_709);
+  EXPECT_EQ(ext.ct, UHDR_CT_SRGB);
+  EXPECT_EQ(ext.range, UHDR_CR_FULL_RANGE);
+  EXPECT_EQ(std::memcmp(ext.data, ok_buf.data(), kSize), 0);
 }
 
 }  // namespace ultrahdr

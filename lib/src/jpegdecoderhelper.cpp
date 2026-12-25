@@ -142,8 +142,9 @@ static void jpeg_extract_marker_payload(const j_decompress_ptr cinfo, const uint
 
 // Locate the selected payload in the original JPEG stream. The saved-marker list is incomplete
 // by design and is not a reliable source of byte offsets when other segments precede EXIF.
-static long find_marker_payload_offset(const uint8_t* image, size_t length, uint8_t marker_code,
-                                       const uint8_t* payload, size_t payload_length) {
+long findMarkerPayloadOffset(const uint8_t* image, size_t length,
+                             uint8_t marker_code, const uint8_t* payload,
+                             size_t payload_length) {
   if (image == nullptr || payload == nullptr || length < 2 || image[0] != 0xff ||
       image[1] != 0xd8) {
     return -1;
@@ -276,9 +277,9 @@ uhdr_error_info_t JpegDecoderHelper::decode(const void* image, size_t length, de
                                 sizeof kExifIdCode / sizeof kExifIdCode[0], mEXIFBuffer,
                                 mExifPayLoadOffset);
     if (mExifPayLoadOffset >= 0) {
-      mExifPayLoadOffset = find_marker_payload_offset(
-          static_cast<const uint8_t*>(image), length, kAPP1Marker, mEXIFBuffer.data(),
-          mEXIFBuffer.size());
+      mExifPayLoadOffset = findMarkerPayloadOffset(
+          static_cast<const uint8_t*>(image), length, kAPP1Marker,
+          mEXIFBuffer.data(), mEXIFBuffer.size());
       if (mExifPayLoadOffset < 0) {
         status.error_code = UHDR_CODEC_ERROR;
         status.has_detail = 1;

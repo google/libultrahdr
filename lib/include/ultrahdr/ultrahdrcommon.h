@@ -228,9 +228,10 @@ typedef struct uhdr_effect_desc uhdr_effect_desc_t;
 
 /**\brief Gain map metadata. */
 typedef struct uhdr_gainmap_metadata_ext : uhdr_gainmap_metadata {
-  uhdr_gainmap_metadata_ext() {}
+  uhdr_gainmap_metadata_ext() : uhdr_gainmap_metadata{} {}
 
-  uhdr_gainmap_metadata_ext(std::string ver) : version(ver) {}
+  uhdr_gainmap_metadata_ext(std::string ver)
+      : uhdr_gainmap_metadata{}, version(ver) {}
 
   uhdr_gainmap_metadata_ext(uhdr_gainmap_metadata& metadata, std::string ver)
       : uhdr_gainmap_metadata_ext(ver) {
@@ -454,6 +455,7 @@ namespace ultrahdr {
 // gainmap image downscale factor
 static const int kMapDimensionScaleFactorDefault = 1;
 static const int kMapDimensionScaleFactorAndroidDefault = 4;
+static constexpr int kMapDimensionScaleFactorMax = 128;
 
 // JPEG compress quality (0 ~ 100) for base image
 static const int kBaseCompressQualityDefault = 95;

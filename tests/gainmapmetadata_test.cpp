@@ -557,4 +557,54 @@ TEST_F(GainMapMetadataTest, EncodeLeavesOutputUntouchedOnValidationFailure) {
   EXPECT_TRUE(data.empty()) << "encoder wrote " << data.size() << " byte(s) before failing";
 }
 
+TEST_F(GainMapMetadataTest, EncodeRejectsZeroChannelDenominator) {
+  auto make_valid = []() {
+    uhdr_gainmap_metadata_frac frac{};
+    frac.baseHdrHeadroomN = 0;
+    frac.baseHdrHeadroomD = 1000;
+    frac.alternateHdrHeadroomN = 1000;
+    frac.alternateHdrHeadroomD = 1000;
+    for (int c = 0; c < 3; ++c) {
+      frac.gainMapMinN[c] = 0;
+      frac.gainMapMinD[c] = 1000;
+      frac.gainMapMaxN[c] = 1000;
+      frac.gainMapMaxD[c] = 1000;
+      frac.gainMapGammaN[c] = 1000;
+      frac.gainMapGammaD[c] = 1000;
+      frac.baseOffsetN[c] = 0;
+      frac.baseOffsetD[c] = 1000;
+      frac.alternateOffsetN[c] = 0;
+      frac.alternateOffsetD[c] = 1000;
+    }
+    return frac;
+  };
+
+  for (int field = 0; field < 5; ++field) {
+    uhdr_gainmap_metadata_frac frac = make_valid();
+    switch (field) {
+      case 0:
+        frac.gainMapMinD[0] = 0;
+        break;
+      case 1:
+        frac.gainMapMaxD[0] = 0;
+        break;
+      case 2:
+        frac.gainMapGammaD[0] = 0;
+        break;
+      case 3:
+        frac.baseOffsetD[0] = 0;
+        break;
+      case 4:
+        frac.alternateOffsetD[0] = 0;
+        break;
+    }
+    std::vector<uint8_t> data;
+    EXPECT_EQ(uhdr_gainmap_metadata_frac::encodeGainmapMetadata(&frac, data)
+                  .error_code,
+              UHDR_CODEC_INVALID_PARAM)
+        << "field=" << field;
+    EXPECT_TRUE(data.empty());
+  }
+}
+
 }  // namespace ultrahdr
