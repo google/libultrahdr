@@ -750,6 +750,8 @@ bool inspect_heif_gainmap(const void* data, size_t size) {
 
   std::unique_ptr<heif_context, HeifContextDeleter> context(heif_context_alloc());
   if (context == nullptr) return false;
+  heif_context_set_maximum_image_size_limit(
+      context.get(), (std::max)(ultrahdr::kMaxWidth, ultrahdr::kMaxHeight));
   if (heif_context_read_from_memory_without_copy(context.get(), data, size, nullptr).code !=
       heif_error_Ok) {
     return false;
