@@ -921,7 +921,7 @@ TEST_F(UltraHdrApiTest, RoutingProbeReflectsHevcDecoderAvailability) {
   }
 }
 
-TEST_F(UltraHdrApiTest, RoutingProbeRejectsOrdinaryAvifButLegacyPredicateRemainsCompatible) {
+TEST_F(UltraHdrApiTest, BothProbesRejectOrdinaryAvif) {
   if (!heif_have_encoder_for_format(heif_compression_AV1)) {
     GTEST_SKIP() << "AV1 encoder plugin not available in environment";
   }
@@ -929,9 +929,7 @@ TEST_F(UltraHdrApiTest, RoutingProbeRejectsOrdinaryAvifButLegacyPredicateRemains
   ASSERT_TRUE(encodeOrdinaryAvif(ordinary_avif));
   ASSERT_FALSE(ordinary_avif.empty());
 
-  // The historical decoder-probe implementation returns 1 for a parseable HEIF/AVIF container
-  // even when it has no gain map. Keep that compatibility behavior explicit here.
-  EXPECT_EQ(is_uhdr_image(ordinary_avif.data(), static_cast<int>(ordinary_avif.size())), 1);
+  EXPECT_EQ(is_uhdr_image(ordinary_avif.data(), static_cast<int>(ordinary_avif.size())), 0);
   expectSupportedHeifGainmap(ordinary_avif.data(), ordinary_avif.size(), false);
 }
 
