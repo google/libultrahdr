@@ -22,6 +22,8 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <vector>
+
 #include "ultrahdr_api.h"
 
 #include "ultrahdr/gainmapmath.h"
@@ -607,6 +609,71 @@ TEST(JpegRTest, EncodeAPI0WithInvalidArgs) {
                                   jpgImg.getImageHandle(), kQuality, nullptr),
               JPEGR_NO_ERROR)
         << "fail, API allows bad chroma stride";
+  }
+}
+
+TEST(JpegRTest, FullSizePackedTwoPassGainMapMatchesRepeatedTileScalar) {
+  constexpr unsigned int width = 1024;
+  constexpr unsigned int fullHeight = 1024;
+  constexpr unsigned int tileHeight = 256;
+  constexpr unsigned int stride = width + 8;
+  std::vector<uint32_t> fullSdr(stride * fullHeight);
+  std::vector<uint32_t> fullHdr(stride * fullHeight);
+
+  for (unsigned int y = 0; y < fullHeight; ++y) {
+    for (unsigned int x = 0; x < width; ++x) {
+      const unsigned int pair = (y % tileHeight) * width + x;
+      const unsigned int sdrR = pair / 1024;
+      const unsigned int hdrR = pair % 1024;
+      // Keep R exhaustive while giving G and B distinct, restricted code ranges.
+      const unsigned int sdrG = 32 + sdrR % 128;
+      const unsigned int hdrG = 512 + hdrR % 256;
+      const unsigned int sdrB = 160 + sdrR % 64;
+      const unsigned int hdrB = 896 + hdrR % 128;
+      const uint32_t sdrPixel = sdrR | (sdrG << 8) | (sdrB << 16);
+      const uint32_t hdrPixel = hdrR | (hdrG << 10) | (hdrB << 20);
+      fullSdr[y * stride + x] = sdrPixel;
+      fullHdr[y * stride + x] = hdrPixel;
+    }
+  }
+
+  UltraHdr encoder(nullptr, 1, 85, true, 0.73f, UHDR_USAGE_BEST_QUALITY);
+  for (auto transfer : {UHDR_CT_HLG, UHDR_CT_PQ}) {
+    uhdr_raw_image_t fullSdrImage{
+        UHDR_IMG_FMT_32bppRGBA8888, UHDR_CG_DISPLAY_P3, UHDR_CT_SRGB, UHDR_CR_FULL_RANGE,
+        width, fullHeight, {fullSdr.data()}, {stride}};
+    uhdr_raw_image_t fullHdrImage{
+        UHDR_IMG_FMT_32bppRGBA1010102, UHDR_CG_DISPLAY_P3, transfer, UHDR_CR_FULL_RANGE, width,
+        fullHeight, {fullHdr.data()}, {stride}};
+    uhdr_gainmap_metadata_ext_t fullMetadata(kJpegrVersion), tileMetadata(kJpegrVersion);
+    std::unique_ptr<uhdr_raw_image_ext_t> fullMap, tileMap;
+    ASSERT_EQ(encoder.generateGainMap(&fullSdrImage, &fullHdrImage, &fullMetadata, fullMap)
+                  .error_code,
+              UHDR_CODEC_OK);
+    fullSdrImage.h = tileHeight;
+    fullHdrImage.h = tileHeight;
+    ASSERT_EQ(encoder.generateGainMap(&fullSdrImage, &fullHdrImage, &tileMetadata, tileMap)
+                  .error_code,
+              UHDR_CODEC_OK);
+
+    for (int channel = 0; channel < 3; ++channel) {
+      EXPECT_EQ(fullMetadata.max_content_boost[channel], tileMetadata.max_content_boost[channel]);
+      EXPECT_EQ(fullMetadata.min_content_boost[channel], tileMetadata.min_content_boost[channel]);
+      EXPECT_EQ(fullMetadata.gamma[channel], tileMetadata.gamma[channel]);
+      EXPECT_EQ(fullMetadata.offset_sdr[channel], tileMetadata.offset_sdr[channel]);
+      EXPECT_EQ(fullMetadata.offset_hdr[channel], tileMetadata.offset_hdr[channel]);
+    }
+    EXPECT_EQ(fullMetadata.hdr_capacity_min, tileMetadata.hdr_capacity_min);
+    EXPECT_EQ(fullMetadata.hdr_capacity_max, tileMetadata.hdr_capacity_max);
+
+    const auto* fullBytes = static_cast<const uint8_t*>(fullMap->planes[UHDR_PLANE_PACKED]);
+    const auto* tileBytes = static_cast<const uint8_t*>(tileMap->planes[UHDR_PLANE_PACKED]);
+    for (unsigned int y = 0; y < fullHeight; ++y) {
+      EXPECT_EQ(0, std::memcmp(fullBytes + y * fullMap->stride[UHDR_PLANE_PACKED] * 3,
+                               tileBytes + (y % tileHeight) * tileMap->stride[UHDR_PLANE_PACKED] * 3,
+                               width * 3))
+          << "transfer " << transfer << ", row " << y;
+    }
   }
 }
 

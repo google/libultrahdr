@@ -15,12 +15,15 @@
 #include <unistd.h>
 #endif
 
+#include <cfenv>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <new>
 #include <mutex>
 #include <thread>
+#include <optional>
 
 #include "ultrahdr/editorhelper.h"
 #include "ultrahdr/gainmapmetadata.h"
@@ -39,6 +42,37 @@ using namespace std;
 using namespace photos_editing_formats::image_io;
 
 namespace ultrahdr {
+
+// The exact-table path requires the ARM64 rounding context checked below.
+// Other targets and unsupported contexts stay scalar.
+static bool canUseExactPackedGainTable() {
+#if !defined(FE_TONEAREST) || defined(__FAST_MATH__) || defined(_M_FP_FAST) || \
+    (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ > 0)
+  return false;
+#elif (defined(__aarch64__) || defined(__arm64__)) && (defined(__GNUC__) || defined(__clang__))
+  if (std::fegetround() != FE_TONEAREST) return false;
+  uint64_t fpcr;
+  __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+  constexpr uint64_t kFpcrFiz = 1ull << 0;
+  constexpr uint64_t kFpcrAh = 1ull << 1;
+  constexpr uint64_t kFpcrFz16 = 1ull << 19;
+  constexpr uint64_t kFpcrRMode = 0x3ull << 22;
+  constexpr uint64_t kFpcrFz = 1ull << 24;
+  constexpr uint64_t kFpcrDn = 1ull << 25;
+  constexpr uint64_t kFpcrExceptionTraps = 0x1full << 8;  // IOE through IXE, bits 8-12.
+  constexpr uint64_t kFpcrIde = 1ull << 15;
+  constexpr uint64_t kUnsupportedFpcr = kFpcrFiz | kFpcrAh | kFpcrFz16 | kFpcrRMode |
+                                        kFpcrFz | kFpcrDn | kFpcrExceptionTraps | kFpcrIde;
+  return (fpcr & kUnsupportedFpcr) == 0;
+#else
+  return false;
+#endif
+}
+
+static size_t packedGainTableIndex(uint32_t sdrPixel, uint32_t hdrPixel, unsigned int channel) {
+  return ((sdrPixel >> (channel * 8)) & 255u) * 1024u +
+         ((hdrPixel >> (channel * 10)) & 1023u);
+}
 
 #ifdef UHDR_ENABLE_GLES
 uhdr_error_info_t applyGainMapGLES(uhdr_raw_image_t* sdr_intent, uhdr_raw_image_t* gainmap_img,
@@ -944,9 +978,67 @@ uhdr_error_info_t UltraHdr::generateGainMap(uhdr_raw_image_t* sdr_intent,
     const float sdr_offset_nits = kSdrOffset * kSdrWhiteNits;
     const float hdr_offset_nits = kHdrOffset * kSdrWhiteNits;
 
-    uhdr_memory_block_t gainmap_mem((size_t)map_width * map_height * sizeof(float) *
-                                    (mUseMultiChannelGainMap ? 3 : 1));
-    float* gainmap_data = reinterpret_cast<float*>(gainmap_mem.m_buffer.get());
+    std::unique_ptr<float[]> exactGainTable;
+    const std::thread::id callerThreadId = std::this_thread::get_id();
+    if (mMapDimensionScaleFactor == 1 && mUseMultiChannelGainMap &&
+        sdr_intent->fmt == UHDR_IMG_FMT_32bppRGBA8888 &&
+        hdr_intent->fmt == UHDR_IMG_FMT_32bppRGBA1010102 && sdr_intent->cg == hdr_intent->cg &&
+        sdrGamutConversionFn == identityConversion && hdrGamutConversionFn == identityConversion &&
+        ((hdr_intent->ct == UHDR_CT_HLG && hdrOotfFn == hlgOotfApprox) ||
+         (hdr_intent->ct == UHDR_CT_PQ && hdrOotfFn == identityOotf)) &&
+        static_cast<size_t>(map_width) * map_height >= 1024u * 1024u &&
+        canUseExactPackedGainTable()) {
+      // Each SDR/HDR component pair has one exact log gain, independent of image position.
+      exactGainTable.reset(new (std::nothrow) float[256u * 1024u]);
+      if (exactGainTable) {
+        float sdrNits[256];
+        float hdrNits[1024];
+        uint32_t packed;
+        uhdr_raw_image_t sample = *sdr_intent;
+        sample.w = sample.h = 1;
+        sample.planes[UHDR_PLANE_PACKED] = &packed;
+        sample.stride[UHDR_PLANE_PACKED] = 1;
+        for (unsigned int code = 0; code < 256; ++code) {
+          packed = code | (code << 8) | (code << 16);
+          Color rgb = sdr_sample_pixel_fn(&sample, 1, 0, 0);
+#if USE_SRGB_INVOETF_LUT
+          rgb = srgbInvOetfLUT(rgb);
+#else
+          rgb = srgbInvOetf(rgb);
+#endif
+          rgb = sdrGamutConversionFn(rgb);
+          rgb = clipNegatives(rgb);
+          sdrNits[code] = (rgb * kSdrWhiteNits).r;
+        }
+        sample = *hdr_intent;
+        sample.w = sample.h = 1;
+        sample.planes[UHDR_PLANE_PACKED] = &packed;
+        sample.stride[UHDR_PLANE_PACKED] = 1;
+        for (unsigned int code = 0; code < 1024; ++code) {
+          packed = code | (code << 10) | (code << 20);
+          Color rgb = hdr_sample_pixel_fn(&sample, 1, 0, 0);
+          rgb = hdrInvOetf(rgb);
+          rgb = hdrOotfFn(rgb, hdrLuminanceFn);
+          rgb = hdrGamutConversionFn(rgb);
+          rgb = clipNegatives(rgb);
+          hdrNits[code] = (rgb * hdr_white_nits).r;
+        }
+        for (unsigned int sdrCode = 0; sdrCode < 256; ++sdrCode) {
+          for (unsigned int hdrCode = 0; hdrCode < 1024; ++hdrCode) {
+            exactGainTable[sdrCode * 1024 + hdrCode] =
+                computeGain(sdrNits[sdrCode], hdrNits[hdrCode], sdr_offset_nits,
+                            hdr_offset_nits);
+          }
+        }
+      }
+    }
+    std::optional<uhdr_memory_block_t> gainmap_mem;
+    float* gainmap_data = nullptr;
+    if (!exactGainTable) {
+      gainmap_mem.emplace(static_cast<size_t>(map_width) * map_height * sizeof(float) *
+                          (mUseMultiChannelGainMap ? 3 : 1));
+      gainmap_data = reinterpret_cast<float*>(gainmap_mem->m_buffer.get());
+    }
     float gainmap_min[3] = {127.0f, 127.0f, 127.0f};
     float gainmap_max[3] = {-128.0f, -128.0f, -128.0f};
     std::mutex gainmap_minmax;
@@ -956,7 +1048,8 @@ uhdr_error_info_t UltraHdr::generateGainMap(uhdr_raw_image_t* sdr_intent,
     unsigned int rowStep = threads == 1 ? map_height : jobSizeInRows;
     JobQueue jobQueue;
     std::function<void()> generateMap =
-        [this, sdr_intent, hdr_intent, gainmap_data, map_width, hdrInvOetf, hdrLuminanceFn,
+        [&exactGainTable, callerThreadId, this, sdr_intent, hdr_intent, gainmap_data, map_width,
+         hdrInvOetf, hdrLuminanceFn,
          hdrOotfFn, hdrGamutConversionFn, sdrGamutConversionFn, luminanceFn, sdrYuvToRgbFn,
          hdrYuvToRgbFn, sdr_sample_pixel_fn, hdr_sample_pixel_fn, hdr_white_nits, use_luminance,
          sdr_offset_nits, hdr_offset_nits, &gainmap_min, &gainmap_max, &gainmap_minmax,
@@ -966,11 +1059,42 @@ uhdr_error_info_t UltraHdr::generateGainMap(uhdr_raw_image_t* sdr_intent,
       const bool isSdrIntentRgb = isPixelFormatRgb(sdr_intent->fmt);
       const float hdrSampleToNitsFactor =
           hdr_intent->ct == UHDR_CT_LINEAR ? kSdrWhiteNits : hdr_white_nits;
+      const bool isCallerThread = std::this_thread::get_id() == callerThreadId;
+      const bool useExactGainTable =
+          exactGainTable && (isCallerThread || canUseExactPackedGainTable());
+      if (exactGainTable && !useExactGainTable) return;
+      const float* exactGainTableForWorker = useExactGainTable ? exactGainTable.get() : nullptr;
       float gainmap_min_th[3] = {127.0f, 127.0f, 127.0f};
       float gainmap_max_th[3] = {-128.0f, -128.0f, -128.0f};
 
       while (jobQueue.dequeueJob(rowStart, rowEnd)) {
         for (size_t y = rowStart; y < rowEnd; ++y) {
+          if (exactGainTableForWorker != nullptr) {
+            const uint32_t* sdrPackedRow =
+                static_cast<const uint32_t*>(sdr_intent->planes[UHDR_PLANE_PACKED]) +
+                y * sdr_intent->stride[UHDR_PLANE_PACKED];
+            const uint32_t* hdrPackedRow =
+                static_cast<const uint32_t*>(hdr_intent->planes[UHDR_PLANE_PACKED]) +
+                y * hdr_intent->stride[UHDR_PLANE_PACKED];
+            for (size_t x = 0; x < map_width; ++x) {
+              const uint32_t sdrPixel = sdrPackedRow[x];
+              const uint32_t hdrPixel = hdrPackedRow[x];
+              const float gain0 =
+                  exactGainTableForWorker[packedGainTableIndex(sdrPixel, hdrPixel, 0)];
+              const float gain1 =
+                  exactGainTableForWorker[packedGainTableIndex(sdrPixel, hdrPixel, 1)];
+              const float gain2 =
+                  exactGainTableForWorker[packedGainTableIndex(sdrPixel, hdrPixel, 2)];
+              gainmap_min_th[0] = (std::min)(gain0, gainmap_min_th[0]);
+              gainmap_min_th[1] = (std::min)(gain1, gainmap_min_th[1]);
+              gainmap_min_th[2] = (std::min)(gain2, gainmap_min_th[2]);
+              gainmap_max_th[0] = (std::max)(gain0, gainmap_max_th[0]);
+              gainmap_max_th[1] = (std::max)(gain1, gainmap_max_th[1]);
+              gainmap_max_th[2] = (std::max)(gain2, gainmap_max_th[2]);
+            }
+            continue;
+          }
+
           for (size_t x = 0; x < map_width; ++x) {
             Color sdr_rgb_gamma;
 
@@ -1099,11 +1223,46 @@ uhdr_error_info_t UltraHdr::generateGainMap(uhdr_raw_image_t* sdr_intent,
       }
     }
 
-    std::function<void()> encodeMap = [this, gainmap_data, map_width, dest, gainmap_min,
-                                       gainmap_max, &jobQueue]() -> void {
+    std::function<void()> encodeMap = [&exactGainTable, callerThreadId, sdr_intent, hdr_intent,
+                                       this, gainmap_data, map_width, dest, gainmap_min, gainmap_max,
+                                       &jobQueue]() -> void {
       unsigned int rowStart, rowEnd;
+      const bool isCallerThread = std::this_thread::get_id() == callerThreadId;
+      const bool useExactGainTable =
+          exactGainTable && (isCallerThread || canUseExactPackedGainTable());
+      if (exactGainTable && !useExactGainTable) return;
+      const float* exactGainTableForWorker = useExactGainTable ? exactGainTable.get() : nullptr;
 
       while (jobQueue.dequeueJob(rowStart, rowEnd)) {
+        if (exactGainTableForWorker != nullptr) {
+          for (size_t y = rowStart; y < rowEnd; ++y) {
+            const uint32_t* sdrPackedRow =
+                static_cast<const uint32_t*>(sdr_intent->planes[UHDR_PLANE_PACKED]) +
+                y * sdr_intent->stride[UHDR_PLANE_PACKED];
+            const uint32_t* hdrPackedRow =
+                static_cast<const uint32_t*>(hdr_intent->planes[UHDR_PLANE_PACKED]) +
+                y * hdr_intent->stride[UHDR_PLANE_PACKED];
+            uint8_t* output =
+                static_cast<uint8_t*>(dest->planes[UHDR_PLANE_PACKED]) +
+                y * dest->stride[UHDR_PLANE_PACKED] * 3;
+            for (size_t x = 0; x < map_width; ++x) {
+              const uint32_t sdrPixel = sdrPackedRow[x];
+              const uint32_t hdrPixel = hdrPackedRow[x];
+              const size_t index0 = packedGainTableIndex(sdrPixel, hdrPixel, 0);
+              const size_t index1 = packedGainTableIndex(sdrPixel, hdrPixel, 1);
+              const size_t index2 = packedGainTableIndex(sdrPixel, hdrPixel, 2);
+              output[3 * x] =
+                  affineMapGain(exactGainTableForWorker[index0], gainmap_min[0], gainmap_max[0],
+                                this->mGamma);
+              output[3 * x + 1] = affineMapGain(exactGainTableForWorker[index1], gainmap_min[1],
+                                                gainmap_max[1], this->mGamma);
+              output[3 * x + 2] = affineMapGain(exactGainTableForWorker[index2], gainmap_min[2],
+                                                gainmap_max[2], this->mGamma);
+            }
+          }
+          continue;
+        }
+
         if (mUseMultiChannelGainMap) {
           for (size_t j = rowStart; j < rowEnd; j++) {
             size_t dst_pixel_idx = j * dest->stride[UHDR_PLANE_PACKED] * 3;
