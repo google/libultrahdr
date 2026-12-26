@@ -36,7 +36,12 @@ jobs:
             build_type: Release
             cc: gcc
             cxx: g++
-            cmake-opts: '-DUHDR_BUILD_TESTS=1 -DUHDR_ENABLE_LOGS=1 -DUHDR_BUILD_DEPS=1 -DUHDR_ENABLE_WERROR=1'
+            extra_pkgs: "libaom-dev"
+            require_avif: true
+            # The imported static libheif target does not propagate its AOM dependency.
+            cmake-opts: >-
+              -DUHDR_BUILD_TESTS=1 -DUHDR_ENABLE_LOGS=1 -DUHDR_BUILD_DEPS=1 -DUHDR_ENABLE_WERROR=1
+              -DCMAKE_CXX_STANDARD_LIBRARIES=-laom
 
           # <Ubuntu-latest Platform, Release Build, GCC toolchain, Ninja generator, Build Deps, libsmpte2094_50>
           - name: "ubuntu latest gcc rel ninja with deps and libsmpte2094_50"
@@ -114,4 +119,20 @@ jobs:
 
     - name: Test
       working-directory: build
+      env:
+        GTEST_OUTPUT: ${{ matrix.config.require_avif && 'xml:avif-tests.xml' || '' }}
       run: ctest --build-config ${{ matrix.config.build_type }}
+
+    - name: Verify AVIF tests ran
+      if: matrix.config.require_avif
+      working-directory: build
+      shell: python
+      run: |
+        import xml.etree.ElementTree as ET
+
+        results = ET.parse("avif-tests.xml")
+        for name in ("BothProbesRejectOrdinaryAvif", "AvifEncodeApi0AndDecode"):
+            test = results.find(f".//testcase[@classname='UltraHdrApiTest'][@name='{name}']")
+            if test is None or test.get("result") != "completed":
+                raise SystemExit(f"Required AVIF test did not run: {name}")
+            print(f"Ran UltraHdrApiTest.{name}")
