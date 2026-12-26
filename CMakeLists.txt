@@ -560,90 +560,43 @@ if(UHDR_ENABLE_HEIF)
   if(NOT UHDR_BUILD_DEPS)
     find_package(libheif QUIET)
     if(LIBHEIF_FOUND AND NOT LIBHEIF_HAS_GAIN_MAP)
-      message(WARNING "System libheif found but lacks the required ISO 21496-1 gain map API. "
+      message(WARNING "System libheif lacks the required item property and group APIs. "
                       "HEIF/AVIF support will be disabled because UHDR_BUILD_DEPS is OFF.")
       set(LIBHEIF_SYSTEM_INCOMPATIBLE TRUE)
       set(LIBHEIF_FOUND FALSE)
     endif()
   endif()
   if(NOT LIBHEIF_FOUND AND UHDR_BUILD_DEPS)
-    find_package(Git QUIET)
-    set(LIBHEIF_TARGET_NAME libheif)
-    set(LIBHEIF_PREFIX_DIR ${CMAKE_CURRENT_BINARY_DIR}/${LIBHEIF_TARGET_NAME})
-    set(LIBHEIF_SOURCE_DIR ${THIRD_PARTY_DIR}/${LIBHEIF_TARGET_NAME})
-    set(LIBHEIF_BINARY_DIR ${LIBHEIF_PREFIX_DIR}/src/${LIBHEIF_TARGET_NAME}-build)
-    file(MAKE_DIRECTORY "${LIBHEIF_SOURCE_DIR}/libheif/api")
-    file(MAKE_DIRECTORY "${LIBHEIF_SOURCE_DIR}/libheif/api/libheif")
-    file(MAKE_DIRECTORY "${LIBHEIF_BINARY_DIR}")
-    file(MAKE_DIRECTORY "${LIBHEIF_BINARY_DIR}/libheif")
-    set(LIBHEIF_INCLUDE_DIRS
-        ${LIBHEIF_SOURCE_DIR}/libheif/api
-        ${LIBHEIF_SOURCE_DIR}/libheif/api/libheif
-        ${LIBHEIF_BINARY_DIR}
-        ${LIBHEIF_BINARY_DIR}/libheif)
-    if(IS_MULTI)
-      if(WIN32 AND NOT MINGW)
-        set(LIBHEIF_LIB_PREFIX ${LIBHEIF_BINARY_DIR}/libheif/Release/)
-      else()
-        set(LIBHEIF_LIB_PREFIX ${LIBHEIF_BINARY_DIR}/libheif/$<CONFIG>/)
-      endif()
-    else()
-      set(LIBHEIF_LIB_PREFIX ${LIBHEIF_BINARY_DIR}/libheif/)
-    endif()
-    if(WIN32 AND NOT MINGW)
-      set(LIBHEIF_LIB heif.lib)
-    else()
-      set(LIBHEIF_LIB ${CMAKE_STATIC_LIBRARY_PREFIX}heif${CMAKE_STATIC_LIBRARY_SUFFIX})
-    endif()
-    set(LIBHEIF_LIBRARIES ${LIBHEIF_LIB_PREFIX}${LIBHEIF_LIB})
-
-    if(GIT_FOUND)
-      set(LIBHEIF_PATCH_CMD ${GIT_EXECUTABLE} checkout 4a3f74bc593ebfc29becc1ed5dd0a61cc66d40e1 -- .
-                            COMMAND ${GIT_EXECUTABLE} apply --ignore-space-change --whitespace=nowarn ${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libheif_pr1503.patch)
-    else()
-      set(LIBHEIF_PATCH_CMD git checkout 4a3f74bc593ebfc29becc1ed5dd0a61cc66d40e1 -- .
-                            COMMAND git apply --ignore-space-change --whitespace=nowarn ${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libheif_pr1503.patch)
-    endif()
-
-    ExternalProject_Add(${LIBHEIF_TARGET_NAME}
+    # Build libheif as a target so its selected codec libraries reach static consumers.
+    function(uhdr_add_libheif)
+      include(FetchContent)
+      set(BUILD_SHARED_LIBS OFF)
+      set(BUILD_TESTING OFF)
+      set(WITH_EXAMPLES OFF)
+      set(WITH_GDK_PIXBUF OFF)
+      set(WITH_LIBSHARPYUV OFF)
+      set(BUILD_DOCUMENTATION OFF)
+      set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+      find_package(Git REQUIRED)
+      FetchContent_Declare(libheif
         GIT_REPOSITORY https://github.com/strukturag/libheif.git
-        GIT_TAG 4a3f74bc593ebfc29becc1ed5dd0a61cc66d40e1
-        PATCH_COMMAND ${LIBHEIF_PATCH_CMD}
-        PREFIX ${LIBHEIF_PREFIX_DIR}
-        SOURCE_DIR ${LIBHEIF_SOURCE_DIR}
-        BINARY_DIR ${LIBHEIF_BINARY_DIR}
-        BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config $<CONFIG> --target heif
-        INSTALL_COMMAND ""
-        CMAKE_ARGS ${UHDR_CMAKE_ARGS}
-                   -DBUILD_SHARED_LIBS=OFF
-                   -DCMAKE_DISABLE_FIND_PACKAGE_Doxygen=ON
-                   -DWITH_DOCS=OFF
-                   -DENABLE_PLUGIN_LOADING=ON
-                   -DWITH_EXAMPLES=OFF
-                   -DWITH_GDK_PIXBUF=OFF
-                   -DWITH_LIBSHARPYUV=OFF
-                   -DBUILD_TESTING=OFF
-                   -DWITH_EXPERIMENTAL_GAIN_MAP=ON
-                   -DWITH_HEIFIO=OFF
-                   -DWITH_JPEG_DECODER=OFF
-                   -DWITH_JPEG_ENCODER=OFF
-                   -DWITH_OpenJPEG=OFF
-                   -DWITH_OpenJPH=OFF
-                   -DWITH_LIBPNG=OFF
-                   -DWITH_LIBTIFF=OFF
-                   -DWITH_FFMPEG_DECODER=OFF
-        BUILD_BYPRODUCTS ${LIBHEIF_LIBRARIES}
-    )
-    if(NOT TARGET libheif::heif)
-      add_library(libheif::heif UNKNOWN IMPORTED)
-      add_dependencies(libheif::heif ${LIBHEIF_TARGET_NAME})
-      set_target_properties(libheif::heif PROPERTIES
-        IMPORTED_LOCATION "${LIBHEIF_LIBRARIES}"
-        INTERFACE_INCLUDE_DIRECTORIES "${LIBHEIF_INCLUDE_DIRS}"
-        INTERFACE_COMPILE_DEFINITIONS "LIBHEIF_STATIC_BUILD;WITH_EXPERIMENTAL_GAIN_MAP=1"
-        INTERFACE_LINK_LIBRARIES "${CMAKE_DL_LIBS}"
+        GIT_TAG 53bf258b4f9b62468023c182ab81f5619a398c19
+        UPDATE_DISCONNECTED TRUE
+        PATCH_COMMAND "${GIT_EXECUTABLE}" apply --whitespace=nowarn
+                      "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libheif-1892.patch"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libheif-1893.patch"
       )
-    endif()
+      FetchContent_MakeAvailable(libheif)
+      set_property(DIRECTORY "${libheif_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
+      target_include_directories(heif INTERFACE
+        "$<BUILD_INTERFACE:${libheif_SOURCE_DIR}/libheif/api>"
+        "$<BUILD_INTERFACE:${libheif_BINARY_DIR}>"
+        "$<BUILD_INTERFACE:${libheif_BINARY_DIR}/libheif>")
+      target_compile_definitions(heif INTERFACE LIBHEIF_STATIC_BUILD)
+    endfunction()
+    uhdr_add_libheif()
+    add_library(libheif::heif ALIAS heif)
+    set(LIBHEIF_LIBRARIES libheif::heif)
     set(LIBHEIF_HAS_GAIN_MAP TRUE)
     set(LIBHEIF_HAS_ITEM_API TRUE)
     set(LIBHEIF_FOUND TRUE)
@@ -684,9 +637,6 @@ target_compile_options(${UHDR_CORE_LIB_NAME} PRIVATE ${UHDR_WERROR_FLAGS})
 if(NOT JPEG_FOUND)
   add_dependencies(${UHDR_CORE_LIB_NAME} ${JPEGTURBO_TARGET_NAME})
 endif()
-if(TARGET libheif)
-  add_dependencies(${UHDR_CORE_LIB_NAME} ${LIBHEIF_TARGET_NAME})
-endif()
 if(NOT MSVC)
   target_compile_options(${UHDR_CORE_LIB_NAME} PRIVATE -Wall -Wextra -Wshadow)
 endif()
@@ -697,6 +647,12 @@ target_include_directories(${UHDR_CORE_LIB_NAME} PRIVATE
   ${PRIVATE_INCLUDE_DIR}
   "${THIRD_PARTY_DIR}/image_io/includes/"
 )
+if(LIBHEIF_INCLUDE_DIRS)
+  # Prefer the selected libheif target's headers when another libheif version is installed in a
+  # broad dependency include directory such as /usr/local/include.
+  set_property(TARGET ${UHDR_CORE_LIB_NAME} PROPERTY NO_SYSTEM_FROM_IMPORTED TRUE)
+  target_include_directories(${UHDR_CORE_LIB_NAME} BEFORE PRIVATE ${LIBHEIF_INCLUDE_DIRS})
+endif()
 target_include_directories(${UHDR_CORE_LIB_NAME} PUBLIC ${EXPORT_INCLUDE_DIR})
 if(${CMAKE_SYSTEM_NAME} MATCHES "Android")
   target_link_libraries(${UHDR_CORE_LIB_NAME} PUBLIC ${log-lib})
@@ -745,8 +701,9 @@ endif()
 if(UHDR_BUILD_TESTS)
   add_executable(ultrahdr_unit_test ${UHDR_TEST_SRCS_LIST})
   add_dependencies(ultrahdr_unit_test ${GTEST_TARGET_NAME} ${UHDR_CORE_LIB_NAME})
-  if(TARGET libheif)
-    add_dependencies(ultrahdr_unit_test ${LIBHEIF_TARGET_NAME})
+  if(LIBHEIF_INCLUDE_DIRS)
+    set_property(TARGET ultrahdr_unit_test PROPERTY NO_SYSTEM_FROM_IMPORTED TRUE)
+    target_include_directories(ultrahdr_unit_test BEFORE PRIVATE ${LIBHEIF_INCLUDE_DIRS})
   endif()
   target_compile_options(ultrahdr_unit_test PRIVATE ${UHDR_WERROR_FLAGS})
   target_include_directories(ultrahdr_unit_test PRIVATE
@@ -760,9 +717,6 @@ if(UHDR_BUILD_TESTS)
     target_link_libraries(ultrahdr_unit_test ${UHDR_CORE_LIB_NAME} ${GTEST_BOTH_LIBRARIES} smpte2094_50_utils ${PRIVATE_LINK_LIBS})
   else()
     target_link_libraries(ultrahdr_unit_test ${UHDR_CORE_LIB_NAME} ${GTEST_BOTH_LIBRARIES} ${PRIVATE_LINK_LIBS})
-  endif()
-  if(LIBHEIF_LIB_PREFIX)
-    set_target_properties(ultrahdr_unit_test PROPERTIES BUILD_RPATH "${LIBHEIF_LIB_PREFIX}")
   endif()
   add_test(NAME UHDRUnitTests COMMAND ultrahdr_unit_test)
   if(WIN32 AND UHDR_BUILD_EXAMPLES)

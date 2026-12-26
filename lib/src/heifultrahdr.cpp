@@ -25,6 +25,7 @@
 #include "ultrahdr/heifultrahdr.h"
 #include "ultrahdr/gainmapmath.h"
 #include "ultrahdr/gainmapmetadata.h"
+#include "heifgainmap.h"
 
 #define UHDR_CG_BT_601 static_cast<uhdr_color_gamut_t>(3)
 
@@ -338,13 +339,12 @@ static heif_error set_internal_color_format(heif_encoder* encoder, enum heif_chr
   return err;
 }
 
-static uhdr_error_info_t heif_get_gainmap_metadata(struct heif_image_handle* base_handle,
+static uhdr_error_info_t heif_get_gainmap_metadata(struct heif_context* ctx,
+                                                   heif_item_id tmap_item_id,
                                                    uhdr_gainmap_metadata_ext_t* metadata) {
-  size_t iso_vec_sz = heif_image_handle_get_gain_map_metadata_size(base_handle);
-  std::vector<uint8_t> iso_vec(iso_vec_sz);
+  std::vector<uint8_t> iso_vec;
   uhdr_gainmap_metadata_frac metadata_frac;
-
-  heif_error err = heif_image_handle_get_gain_map_metadata(base_handle, iso_vec.data());
+  heif_error err = get_heif_gainmap_metadata(ctx, tmap_item_id, &iso_vec);
   if (err.code != heif_error_Ok) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_ERROR;
@@ -540,8 +540,9 @@ uhdr_error_info_t HeifUltraHdr::encodeHeicUltraHdr(uhdr_raw_image_t* sdr_intent,
     snprintf(status.detail, sizeof status.detail, "failed to allocate heif context");
     return status;
   }
+  heif_context_set_unif(ctx, 1);
 
-  HEIF_ERR_CHECK(heif_context_get_encoder_for_format(
+  HEIF_ERR_CHECK(get_heif_gainmap_encoder(
       ctx, mCodec == UHDR_CODEC_AVIF ? heif_compression_AV1 : heif_compression_HEVC, &encoder));
 
   // set the encoder parameters
@@ -671,9 +672,8 @@ uhdr_error_info_t HeifUltraHdr::encodeHeicUltraHdr(uhdr_raw_image_t* sdr_intent,
   hdrNclx->full_range_flag = gainmap_img->range == UHDR_CR_FULL_RANGE ? true : false;
   (void)alternateIcc;
   HEIF_ERR_CHECK(heif_encoder_set_lossy_quality(encoder, mMapCompressQuality));
-  HEIF_ERR_CHECK(heif_context_encode_gain_map_image(ctx, baseHandle, encoder, secondaryImage,
-                                                    options, iso_data.data(), iso_data.size(),
-                                                    hdrNclx, &secondaryHandle));
+  HEIF_ERR_CHECK(encode_heif_gainmap(ctx, baseHandle, encoder, secondaryImage, options,
+                                     iso_data.data(), iso_data.size(), hdrNclx, &secondaryHandle));
 
   write_err = heif_context_write(ctx, &w, &writer);
   if (write_err.code != heif_error_Ok) {
@@ -782,9 +782,10 @@ uhdr_error_info_t HeifUltraHdr::decodeHeicUltraHdr(uhdr_compressed_image_t* uhdr
                                 sdr_intent->planes[UHDR_PLANE_PACKED], sdr_width, sdr_height,
                                 sdr_intent->stride[UHDR_PLANE_PACKED] * 4, 4))
   if (gainmap_img != nullptr || gainmap_metadata != nullptr || output_ct != UHDR_CT_SRGB) {
-    HEIF_ERR_CHECK(heif_image_handle_get_gain_map_image_handle(base_handle, &gainmap_handle))
+    heif_item_id tmap_item_id = 0;
+    HEIF_ERR_CHECK(find_heif_gainmap(ctx, base_handle, &gainmap_handle, &tmap_item_id))
     HEIF_ERR_CHECK(get_image_size(gainmap_handle, &gainmap_width, &gainmap_height))
-    status = heif_get_gainmap_metadata(base_handle, &metadata);
+    status = heif_get_gainmap_metadata(ctx, tmap_item_id, &metadata);
     if (status.error_code != UHDR_CODEC_OK) goto CleanUp;
     if (gainmap_metadata != nullptr) {
       std::copy(metadata.min_content_boost, metadata.min_content_boost + 3,
@@ -847,7 +848,7 @@ uhdr_error_info_t HeifUltraHdr::decodeHeicUltraHdr(uhdr_compressed_image_t* uhdr
                                     gainmap->planes[UHDR_PLANE_PACKED], gainmap_width,
                                     gainmap_height, gainmap->stride[UHDR_PLANE_PACKED] * 4, 4))
     }
-    err = heif_image_handle_get_derived_image_nclx_color_profile(base_handle, &nclx);
+    err = get_heif_tmap_nclx(ctx, tmap_item_id, &nclx);
     if (err.code == heif_error_Ok && nclx != nullptr) {
       gainmap->cg = map_primaries_inverse(nclx->color_primaries);
       gainmap->ct = map_transfer_inverse(nclx->transfer_characteristics);
