@@ -2059,7 +2059,7 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
       struct heif_context* ctx = heif_context_alloc();
       if (ctx) {
         heif_context_set_maximum_image_size_limit(
-            ctx, std::max(ultrahdr::kMaxWidth, ultrahdr::kMaxHeight));
+            ctx, (std::max)(ultrahdr::kMaxWidth, ultrahdr::kMaxHeight));
         heif_error err = heif_context_read_from_memory_without_copy(
             ctx, static_cast<const uint8_t*>(handle->m_uhdr_compressed_img->data),
             handle->m_uhdr_compressed_img->data_sz, nullptr);

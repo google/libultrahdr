@@ -757,7 +757,7 @@ uhdr_error_info_t HeifUltraHdr::decodeHeicUltraHdr(uhdr_compressed_image_t* uhdr
     snprintf(status.detail, sizeof status.detail, "failed to allocate heif context");
     return status;
   }
-  heif_context_set_maximum_image_size_limit(ctx, std::max(kMaxWidth, kMaxHeight));
+  heif_context_set_maximum_image_size_limit(ctx, (std::max)(kMaxWidth, kMaxHeight));
   HEIF_ERR_CHECK(heif_context_read_from_memory_without_copy(
       ctx, static_cast<const uint8_t*>(uhdr_compressed_img->data), uhdr_compressed_img->data_sz,
       nullptr))
