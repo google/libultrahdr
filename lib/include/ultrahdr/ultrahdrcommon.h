@@ -19,6 +19,7 @@
 #endif
 
 #include <array>
+#include <cstddef>
 #include <cfloat>
 #include <cstdint>
 #include <deque>
@@ -163,6 +164,7 @@ namespace ultrahdr {
 // ===============================================================================================
 extern const int kMinWidth, kMinHeight;
 extern const int kMaxWidth, kMaxHeight;
+constexpr size_t kMaxGainMapMetadataSize = 64 * 1024;
 
 // ===============================================================================================
 // Structure Definitions

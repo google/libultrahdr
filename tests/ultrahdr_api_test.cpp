@@ -1742,6 +1742,257 @@ TEST_F(UltraHdrApiTest, HeifAndAvifPropagateGainMapMetadataErrors) {
   if (tested_formats == 0) GTEST_SKIP() << "AV1 and HEVC encoder plugins are unavailable";
 }
 
+// Reads an unsigned big-endian integer of `n` bytes (1..8) from `buf`.
+static uint64_t readBigEndianUInt(const std::vector<uint8_t>& buf, size_t offset, size_t n) {
+  uint64_t value = 0;
+  for (size_t i = 0; i < n; ++i) {
+    value = (value << 8) | buf[offset + i];
+  }
+  return value;
+}
+
+static void writeBigEndianUInt(std::vector<uint8_t>& buf, size_t offset, size_t n, uint64_t value) {
+  for (size_t i = 0; i < n; ++i) {
+    buf[offset + n - 1 - i] = static_cast<uint8_t>(value & 0xff);
+    value >>= 8;
+  }
+}
+
+// Copies `image` into `modified_image` with the ISO 21496-1 'tmap' gain map metadata item
+// relocated to the end of 'mdat' and grown to `new_metadata_size` bytes.
+static bool inflateGainMapMetadata(const uhdr_compressed_image_t* image, size_t new_metadata_size,
+                                   std::vector<uint8_t>& modified_image) {
+  std::unique_ptr<heif_context, decltype(&heif_context_free)> context(heif_context_alloc(),
+                                                                      heif_context_free);
+  if (context == nullptr) return false;
+  if (heif_context_read_from_memory_without_copy(context.get(), image->data, image->data_sz,
+                                                 nullptr)
+          .code != heif_error_Ok) {
+    return false;
+  }
+  heif_image_handle* raw_base_handle = nullptr;
+  if (heif_context_get_primary_image_handle(context.get(), &raw_base_handle).code !=
+          heif_error_Ok ||
+      raw_base_handle == nullptr) {
+    return false;
+  }
+  std::unique_ptr<heif_image_handle, decltype(&heif_image_handle_release)> base_handle(
+      raw_base_handle, heif_image_handle_release);
+  const size_t metadata_size = heif_image_handle_get_gain_map_metadata_size(base_handle.get());
+  if (metadata_size == 0 || new_metadata_size <= metadata_size) return false;
+  std::vector<uint8_t> metadata(metadata_size);
+  if (heif_image_handle_get_gain_map_metadata(base_handle.get(), metadata.data()).code !=
+      heif_error_Ok) {
+    return false;
+  }
+
+  modified_image.assign(static_cast<const uint8_t*>(image->data),
+                        static_cast<const uint8_t*>(image->data) + image->data_sz);
+  auto meta_it =
+      std::search(modified_image.begin(), modified_image.end(), metadata.begin(), metadata.end());
+  if (meta_it == modified_image.end()) return false;
+  const size_t meta_file_offset = static_cast<size_t>(meta_it - modified_image.begin());
+
+  // Locate top-level 'meta' and trailing 'mdat'.
+  size_t pos = 0;
+  size_t meta_box_payload = 0, meta_box_end = 0;
+  size_t mdat_pos = 0, mdat_hdr = 0, mdat_size = 0;
+  while (pos + 8 <= modified_image.size()) {
+    uint64_t sz = readBigEndianUInt(modified_image, pos, 4);
+    const char* btype = reinterpret_cast<const char*>(&modified_image[pos + 4]);
+    size_t hdr = 8;
+    if (sz == 1) {
+      if (pos + 16 > modified_image.size()) return false;
+      sz = readBigEndianUInt(modified_image, pos + 8, 8);
+      hdr = 16;
+    } else if (sz == 0) {
+      sz = modified_image.size() - pos;
+    }
+    if (sz < hdr || pos + sz > modified_image.size()) return false;
+    if (memcmp(btype, "meta", 4) == 0) {
+      meta_box_payload = pos + hdr + 4;  // skip FullBox version/flags
+      meta_box_end = pos + static_cast<size_t>(sz);
+    } else if (memcmp(btype, "mdat", 4) == 0) {
+      mdat_pos = pos;
+      mdat_hdr = hdr;
+      mdat_size = static_cast<size_t>(sz);
+    }
+    pos += static_cast<size_t>(sz);
+  }
+  if (meta_box_payload == 0 || mdat_pos == 0 || mdat_pos + mdat_size != modified_image.size()) {
+    return false;
+  }
+
+  // Find 'iloc' inside 'meta' and locate the single file-relative extent matching metadata bytes.
+  size_t iloc_payload = 0, iloc_end = 0;
+  pos = meta_box_payload;
+  while (pos + 8 <= meta_box_end) {
+    uint64_t sz = readBigEndianUInt(modified_image, pos, 4);
+    if (sz < 8 || pos + sz > meta_box_end) return false;
+    if (memcmp(&modified_image[pos + 4], "iloc", 4) == 0) {
+      iloc_payload = pos + 8;
+      iloc_end = pos + static_cast<size_t>(sz);
+      break;
+    }
+    pos += static_cast<size_t>(sz);
+  }
+  if (iloc_payload == 0 || iloc_payload + 6 > iloc_end) return false;
+
+  const uint8_t version = modified_image[iloc_payload];
+  const size_t offset_size = (modified_image[iloc_payload + 4] >> 4) & 0x0f;
+  const size_t length_size = modified_image[iloc_payload + 4] & 0x0f;
+  const size_t base_offset_size = (modified_image[iloc_payload + 5] >> 4) & 0x0f;
+  const size_t index_size =
+      (version == 1 || version == 2) ? (modified_image[iloc_payload + 5] & 0x0f) : 0;
+  if (offset_size == 0 || length_size == 0 || offset_size > 8 || length_size > 8 ||
+      base_offset_size > 8 || index_size > 8) {
+    return false;
+  }
+  size_t p = iloc_payload + 6;
+  uint64_t item_count = 0;
+  if (version < 2) {
+    if (p + 2 > iloc_end) return false;
+    item_count = readBigEndianUInt(modified_image, p, 2);
+    p += 2;
+  } else {
+    if (p + 4 > iloc_end) return false;
+    item_count = readBigEndianUInt(modified_image, p, 4);
+    p += 4;
+  }
+
+  const size_t new_data_offset = modified_image.size();
+  bool patched = false;
+  for (uint64_t i = 0; i < item_count; ++i) {
+    const size_t id_size = (version < 2) ? 2 : 4;
+    if (p + id_size > iloc_end) return false;
+    p += id_size;  // item_id
+    uint64_t construction_method = 0;
+    if (version == 1 || version == 2) {
+      if (p + 2 > iloc_end) return false;
+      construction_method = readBigEndianUInt(modified_image, p, 2) & 0x0f;
+      p += 2;
+    }
+    if (p + 2 + base_offset_size + 2 > iloc_end) return false;
+    p += 2;  // data_reference_index
+    const size_t base_offset_pos = p;
+    const uint64_t base_offset =
+        base_offset_size > 0 ? readBigEndianUInt(modified_image, p, base_offset_size) : 0;
+    p += base_offset_size;
+    const uint64_t extent_count = readBigEndianUInt(modified_image, p, 2);
+    p += 2;
+    for (uint64_t e = 0; e < extent_count; ++e) {
+      if (p + index_size + offset_size + length_size > iloc_end) return false;
+      p += index_size;
+      const size_t ext_offset_pos = p;
+      const uint64_t ext_offset = readBigEndianUInt(modified_image, p, offset_size);
+      p += offset_size;
+      const size_t ext_length_pos = p;
+      const uint64_t ext_length = readBigEndianUInt(modified_image, p, length_size);
+      p += length_size;
+      if (construction_method == 0 && extent_count == 1 &&
+          base_offset + ext_offset == meta_file_offset && ext_length == metadata_size) {
+        if (base_offset_size > 0) {
+          writeBigEndianUInt(modified_image, base_offset_pos, base_offset_size, new_data_offset);
+          writeBigEndianUInt(modified_image, ext_offset_pos, offset_size, 0);
+        } else {
+          writeBigEndianUInt(modified_image, ext_offset_pos, offset_size, new_data_offset);
+        }
+        writeBigEndianUInt(modified_image, ext_length_pos, length_size, new_metadata_size);
+        patched = true;
+        break;
+      }
+    }
+    if (patched) break;
+  }
+  if (!patched) return false;
+
+  modified_image.insert(modified_image.end(), metadata.begin(), metadata.end());
+  modified_image.resize(new_data_offset + new_metadata_size, 0);
+  const uint64_t new_mdat_size = modified_image.size() - mdat_pos;
+  if (mdat_hdr == 8) {
+    if (new_mdat_size > std::numeric_limits<uint32_t>::max()) return false;
+    writeBigEndianUInt(modified_image, mdat_pos, 4, new_mdat_size);
+  } else {
+    writeBigEndianUInt(modified_image, mdat_pos + 8, 8, new_mdat_size);
+  }
+  return true;
+}
+
+TEST_F(UltraHdrApiTest, HeifAndAvifRejectOversizedGainMapMetadata) {
+  int tested_formats = 0;
+  for (uhdr_codec_t codec : {UHDR_CODEC_AVIF, UHDR_CODEC_HEIF}) {
+    SCOPED_TRACE(codec == UHDR_CODEC_AVIF ? "AVIF" : "HEIF");
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_NE(enc, nullptr);
+
+    ASSERT_EQ(uhdr_enc_set_raw_image(enc, &mHdrRaw, UHDR_HDR_IMG).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_enc_set_output_format(enc, codec).error_code, UHDR_CODEC_OK);
+    uhdr_error_info_t enc_status = uhdr_encode(enc);
+    if (enc_status.error_code != UHDR_CODEC_OK && enc_status.has_detail &&
+        (strstr(enc_status.detail, "Unsupported file-type") != nullptr ||
+         strstr(enc_status.detail, "No encoder") != nullptr)) {
+      uhdr_release_encoder(enc);
+      continue;
+    }
+    ASSERT_EQ(enc_status.error_code, UHDR_CODEC_OK);
+    ++tested_formats;
+
+    uhdr_compressed_image_t* output = uhdr_get_encoded_stream(enc);
+    ASSERT_NE(output, nullptr);
+    std::vector<uint8_t> oversized_data;
+    ASSERT_TRUE(inflateGainMapMetadata(output, ultrahdr::kMaxGainMapMetadataSize + 1,
+                                       oversized_data));
+
+    // Routing probe must reject oversized gain map metadata.
+    expectSupportedHeifGainmap(oversized_data.data(), oversized_data.size(), false);
+
+    uhdr_compressed_image_t oversized_image = *output;
+    oversized_image.data = oversized_data.data();
+    oversized_image.data_sz = oversized_image.capacity = oversized_data.size();
+
+    // Decoder probe must reject oversized gain map metadata.
+    uhdr_codec_private_t* dec = uhdr_create_decoder();
+    ASSERT_NE(dec, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(dec, &oversized_image).error_code, UHDR_CODEC_OK);
+    uhdr_error_info_t probe_status = uhdr_dec_probe(dec);
+    EXPECT_EQ(probe_status.error_code, UHDR_CODEC_ERROR);
+    EXPECT_NE(strstr(probe_status.detail, "unsupported gain map metadata size"), nullptr)
+        << probe_status.detail;
+    uhdr_release_decoder(dec);
+
+    // Direct backend decode paths must reject oversized gain map metadata as well.
+    std::vector<uint8_t> decoded_data(kImageWidth * kImageHeight * 4);
+    uhdr_raw_image_t decoded_image{};
+    decoded_image.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+    decoded_image.cg = UHDR_CG_BT_709;
+    decoded_image.ct = UHDR_CT_SRGB;
+    decoded_image.range = UHDR_CR_FULL_RANGE;
+    decoded_image.w = kImageWidth;
+    decoded_image.h = kImageHeight;
+    decoded_image.planes[UHDR_PLANE_PACKED] = decoded_data.data();
+    decoded_image.stride[UHDR_PLANE_PACKED] = kImageWidth;
+    uhdr_gainmap_metadata_t metadata{};
+    uhdr_error_info_t decode_status;
+    if (codec == UHDR_CODEC_AVIF) {
+      AvifUltraHdr avif;
+      decode_status = avif.decodeAvifUltraHdr(&oversized_image, &decoded_image, FLT_MAX,
+                                              UHDR_CT_SRGB, UHDR_IMG_FMT_32bppRGBA8888, nullptr,
+                                              &metadata);
+    } else {
+      HeifUltraHdr heif;
+      decode_status = heif.decodeHeicUltraHdr(&oversized_image, &decoded_image, FLT_MAX,
+                                              UHDR_CT_SRGB, UHDR_IMG_FMT_32bppRGBA8888, nullptr,
+                                              &metadata);
+    }
+    EXPECT_EQ(decode_status.error_code, UHDR_CODEC_ERROR);
+    EXPECT_NE(strstr(decode_status.detail, "invalid gain map metadata size"), nullptr)
+        << decode_status.detail;
+
+    uhdr_release_encoder(enc);
+  }
+  if (tested_formats == 0) GTEST_SKIP() << "AV1 and HEVC encoder plugins are unavailable";
+}
+
 // Returns the offset of the payload of the first box of the given type, or 0 if there is none.
 static size_t findBoxPayload(const std::vector<uint8_t>& data, const char* type) {
   for (size_t i = 4; i + 4 <= data.size(); i++) {
