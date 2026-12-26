@@ -1613,6 +1613,7 @@ TEST(JpegRTest, ApplyGainMapInvalidArgs) {
   std::fill_n(metadata.offset_hdr, 3, 0.0f);
   metadata.hdr_capacity_min = 1.0f;
   metadata.hdr_capacity_max = 2.0f;
+  metadata.use_base_cg = true;
 
   uhdr_raw_image_t dest{};
   dest.fmt = UHDR_IMG_FMT_64bppRGBAHalfFloat;
@@ -1719,6 +1720,16 @@ TEST(JpegRTest, ApplyGainMapInvalidArgs) {
                               FLT_MAX, &dest)
                 .error_code,
             UHDR_CODEC_OK);
+
+  // Test unsupported base image color format
+  const uhdr_img_fmt_t orig_sdr_fmt = sdr_intent.fmt;
+  sdr_intent.fmt = UHDR_IMG_FMT_8bppYCbCr400;
+  EXPECT_EQ(uHdrLib
+                .applyGainMap(&sdr_intent, &gainmap_img, &metadata,
+                              UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest)
+                .error_code,
+            UHDR_CODEC_UNSUPPORTED_FEATURE);
+  sdr_intent.fmt = orig_sdr_fmt;
 
   // Test null input planes and insufficient strides on packed sdr_intent and gainmap_img
   sdr_intent.planes[0] = nullptr;
@@ -1831,6 +1842,29 @@ TEST(JpegRTest, ApplyGainMapInvalidArgs) {
       UHDR_CODEC_INVALID_PARAM);
 }
 
+TEST(JpegRTest, GainMapMetadataExtZeroInitialized) {
+  auto expect_zeroed = [](const uhdr_gainmap_metadata_ext_t& metadata) {
+    for (int i = 0; i < 3; ++i) {
+      EXPECT_FLOAT_EQ(metadata.max_content_boost[i], 0.0f);
+      EXPECT_FLOAT_EQ(metadata.min_content_boost[i], 0.0f);
+      EXPECT_FLOAT_EQ(metadata.gamma[i], 0.0f);
+      EXPECT_FLOAT_EQ(metadata.offset_sdr[i], 0.0f);
+      EXPECT_FLOAT_EQ(metadata.offset_hdr[i], 0.0f);
+    }
+    EXPECT_FLOAT_EQ(metadata.hdr_capacity_min, 0.0f);
+    EXPECT_FLOAT_EQ(metadata.hdr_capacity_max, 0.0f);
+    EXPECT_EQ(metadata.use_base_cg, 0);
+  };
+
+  uhdr_gainmap_metadata_ext_t default_meta;
+  expect_zeroed(default_meta);
+  EXPECT_TRUE(default_meta.version.empty());
+
+  uhdr_gainmap_metadata_ext_t versioned_meta(kJpegrVersion);
+  expect_zeroed(versioned_meta);
+  EXPECT_EQ(versioned_meta.version, kJpegrVersion);
+}
+
 TEST(JpegRTest, ApplyGainMapExtremeRatios) {
   TestJpegR uHdrLib;
 
@@ -1903,6 +1937,69 @@ TEST(JpegRTest, ApplyGainMapExtremeRatios) {
     EXPECT_EQ(dest_buf.front(), expected_white_boosted_f16);
     EXPECT_EQ(dest_buf[dest_buf.size() / 2], expected_white_boosted_f16);
     EXPECT_EQ(dest_buf.back(), expected_white_boosted_f16);
+  }
+}
+
+TEST(JpegRTest, ApplyGainMapClampsSamplerAtFloatPrecisionBoundary) {
+  // Above 2^24, static_cast<float>(kGainMapDim - 1) rounds up to kGainMapDim, and
+  // (kBaseDim - 1 + 0.5f) * 2.0f - 0.5f also rounds to kGainMapDim in float32.
+  constexpr unsigned int kBaseDim = (1u << 23) + 2;
+  constexpr unsigned int kGainMapDim = (1u << 24) + 4;
+  ASSERT_EQ(static_cast<size_t>(static_cast<float>(kGainMapDim - 1)), kGainMapDim);
+
+  TestJpegR uHdrLib;
+  uhdr_gainmap_metadata_ext_t metadata("1.0");
+  std::fill_n(metadata.max_content_boost, 3, 2.0f);
+  std::fill_n(metadata.min_content_boost, 3, 1.0f);
+  std::fill_n(metadata.gamma, 3, 1.0f);
+  std::fill_n(metadata.offset_sdr, 3, 0.0f);
+  std::fill_n(metadata.offset_hdr, 3, 0.0f);
+  metadata.hdr_capacity_min = 1.0f;
+  metadata.hdr_capacity_max = 2.0f;
+  metadata.use_base_cg = true;
+
+  const uint64_t expected_unboosted_f16 = colorToRgbaF16(Color{{{1.0f, 1.0f, 1.0f}}});
+  const uint64_t expected_boosted_f16 = colorToRgbaF16(Color{{{2.0f, 2.0f, 2.0f}}});
+
+  std::vector<uint8_t> sdr_buf(static_cast<size_t>(kBaseDim) * 4, 255);
+  std::vector<uint8_t> gm_buf(kGainMapDim, 0);
+  gm_buf.back() = 255;
+  std::vector<uint64_t> dest_buf(kBaseDim, 0);
+
+  for (bool horizontal : {true, false}) {
+    SCOPED_TRACE(horizontal ? "Horizontal" : "Vertical");
+    std::fill(dest_buf.begin(), dest_buf.end(), 0);
+
+    uhdr_raw_image_t sdr_intent{};
+    sdr_intent.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+    sdr_intent.cg = UHDR_CG_BT_709;
+    sdr_intent.ct = UHDR_CT_SRGB;
+    sdr_intent.range = UHDR_CR_FULL_RANGE;
+    sdr_intent.w = horizontal ? kBaseDim : 1;
+    sdr_intent.h = horizontal ? 1 : kBaseDim;
+    sdr_intent.planes[UHDR_PLANE_PACKED] = sdr_buf.data();
+    sdr_intent.stride[UHDR_PLANE_PACKED] = sdr_intent.w;
+
+    uhdr_raw_image_t gainmap_img{};
+    gainmap_img.fmt = UHDR_IMG_FMT_8bppYCbCr400;
+    gainmap_img.cg = UHDR_CG_BT_709;
+    gainmap_img.w = horizontal ? kGainMapDim : 1;
+    gainmap_img.h = horizontal ? 1 : kGainMapDim;
+    gainmap_img.planes[0] = gm_buf.data();
+    gainmap_img.stride[0] = gainmap_img.w;
+
+    uhdr_raw_image_t dest{};
+    dest.fmt = UHDR_IMG_FMT_64bppRGBAHalfFloat;
+    dest.w = sdr_intent.w;
+    dest.h = sdr_intent.h;
+    dest.planes[UHDR_PLANE_PACKED] = dest_buf.data();
+    dest.stride[UHDR_PLANE_PACKED] = dest.w;
+
+    const uhdr_error_info_t status = uHdrLib.applyGainMap(&sdr_intent, &gainmap_img, &metadata,
+                                                          UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest);
+    ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << (status.has_detail ? status.detail : "");
+    EXPECT_EQ(dest_buf.front(), expected_unboosted_f16);
+    EXPECT_EQ(dest_buf.back(), expected_boosted_f16);
   }
 }
 
@@ -2003,6 +2100,7 @@ TEST(JpegRTest, ApplyGainMapSamplesAtCenteredGainMapTexelCoordinates) {
     }
     metadata.hdr_capacity_min = 1.0f;
     metadata.hdr_capacity_max = 16.0f;
+    metadata.use_base_cg = true;
 
     uhdr_raw_image_t dest{};
     dest.fmt = UHDR_IMG_FMT_64bppRGBAHalfFloat;
@@ -2312,6 +2410,42 @@ TEST(JpegRTest, decodeApple) {
     }
     EXPECT_EQ(gainmapMetadata->hdr_capacity_min, 1.0f);
     EXPECT_FLOAT_EQ(gainmapMetadata->hdr_capacity_max, headroom);
+    EXPECT_TRUE(gainmapMetadata->use_base_cg);
+
+    // Re-encode the decoded base image, gain map and metadata (API-4). This must succeed as
+    // Apple gain-map images carry no ICC profile.
+    uhdr_mem_block_t* baseImg = uhdr_dec_get_base_image(dec);
+    ASSERT_NE(baseImg, nullptr);
+    uhdr_compressed_image_t baseCompressed{baseImg->data, baseImg->data_sz, baseImg->capacity,
+                                           UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED,
+                                           UHDR_CR_UNSPECIFIED};
+    uhdr_compressed_image_t gainmapCompressed{gainMapImg->data, gainMapImg->data_sz,
+                                              gainMapImg->capacity, UHDR_CG_UNSPECIFIED,
+                                              UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
+    uhdr_gainmap_metadata_t metadataCopy = *gainmapMetadata;
+
+    uhdr_codec_private_t* enc = uhdr_create_encoder();
+    ASSERT_NE(enc, nullptr);
+    uhdr_error_info_t status = uhdr_enc_set_compressed_image(enc, &baseCompressed, UHDR_BASE_IMG);
+    ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+    status = uhdr_enc_set_gainmap_image(enc, &gainmapCompressed, &metadataCopy);
+    ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+    status = uhdr_encode(enc);
+    ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+    uhdr_compressed_image_t* reencoded = uhdr_get_encoded_stream(enc);
+    ASSERT_NE(reencoded, nullptr);
+
+    uhdr_codec_private_t* dec2 = uhdr_create_decoder();
+    ASSERT_NE(dec2, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(dec2, reencoded).error_code, UHDR_CODEC_OK);
+    status = uhdr_decode(dec2);
+    ASSERT_EQ(status.error_code, UHDR_CODEC_OK) << status.detail;
+    const uhdr_gainmap_metadata_t* reencodedMetadata = uhdr_dec_get_gainmap_metadata(dec2);
+    ASSERT_NE(reencodedMetadata, nullptr);
+    EXPECT_FLOAT_EQ(reencodedMetadata->hdr_capacity_max, headroom);
+    EXPECT_TRUE(reencodedMetadata->use_base_cg);
+    uhdr_release_decoder(dec2);
+    uhdr_release_encoder(enc);
 
     uhdr_release_decoder(dec);
   }
@@ -3265,6 +3399,44 @@ TEST(JpegRTest, ProfileGainMapFuncs) {
 #ifdef UHDR_ENABLE_GLES
   glCtxt.delete_opengl_ctxt();
 #endif
+}
+
+TEST(JpegRTest, CopyJpegWithoutExifValidatesInputsAndStripsSegment) {
+  std::vector<uint8_t> src_bytes = {
+      0xff, 0xd8,              // SOI
+      0xff, 0xe1, 0x00, 0x08,  // APP1 marker + length (2 + 6 bytes payload)
+      'E',  'x',  'i',  'f',  '\0', '\0', 0xff, 0xd9,  // EOI
+  };
+  uhdr_compressed_image_t src{};
+  src.data = src_bytes.data();
+  src.data_sz = src_bytes.size();
+  src.capacity = src_bytes.size();
+  src.cg = UHDR_CG_BT_709;
+  src.ct = UHDR_CT_SRGB;
+  src.range = UHDR_CR_FULL_RANGE;
+
+  uhdr_compressed_image_t dst{};
+  EXPECT_EQ(copyJpegWithoutExif(nullptr, &src, 6, 6).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(copyJpegWithoutExif(&dst, nullptr, 6, 6).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+
+  uhdr_compressed_image_t null_data_src = src;
+  null_data_src.data = nullptr;
+  EXPECT_EQ(copyJpegWithoutExif(&dst, &null_data_src, 6, 6).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(copyJpegWithoutExif(&dst, &src, 3, 6).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(copyJpegWithoutExif(&dst, &src, src_bytes.size() + 1, 0).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+  EXPECT_EQ(copyJpegWithoutExif(&dst, &src, 6, src_bytes.size()).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+
+  ASSERT_EQ(copyJpegWithoutExif(&dst, &src, 6, 6).error_code, UHDR_CODEC_OK);
+  std::unique_ptr<uint8_t[]> owned_dst(static_cast<uint8_t*>(dst.data));
+  const std::vector<uint8_t> expected = {0xff, 0xd8, 0xff, 0xd9};
+  ASSERT_EQ(dst.data_sz, expected.size());
+  EXPECT_EQ(std::memcmp(dst.data, expected.data(), expected.size()), 0);
 }
 
 }  // namespace ultrahdr

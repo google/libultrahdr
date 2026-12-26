@@ -725,6 +725,67 @@ TEST_F(GainMapMathTest, CopyRawImagePreservesOddYuv420ChromaGeometry) {
   uhdr_raw_image_t malformed = source;
   malformed.stride[UHDR_PLANE_U] = 1;
   EXPECT_EQ(copy_raw_image(&malformed, copy.get()).error_code, UHDR_CODEC_INVALID_PARAM);
+
+  uhdr_raw_image_t malformed_dst_u = *copy;
+  malformed_dst_u.stride[UHDR_PLANE_U] = 1;
+  EXPECT_EQ(copy_raw_image(&source, &malformed_dst_u).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+
+  uhdr_raw_image_t malformed_dst_v = *copy;
+  malformed_dst_v.stride[UHDR_PLANE_V] = 1;
+  EXPECT_EQ(copy_raw_image(&source, &malformed_dst_v).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+}
+
+TEST_F(GainMapMathTest, CopyRawImageRgba8888ToYCbCr400CopiesRedChannel) {
+  constexpr unsigned width = 3;
+  constexpr unsigned height = 2;
+  constexpr unsigned src_stride = 4;
+  constexpr unsigned dst_stride = 5;
+
+  std::vector<uint8_t> src_buf(static_cast<size_t>(src_stride) * height * 4,
+                               0xaa);
+  for (unsigned y = 0; y < height; ++y) {
+    for (unsigned x = 0; x < width; ++x) {
+      const size_t idx = (static_cast<size_t>(y) * src_stride + x) * 4;
+      src_buf[idx + 0] = static_cast<uint8_t>(20 + y * 30 + x * 5);  // R
+      src_buf[idx + 1] = static_cast<uint8_t>(100 + x);              // G
+      src_buf[idx + 2] = static_cast<uint8_t>(150 + y);              // B
+      src_buf[idx + 3] = 255;                                        // A
+    }
+  }
+
+  uhdr_raw_image_t src{};
+  src.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+  src.cg = UHDR_CG_BT_709;
+  src.ct = UHDR_CT_SRGB;
+  src.range = UHDR_CR_FULL_RANGE;
+  src.w = width;
+  src.h = height;
+  src.planes[UHDR_PLANE_PACKED] = src_buf.data();
+  src.stride[UHDR_PLANE_PACKED] = src_stride;
+
+  std::vector<uint8_t> dst_buf(static_cast<size_t>(dst_stride) * height, 0x55);
+  uhdr_raw_image_t dst{};
+  dst.fmt = UHDR_IMG_FMT_8bppYCbCr400;
+  dst.cg = UHDR_CG_BT_709;
+  dst.ct = UHDR_CT_SRGB;
+  dst.range = UHDR_CR_FULL_RANGE;
+  dst.w = width;
+  dst.h = height;
+  dst.planes[UHDR_PLANE_Y] = dst_buf.data();
+  dst.stride[UHDR_PLANE_Y] = dst_stride;
+
+  ASSERT_EQ(copy_raw_image(&src, &dst).error_code, UHDR_CODEC_OK);
+  for (unsigned y = 0; y < height; ++y) {
+    for (unsigned x = 0; x < width; ++x) {
+      const uint8_t expected = static_cast<uint8_t>(20 + y * 30 + x * 5);
+      EXPECT_EQ(dst_buf[static_cast<size_t>(y) * dst_stride + x], expected);
+    }
+    for (unsigned x = width; x < dst_stride; ++x) {
+      EXPECT_EQ(dst_buf[static_cast<size_t>(y) * dst_stride + x], 0x55);
+    }
+  }
 }
 
 TEST_F(GainMapMathTest, CopyRawImagePreservesOddP010ChromaGeometry) {
@@ -1584,7 +1645,6 @@ TEST_F(GainMapMathTest, ColorConversionLookup) {
 TEST_F(GainMapMathTest, EncodeGain) {
   float min_boost = log2(1.0f / 4.0f);
   float max_boost = log2(4.0f);
-  float gamma = 1.0f;
 
   EXPECT_EQ(affineMapGain(computeGain(0.0f, 1.0f), min_boost, max_boost, 1.0f), 255);
   EXPECT_EQ(affineMapGain(computeGain(1.0f, 0.0f), min_boost, max_boost, 1.0f), 0);

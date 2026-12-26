@@ -427,4 +427,70 @@ TEST_F(JpegDecoderHelperTest, jpegrRecombinationPreservesExactPrimaryJpegBytes) 
   }
 }
 
+TEST_F(JpegDecoderHelperTest,
+       parseImageFailsWhenExifOffsetCannotBeLocatedInSource) {
+  const std::vector<uint8_t> source(
+      mYuvIccImage.buffer.get(), mYuvIccImage.buffer.get() + mYuvIccImage.size);
+  ASSERT_GE(source.size(), 2u);
+  ASSERT_EQ(source[0], 0xff);
+  ASSERT_EQ(source[1], 0xd8);
+
+  // Inject a non-marker byte after SOI: libjpeg skips extraneous bytes with a
+  // warning and still extracts APP1 EXIF, while strict source-offset scanning
+  // rejects the non-0xFF marker prefix.
+  std::vector<uint8_t> malformed;
+  malformed.reserve(source.size() + 1);
+  malformed.push_back(source[0]);
+  malformed.push_back(source[1]);
+  malformed.push_back(0x00);
+  malformed.insert(malformed.end(), source.begin() + 2, source.end());
+
+  JpegDecoderHelper decoder;
+  EXPECT_EQ(decoder.parseImage(malformed.data(), malformed.size()).error_code,
+            UHDR_CODEC_ERROR);
+}
+
+TEST_F(JpegDecoderHelperTest,
+       findMarkerPayloadOffsetRejectsInvalidInputsAndLocatesPayload) {
+  const std::vector<uint8_t> source(
+      mYuvIccImage.buffer.get(), mYuvIccImage.buffer.get() + mYuvIccImage.size);
+  static constexpr uint8_t kExifId[] = {'E', 'x', 'i', 'f', '\0', '\0'};
+  const JpegSegment source_exif =
+      findJpegSegment(source, 0xe1, kExifId, sizeof(kExifId));
+  ASSERT_TRUE(source_exif.found);
+  const std::vector<uint8_t> payload(
+      source.begin() + source_exif.payload_offset,
+      source.begin() + source_exif.end);
+
+  EXPECT_EQ(findMarkerPayloadOffset(nullptr, source.size(), 0xe1,
+                                    payload.data(), payload.size()),
+            -1);
+  EXPECT_EQ(findMarkerPayloadOffset(source.data(), source.size(), 0xe1, nullptr,
+                                    payload.size()),
+            -1);
+  EXPECT_EQ(findMarkerPayloadOffset(source.data(), 1, 0xe1, payload.data(),
+                                    payload.size()),
+            -1);
+
+  const uint8_t bad_soi_first[] = {0x00, 0xd8, 0xff, 0xd9};
+  EXPECT_EQ(findMarkerPayloadOffset(bad_soi_first, sizeof(bad_soi_first), 0xe1,
+                                    payload.data(), payload.size()),
+            -1);
+
+  const uint8_t bad_soi_second[] = {0xff, 0x00, 0xff, 0xd9};
+  EXPECT_EQ(findMarkerPayloadOffset(bad_soi_second, sizeof(bad_soi_second),
+                                    0xe1, payload.data(), payload.size()),
+            -1);
+
+  EXPECT_EQ(findMarkerPayloadOffset(source.data(), source.size(), 0xe1,
+                                    payload.data(), payload.size()),
+            static_cast<long>(source_exif.payload_offset));
+
+  const uint8_t no_match_stream[] = {0xff, 0xd8, 0xff, 0xe1,
+                                     0x00, 0x04, 'a',  'b'};
+  EXPECT_EQ(findMarkerPayloadOffset(no_match_stream, sizeof(no_match_stream),
+                                    0xe2, payload.data(), payload.size()),
+            -1);
+}
+
 }  // namespace ultrahdr

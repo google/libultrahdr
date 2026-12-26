@@ -643,4 +643,52 @@ TEST(EditorHelperInvalidArgsTest, ResizeImageRejectsInvalidPlanesStridesAndExtre
   EXPECT_EQ(zero_align_img.stride[UHDR_PLANE_Y], 4u);
 }
 
+TEST(EditorHelperInvalidArgsTest,
+     ResizeImageIntoValidatesDestinationAndResizes) {
+  std::vector<uint8_t> src_buf(4 * 4, 64);
+  uhdr_raw_image_t src{};
+  src.fmt = UHDR_IMG_FMT_8bppYCbCr400;
+  src.w = 4;
+  src.h = 4;
+  src.planes[UHDR_PLANE_Y] = src_buf.data();
+  src.stride[UHDR_PLANE_Y] = 4;
+
+  std::vector<uint8_t> dst_buf(8 * 8, 0);
+  uhdr_raw_image_t dst{};
+  dst.fmt = UHDR_IMG_FMT_8bppYCbCr400;
+  dst.w = 8;
+  dst.h = 8;
+  dst.planes[UHDR_PLANE_Y] = dst_buf.data();
+  dst.stride[UHDR_PLANE_Y] = 8;
+
+  EXPECT_FALSE(resize_image_into(nullptr, &dst));
+  EXPECT_FALSE(resize_image_into(&src, nullptr));
+  EXPECT_FALSE(resize_image_into(&src, &src));
+
+  uhdr_raw_image_t bad_dst = dst;
+  bad_dst.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+  EXPECT_FALSE(resize_image_into(&src, &bad_dst));
+
+  bad_dst = dst;
+  bad_dst.w = 0;
+  EXPECT_FALSE(resize_image_into(&src, &bad_dst));
+
+  bad_dst = dst;
+  bad_dst.planes[UHDR_PLANE_Y] = nullptr;
+  EXPECT_FALSE(resize_image_into(&src, &bad_dst));
+
+  bad_dst = dst;
+  bad_dst.stride[UHDR_PLANE_Y] = 7;
+  EXPECT_FALSE(resize_image_into(&src, &bad_dst));
+
+  uhdr_raw_image_t unsupported_src = src;
+  unsupported_src.fmt = UHDR_IMG_FMT_12bppYCbCr420;
+  uhdr_raw_image_t unsupported_dst = dst;
+  unsupported_dst.fmt = UHDR_IMG_FMT_12bppYCbCr420;
+  EXPECT_FALSE(resize_image_into(&unsupported_src, &unsupported_dst));
+
+  EXPECT_TRUE(resize_image_into(&src, &dst));
+  EXPECT_EQ(dst_buf[0], 64);
+}
+
 }  // namespace ultrahdr

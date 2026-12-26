@@ -97,11 +97,13 @@ class GainMapBilinearSampler {
         : mSampler(sampler), mY0(y0), mY1(y1), mFy(fy) {}
 
     Color sample(size_t x) const {
+      const size_t max_x = static_cast<size_t>(mSampler->mMap->w - 1);
       const float map_x =
           fminf(fmaxf((static_cast<float>(x) + 0.5f) * mSampler->mScaleX - 0.5f, 0.0f),
-                static_cast<float>(mSampler->mMap->w - 1));
-      const size_t x0 = static_cast<size_t>(map_x);  // Clamped nonnegative, so truncation floors.
-      const size_t x1 = (std::min)(x0 + 1, static_cast<size_t>(mSampler->mMap->w - 1));
+                static_cast<float>(max_x));
+      // Clamp to max_x in case static_cast<float>(max_x) rounds up above 2^24.
+      const size_t x0 = (std::min)(static_cast<size_t>(map_x), max_x);
+      const size_t x1 = (std::min)(x0 + 1, max_x);
       const float fx = map_x - static_cast<float>(x0);
       auto sample_channel = [&](size_t channel) {
         const size_t pixel00 = x0 + mY0 * mSampler->mStride;
@@ -128,10 +130,12 @@ class GainMapBilinearSampler {
   };
 
   Row row(size_t y) const {
+    const size_t max_y = static_cast<size_t>(mMap->h - 1);
     const float map_y = fminf(fmaxf((static_cast<float>(y) + 0.5f) * mScaleY - 0.5f, 0.0f),
-                              static_cast<float>(mMap->h - 1));
-    const size_t y0 = static_cast<size_t>(map_y);  // Clamped nonnegative, so truncation floors.
-    const size_t y1 = (std::min)(y0 + 1, static_cast<size_t>(mMap->h - 1));
+                              static_cast<float>(max_y));
+    // Clamp to max_y in case static_cast<float>(max_y) rounds up above 2^24.
+    const size_t y0 = (std::min)(static_cast<size_t>(map_y), max_y);
+    const size_t y1 = (std::min)(y0 + 1, max_y);
     return Row(this, y0, y1, map_y - static_cast<float>(y0));
   }
 
@@ -210,9 +214,8 @@ void JobQueue::reset() {
  */
 class AlogMessageWriter : public MessageWriter {
  public:
-  void WriteMessage(const Message& message) override {
-    std::string log = GetFormattedMessage(message);
-    ALOGD("%s", log.c_str());
+  void WriteMessage([[maybe_unused]] const Message& message) override {
+    ALOGD("%s", GetFormattedMessage(message).c_str());
   }
 };
 
@@ -247,13 +250,20 @@ UltraHdr::UltraHdr(void* uhdrGLESCtxt, int mapDimensionScaleFactor, int mapCompr
  *                 (4 bytes offset to FF sign, the byte after FF E1 XX XX <this byte>).
  * @param exif_size exif size without the initial 4 bytes, aligned with jpegdecoder.getEXIFSize().
  */
-static bool copyJpegWithoutExif(uhdr_compressed_image_t* pDest, uhdr_compressed_image_t* pSource,
-                                size_t exif_pos, size_t exif_size) {
+uhdr_error_info_t copyJpegWithoutExif(uhdr_compressed_image_t* pDest,
+                                      uhdr_compressed_image_t* pSource,
+                                      size_t exif_pos, size_t exif_size) {
   const size_t exif_offset = 4;  // exif_pos has 4 bytes offset to the FF sign
-  if (pDest == nullptr || pSource == nullptr || pSource->data == nullptr || exif_pos < exif_offset ||
-      exif_pos > pSource->data_sz || exif_size > pSource->data_sz - exif_pos ||
+  if (pDest == nullptr || pSource == nullptr || pSource->data == nullptr ||
+      exif_pos < exif_offset || exif_pos > pSource->data_sz ||
+      exif_size > pSource->data_sz - exif_pos ||
       exif_offset > pSource->data_sz - exif_size) {
-    return false;
+    uhdr_error_info_t status;
+    status.error_code = UHDR_CODEC_INVALID_PARAM;
+    status.has_detail = 1;
+    snprintf(status.detail, sizeof status.detail,
+             "invalid EXIF position or size in compressed base image");
+    return status;
   }
   pDest->data_sz = pSource->data_sz - exif_size - exif_offset;
   pDest->data = new uint8_t[pDest->data_sz];
@@ -264,7 +274,7 @@ static bool copyJpegWithoutExif(uhdr_compressed_image_t* pDest, uhdr_compressed_
   memcpy(pDest->data, pSource->data, exif_pos - exif_offset);
   memcpy((uint8_t*)pDest->data + exif_pos - exif_offset,
          (uint8_t*)pSource->data + exif_pos + exif_size, pSource->data_sz - exif_pos - exif_size);
-  return true;
+  return g_no_error;
 }
 
 /* Encode API-0 */
@@ -1301,15 +1311,9 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
                "contains exif, unsure which one to use");
       return status;
     }
-    if (!copyJpegWithoutExif(&new_jpg_image, sdr_intent_compressed, decoder.getEXIFPos(),
-                             decoder.getEXIFSize())) {
-      uhdr_error_info_t status;
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "invalid EXIF position or size in compressed base image");
-      return status;
-    }
+    UHDR_ERR_CHECK(copyJpegWithoutExif(&new_jpg_image, sdr_intent_compressed,
+                                       decoder.getEXIFPos(),
+                                       decoder.getEXIFSize()));
     dest_data.reset(reinterpret_cast<uint8_t*>(new_jpg_image.data));
     exif_from_jpg.data = decoder.getEXIFPtr();
     exif_from_jpg.data_sz = decoder.getEXIFSize();
