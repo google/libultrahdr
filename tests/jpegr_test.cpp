@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include "ultrahdr_api.h"
 
 #include "ultrahdr/gainmapmath.h"
@@ -2251,6 +2252,58 @@ TEST(JpegRTest, writeXmpThenRead) {
   EXPECT_FLOAT_EQ(metadata_expected.hdr_capacity_min, metadata_read.hdr_capacity_min);
   EXPECT_FLOAT_EQ(metadata_expected.hdr_capacity_max, metadata_read.hdr_capacity_max);
   EXPECT_TRUE(metadata_read.use_base_cg);
+}
+
+// Numbers as an application may set them up for its user: 1.234,5
+class CommaNumbers : public std::numpunct<char> {
+ protected:
+  char do_decimal_point() const override { return ','; }
+  char do_thousands_sep() const override { return '.'; }
+  std::string do_grouping() const override { return "\3"; }
+};
+
+TEST(JpegRTest, xmpIgnoresGlobalLocale) {
+  uhdr_gainmap_metadata_ext_t metadata_expected("1.0");
+  std::fill_n(metadata_expected.max_content_boost, 3, 1.25f);
+  std::fill_n(metadata_expected.min_content_boost, 3, 0.75f);
+  std::fill_n(metadata_expected.gamma, 3, 1.5f);
+  std::fill_n(metadata_expected.offset_sdr, 3, 0.015625f);
+  std::fill_n(metadata_expected.offset_hdr, 3, 0.03125f);
+  metadata_expected.hdr_capacity_min = 1.0f;
+  metadata_expected.hdr_capacity_max = 1.25f;
+  metadata_expected.use_base_cg = true;
+
+  const size_t secondary_image_size = 1234567;
+  const std::string primary = generateXmpForPrimaryImage(secondary_image_size, metadata_expected);
+  const std::string secondary = generateXmpForSecondaryImage(metadata_expected);
+  EXPECT_NE(primary.find("\"1234567\""), std::string::npos);
+
+  const std::string nameSpace = "http://ns.adobe.com/xap/1.0/";
+  std::vector<uint8_t> xmpData(nameSpace.begin(), nameSpace.end());
+  xmpData.push_back(0);
+  xmpData.insert(xmpData.end(), secondary.begin(), secondary.end());
+
+  const std::locale previous =
+      std::locale::global(std::locale(std::locale::classic(), new CommaNumbers));
+  const std::string primary_comma =
+      generateXmpForPrimaryImage(secondary_image_size, metadata_expected);
+  const std::string secondary_comma = generateXmpForSecondaryImage(metadata_expected);
+  uhdr_gainmap_metadata_ext_t metadata_read;
+  const uhdr_error_info_t status =
+      getMetadataFromXMP(xmpData.data(), xmpData.size(), /*exif_data=*/nullptr,
+                         /*exif_size=*/0, &metadata_read);
+  std::locale::global(previous);
+
+  EXPECT_EQ(primary, primary_comma);
+  EXPECT_EQ(secondary, secondary_comma);
+  ASSERT_EQ(status.error_code, UHDR_CODEC_OK);
+  EXPECT_FLOAT_EQ(metadata_expected.max_content_boost[0], metadata_read.max_content_boost[0]);
+  EXPECT_FLOAT_EQ(metadata_expected.min_content_boost[0], metadata_read.min_content_boost[0]);
+  EXPECT_FLOAT_EQ(metadata_expected.gamma[0], metadata_read.gamma[0]);
+  EXPECT_FLOAT_EQ(metadata_expected.offset_sdr[0], metadata_read.offset_sdr[0]);
+  EXPECT_FLOAT_EQ(metadata_expected.offset_hdr[0], metadata_read.offset_hdr[0]);
+  EXPECT_FLOAT_EQ(metadata_expected.hdr_capacity_min, metadata_read.hdr_capacity_min);
+  EXPECT_FLOAT_EQ(metadata_expected.hdr_capacity_max, metadata_read.hdr_capacity_max);
 }
 
 // Apple XMP without HDRGainMapHeadroom, so that the headroom is read from EXIF.

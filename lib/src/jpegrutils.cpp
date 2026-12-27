@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <locale>
 
 #include "ultrahdr/ultrahdrcommon.h"
 #include "ultrahdr/jpegr.h"
@@ -36,6 +37,22 @@ namespace ultrahdr {
 static inline string Name(const string& prefix, const string& suffix) {
   std::stringstream ss;
   ss << prefix << ":" << suffix;
+  return ss.str();
+}
+
+// XMP numbers always use '.' as decimal point, whatever global locale the application has set.
+static bool parseFloat(const string& number, float* value) {
+  stringstream ss(number);
+  ss.imbue(std::locale::classic());
+  return static_cast<bool>(ss >> *value);
+}
+
+// Numbers are passed to XmlWriter as text, because it formats them with the global locale.
+template <class T>
+static string formatNumber(const T& value) {
+  stringstream ss;
+  ss.imbue(std::locale::classic());
+  ss << value;
   return ss.str();
 }
 
@@ -255,9 +272,8 @@ class XMPXmlHandler : public XmlHandler {
   bool getMaxContentBoost(float* max_content_boost, bool* present) {
     if (state == Done) {
       *present = maxContentBoostFound;
-      stringstream ss(maxContentBoostStr);
       float val;
-      if (ss >> val) {
+      if (parseFloat(maxContentBoostStr, &val)) {
         *max_content_boost = exp2(val);
         return true;
       } else {
@@ -271,9 +287,8 @@ class XMPXmlHandler : public XmlHandler {
   bool getMinContentBoost(float* min_content_boost, bool* present) {
     if (state == Done) {
       *present = minContentBoostFound;
-      stringstream ss(minContentBoostStr);
       float val;
-      if (ss >> val) {
+      if (parseFloat(minContentBoostStr, &val)) {
         *min_content_boost = exp2(val);
         return true;
       } else {
@@ -287,9 +302,8 @@ class XMPXmlHandler : public XmlHandler {
   bool getGamma(float* gamma, bool* present) {
     if (state == Done) {
       *present = gammaFound;
-      stringstream ss(gammaStr);
       float val;
-      if (ss >> val) {
+      if (parseFloat(gammaStr, &val)) {
         *gamma = val;
         return true;
       } else {
@@ -303,9 +317,8 @@ class XMPXmlHandler : public XmlHandler {
   bool getOffsetSdr(float* offset_sdr, bool* present) {
     if (state == Done) {
       *present = offsetSdrFound;
-      stringstream ss(offsetSdrStr);
       float val;
-      if (ss >> val) {
+      if (parseFloat(offsetSdrStr, &val)) {
         *offset_sdr = val;
         return true;
       } else {
@@ -319,9 +332,8 @@ class XMPXmlHandler : public XmlHandler {
   bool getOffsetHdr(float* offset_hdr, bool* present) {
     if (state == Done) {
       *present = offsetHdrFound;
-      stringstream ss(offsetHdrStr);
       float val;
-      if (ss >> val) {
+      if (parseFloat(offsetHdrStr, &val)) {
         *offset_hdr = val;
         return true;
       } else {
@@ -335,9 +347,8 @@ class XMPXmlHandler : public XmlHandler {
   bool getHdrCapacityMin(float* hdr_capacity_min, bool* present) {
     if (state == Done) {
       *present = hdrCapacityMinFound;
-      stringstream ss(hdrCapacityMinStr);
       float val;
-      if (ss >> val) {
+      if (parseFloat(hdrCapacityMinStr, &val)) {
         *hdr_capacity_min = exp2(val);
         return true;
       } else {
@@ -351,9 +362,8 @@ class XMPXmlHandler : public XmlHandler {
   bool getHdrCapacityMax(float* hdr_capacity_max, bool* present) {
     if (state == Done) {
       *present = hdrCapacityMaxFound;
-      stringstream ss(hdrCapacityMaxStr);
       float val;
-      if (ss >> val) {
+      if (parseFloat(hdrCapacityMaxStr, &val)) {
         *hdr_capacity_max = exp2(val);
         return true;
       } else {
@@ -921,7 +931,7 @@ string generateXmpForPrimaryImage(size_t secondary_image_length,
   writer.StartWritingElement(kConItem);
   writer.WriteAttributeNameAndValue(kItemSemantic, kSemanticGainMap);
   writer.WriteAttributeNameAndValue(kItemMime, kMimeImageJpeg);
-  writer.WriteAttributeNameAndValue(kItemLength, secondary_image_length);
+  writer.WriteAttributeNameAndValue(kItemLength, formatNumber(secondary_image_length));
 
   writer.FinishWriting();
 
@@ -942,13 +952,17 @@ string generateXmpForSecondaryImage(uhdr_gainmap_metadata_ext_t& metadata) {
   writer.WriteAttributeNameAndValue("rdf:about", "");
   writer.WriteXmlns(kGainMapPrefix, kGainMapUri);
   writer.WriteAttributeNameAndValue(kMapVersion, metadata.version);
-  writer.WriteAttributeNameAndValue(kMapGainMapMin, log2(metadata.min_content_boost[0]));
-  writer.WriteAttributeNameAndValue(kMapGainMapMax, log2(metadata.max_content_boost[0]));
-  writer.WriteAttributeNameAndValue(kMapGamma, metadata.gamma[0]);
-  writer.WriteAttributeNameAndValue(kMapOffsetSdr, metadata.offset_sdr[0]);
-  writer.WriteAttributeNameAndValue(kMapOffsetHdr, metadata.offset_hdr[0]);
-  writer.WriteAttributeNameAndValue(kMapHDRCapacityMin, log2(metadata.hdr_capacity_min));
-  writer.WriteAttributeNameAndValue(kMapHDRCapacityMax, log2(metadata.hdr_capacity_max));
+  writer.WriteAttributeNameAndValue(kMapGainMapMin,
+                                    formatNumber(log2(metadata.min_content_boost[0])));
+  writer.WriteAttributeNameAndValue(kMapGainMapMax,
+                                    formatNumber(log2(metadata.max_content_boost[0])));
+  writer.WriteAttributeNameAndValue(kMapGamma, formatNumber(metadata.gamma[0]));
+  writer.WriteAttributeNameAndValue(kMapOffsetSdr, formatNumber(metadata.offset_sdr[0]));
+  writer.WriteAttributeNameAndValue(kMapOffsetHdr, formatNumber(metadata.offset_hdr[0]));
+  writer.WriteAttributeNameAndValue(kMapHDRCapacityMin,
+                                    formatNumber(log2(metadata.hdr_capacity_min)));
+  writer.WriteAttributeNameAndValue(kMapHDRCapacityMax,
+                                    formatNumber(log2(metadata.hdr_capacity_max)));
   writer.WriteAttributeNameAndValue(kMapBaseRenditionIsHDR, "False");
   writer.FinishWriting();
 
