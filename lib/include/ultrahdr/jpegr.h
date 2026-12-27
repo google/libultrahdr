@@ -210,6 +210,12 @@ class JpegR : public UltraHdr {
                                 uhdr_raw_image_t* gainmap_img = nullptr,
                                 uhdr_gainmap_metadata_t* gainmap_metadata = nullptr);
 
+  // Only the C API decoder can offer private rasters prior to successful decode.
+  uhdr_error_info_t decodeWithBuffers(uhdr_compressed_image_t* input, uhdr_raw_image_t* dest,
+                                      float boost, uhdr_color_transfer_t ct, uhdr_img_fmt_t fmt,
+                                      uhdr_raw_image_t* map, uhdr_gainmap_metadata_t* metadata,
+                                      bool private_buffers);
+
   /*!\brief This function parses the bitstream and returns information that is useful for actual
    * decoding. This does not decode the image. That is handled by decodeJPEGR
    *

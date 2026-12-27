@@ -49,16 +49,21 @@ class JpegDecoderHelper {
   ~JpegDecoderHelper() = default;
 
   /*!\brief This function decodes the bitstream that is passed to it to the desired format and
-   * stores the results internally. The result is accessible via getter functions.
+   * exposes the result through the getters. By default the helper owns the output storage.
    *
    * \param[in]  image    pointer to compressed image
    * \param[in]  length   length of compressed image
    * \param[in]  mode     output decode format
+   * \param[out] rgba     optional private, tightly packed RGBA destination. If used, its pixels
+   *                      must remain valid through the last use of the decoded image. The helper
+   *                      falls back to internal storage for incompatible layouts. Discard any
+   *                      partially written pixels on failure.
    *
    * \return uhdr_error_info_t #UHDR_CODEC_OK if operation succeeds, uhdr_codec_err_t otherwise.
    */
   uhdr_error_info_t decompressImage(const void* image, size_t length,
-                                    decode_mode_t mode = DECODE_TO_YCBCR_CS);
+                                    decode_mode_t mode = DECODE_TO_YCBCR_CS,
+                                    uhdr_raw_image_t* rgba = nullptr);
 
   /*!\brief This function parses the bitstream that is passed to it and makes image information
    * available to the client via getter() functions. It does not decompress the image. That is done
@@ -82,12 +87,14 @@ class JpegDecoderHelper {
   /*!\brief returns pointer to decompressed image
    * \deprecated This function is deprecated instead use getDecompressedImage().
    */
-  void* getDecompressedImagePtr() { return mResultBuffer.data(); }
+  void* getDecompressedImagePtr() { return mRgba ? mRgba : mResultBuffer.data(); }
 
   /*!\brief returns size of decompressed image
    * \deprecated This function is deprecated instead use getDecompressedImage().
    */
-  size_t getDecompressedImageSize() { return mResultBuffer.size(); }
+  size_t getDecompressedImageSize() {
+    return mRgba ? size_t{mPlaneHStride[0]} * mPlaneVStride[0] * 4 : mResultBuffer.size();
+  }
 
   /*! Below public methods are only effective if a call to parseImage() or decompressImage() is made
    * and it returned true. */
@@ -135,12 +142,14 @@ class JpegDecoderHelper {
   // max number of components supported
   static constexpr int kMaxNumComponents = 3;
 
-  uhdr_error_info_t decode(const void* image, size_t length, decode_mode_t mode);
+  uhdr_error_info_t decode(const void* image, size_t length, decode_mode_t mode,
+                           uhdr_raw_image_t* rgba);
   uhdr_error_info_t decode(jpeg_decompress_struct* cinfo, uint8_t* dest);
   uhdr_error_info_t decodeToCSYCbCr(jpeg_decompress_struct* cinfo, uint8_t* dest);
   uhdr_error_info_t decodeToCSRGB(jpeg_decompress_struct* cinfo, uint8_t* dest);
 
   // temporary storage
+  uint8_t* mRgba = nullptr;  // Borrowed from the decoder when the layout matches.
   std::unique_ptr<uint8_t[]> mPlanesMCURow[kMaxNumComponents];
 
   std::vector<JOCTET> mResultBuffer;       // buffer to store decoded data

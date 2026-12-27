@@ -1608,6 +1608,21 @@ uhdr_error_info_t JpegR::decodeJPEGR(uhdr_compressed_image_t* uhdr_compressed_im
                                      uhdr_color_transfer_t output_ct, uhdr_img_fmt_t output_format,
                                      uhdr_raw_image_t* gainmap_img,
                                      uhdr_gainmap_metadata_t* gainmap_metadata) {
+  return decodeWithBuffers(uhdr_compressed_img, dest, max_display_boost, output_ct, output_format,
+                           gainmap_img, gainmap_metadata, false);
+}
+
+uhdr_error_info_t JpegR::decodeWithBuffers(
+    uhdr_compressed_image_t* uhdr_compressed_img, uhdr_raw_image_t* dest, float max_display_boost,
+    uhdr_color_transfer_t output_ct, uhdr_img_fmt_t output_format, uhdr_raw_image_t* gainmap_img,
+    uhdr_gainmap_metadata_t* gainmap_metadata, bool private_buffers) {
+  auto publish = [](uhdr_raw_image_t* src, uhdr_raw_image_t* dst) {
+    if (src->planes[0] != dst->planes[0]) return copy_raw_image(src, dst);
+    dst->cg = src->cg;
+    dst->ct = src->ct;
+    dst->range = src->range;
+    return g_no_error;
+  };
   uhdr_compressed_image_t primary_jpeg_image, gainmap_jpeg_image;
   UHDR_ERR_CHECK(
       extractPrimaryImageAndGainMap(uhdr_compressed_img, &primary_jpeg_image, &gainmap_jpeg_image))
@@ -1615,16 +1630,18 @@ uhdr_error_info_t JpegR::decodeJPEGR(uhdr_compressed_image_t* uhdr_compressed_im
   JpegDecoderHelper jpeg_dec_obj_sdr;
   UHDR_ERR_CHECK(jpeg_dec_obj_sdr.decompressImage(
       primary_jpeg_image.data, primary_jpeg_image.data_sz,
-      (output_ct == UHDR_CT_SRGB) ? DECODE_TO_RGB_CS : DECODE_TO_YCBCR_CS));
+      (output_ct == UHDR_CT_SRGB) ? DECODE_TO_RGB_CS : DECODE_TO_YCBCR_CS,
+      private_buffers && output_ct == UHDR_CT_SRGB ? dest : nullptr));
 
   JpegDecoderHelper jpeg_dec_obj_gm;
   uhdr_raw_image_t gainmap;
   if (gainmap_img != nullptr || output_ct != UHDR_CT_SRGB) {
     UHDR_ERR_CHECK(jpeg_dec_obj_gm.decompressImage(gainmap_jpeg_image.data,
-                                                   gainmap_jpeg_image.data_sz, DECODE_STREAM));
+                                                   gainmap_jpeg_image.data_sz, DECODE_STREAM,
+                                                   private_buffers ? gainmap_img : nullptr));
     gainmap = jpeg_dec_obj_gm.getDecompressedImage();
     if (gainmap_img != nullptr) {
-      UHDR_ERR_CHECK(copy_raw_image(&gainmap, gainmap_img));
+      UHDR_ERR_CHECK(publish(&gainmap, gainmap_img));
     }
     gainmap.cg =
         IccHelper::readIccColorGamut(jpeg_dec_obj_gm.getICCPtr(), jpeg_dec_obj_gm.getICCSize());
@@ -1657,7 +1674,7 @@ uhdr_error_info_t JpegR::decodeJPEGR(uhdr_compressed_image_t* uhdr_compressed_im
   sdr_intent.cg =
       IccHelper::readIccColorGamut(jpeg_dec_obj_sdr.getICCPtr(), jpeg_dec_obj_sdr.getICCSize());
   if (output_ct == UHDR_CT_SRGB) {
-    UHDR_ERR_CHECK(copy_raw_image(&sdr_intent, dest));
+    UHDR_ERR_CHECK(publish(&sdr_intent, dest));
     return g_no_error;
   }
 

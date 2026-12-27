@@ -240,6 +240,33 @@ TEST_F(JpegDecoderHelperTest, decodeYuvImageToRgba) {
             UHDR_CG_UNSPECIFIED);
 }
 
+TEST_F(JpegDecoderHelperTest, reuseOnlyMatchingPrivateRgbaBuffer) {
+  JpegDecoderHelper decoder;
+  auto decode = [&](uhdr_raw_image_t* target) {
+    return decoder.decompressImage(mYuvImage.buffer.get(), mYuvImage.size, DECODE_TO_RGB_CS,
+                                   target).error_code;
+  };
+  ASSERT_EQ(decode(nullptr), UHDR_CODEC_OK);
+  auto target = decoder.getDecompressedImage();
+  if (target.fmt != UHDR_IMG_FMT_32bppRGBA8888) GTEST_SKIP();
+  const auto* pixels = static_cast<const uint8_t*>(target.planes[0]);
+  std::vector<uint8_t> reference(pixels, pixels + decoder.getDecompressedImageSize());
+  std::vector<uint8_t> storage(reference.size());
+  target.planes[0] = storage.data();
+  ASSERT_EQ(decode(&target), UHDR_CODEC_OK);
+  EXPECT_EQ(decoder.getDecompressedImage().planes[0], storage.data());
+  EXPECT_EQ(decoder.getDecompressedImageSize(), reference.size());
+  EXPECT_EQ(reference, storage);
+
+  std::fill(storage.begin(), storage.end(), 0);
+  target.stride[0]++;
+  ASSERT_EQ(decode(&target), UHDR_CODEC_OK);
+  EXPECT_NE(decoder.getDecompressedImage().planes[0], storage.data());
+  EXPECT_EQ(storage, std::vector<uint8_t>(reference.size()));
+  ASSERT_EQ(decode(nullptr), UHDR_CODEC_OK);
+  EXPECT_EQ(memcmp(decoder.getDecompressedImagePtr(), reference.data(), reference.size()), 0);
+}
+
 TEST_F(JpegDecoderHelperTest, decodeYuvIccImage) {
   JpegDecoderHelper decoder;
   EXPECT_EQ(decoder.decompressImage(mYuvIccImage.buffer.get(), mYuvIccImage.size).error_code,

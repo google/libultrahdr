@@ -206,7 +206,7 @@ static uhdr_img_fmt_t getOutputSamplingFormat(const j_decompress_ptr cinfo) {
 }
 
 uhdr_error_info_t JpegDecoderHelper::decompressImage(const void* image, size_t length,
-                                                     decode_mode_t mode) {
+                                                     decode_mode_t mode, uhdr_raw_image_t* rgba) {
   if (image == nullptr) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_INVALID_PARAM;
@@ -224,6 +224,7 @@ uhdr_error_info_t JpegDecoderHelper::decompressImage(const void* image, size_t l
 
   // reset context
   mResultBuffer.clear();
+  mRgba = nullptr;
   mXMPBuffer.clear();
   mEXIFBuffer.clear();
   mICCBuffer.clear();
@@ -239,10 +240,11 @@ uhdr_error_info_t JpegDecoderHelper::decompressImage(const void* image, size_t l
   }
   mExifPayLoadOffset = -1;
 
-  return decode(image, length, mode);
+  return decode(image, length, mode, rgba);
 }
 
-uhdr_error_info_t JpegDecoderHelper::decode(const void* image, size_t length, decode_mode_t mode) {
+uhdr_error_info_t JpegDecoderHelper::decode(const void* image, size_t length, decode_mode_t mode,
+                                            [[maybe_unused]] uhdr_raw_image_t* rgba) {
   jpeg_source_mgr_impl mgr(static_cast<const uint8_t*>(image), length);
   jpeg_decompress_struct cinfo;
   jpeg_error_mgr_impl myerr;
@@ -421,7 +423,13 @@ uhdr_error_info_t JpegDecoderHelper::decode(const void* image, size_t length, de
         mPlaneVStride[i] = 0;
       }
 #ifdef JCS_ALPHA_EXTENSIONS
-      mResultBuffer.resize((size_t)mPlaneHStride[0] * mPlaneVStride[0] * 4);
+      if (rgba && rgba->fmt == UHDR_IMG_FMT_32bppRGBA8888 && rgba->planes[0] &&
+          rgba->w == cinfo.image_width && rgba->h == cinfo.image_height &&
+          rgba->stride[0] == cinfo.image_width) {
+        mRgba = static_cast<uint8_t*>(rgba->planes[0]);
+      } else {
+        mResultBuffer.resize((size_t)mPlaneHStride[0] * mPlaneVStride[0] * 4);
+      }
       cinfo.out_color_space = JCS_EXT_RGBA;
 #else
       mResultBuffer.resize((size_t)mPlaneHStride[0] * mPlaneVStride[0] * 3);
@@ -449,7 +457,7 @@ uhdr_error_info_t JpegDecoderHelper::decode(const void* image, size_t length, de
     }
     cinfo.dct_method = JDCT_ISLOW;
     jpeg_start_decompress(&cinfo);
-    status = decode(&cinfo, static_cast<uint8_t*>(mResultBuffer.data()));
+    status = decode(&cinfo, mRgba ? mRgba : mResultBuffer.data());
     if (status.error_code != UHDR_CODEC_OK) {
       jpeg_destroy_decompress(&cinfo);
       return status;
@@ -597,7 +605,7 @@ uhdr_raw_image_t JpegDecoderHelper::getDecompressedImage() {
   img.range = UHDR_CR_FULL_RANGE;
   img.w = mPlaneWidth[0];
   img.h = mPlaneHeight[0];
-  uint8_t* data = mResultBuffer.data();
+  uint8_t* data = mRgba ? mRgba : mResultBuffer.data();
   for (int i = 0; i < 3; i++) {
     img.planes[i] = data;
     img.stride[i] = mPlaneHStride[i];
