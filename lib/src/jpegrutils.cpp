@@ -720,6 +720,7 @@ uhdr_error_info_t getMetadataFromXMP(uint8_t* xmp_data, size_t xmp_size, uint8_t
 
   string str(reinterpret_cast<const char*>(xmp_data), xmp_size);
   MessageHandler msg_handler;
+  msg_handler.SetMessageWriter(nullptr);
   unique_ptr<XmlRule> rule(new XmlElementRule);
   XmlReader reader(&handler, &msg_handler);
   reader.StartParse(std::move(rule));
