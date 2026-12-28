@@ -2399,9 +2399,9 @@ uhdr_error_info_t uhdr_decode(uhdr_codec_private_t* dec) {
 #endif
 
   status =
-      jpegr.decodeJPEGR(handle->m_uhdr_compressed_img.get(), handle->m_decoded_img_buffer.get(),
+      jpegr.decodeWithBuffers(handle->m_uhdr_compressed_img.get(), handle->m_decoded_img_buffer.get(),
                         handle->m_output_max_disp_boost, handle->m_output_ct, handle->m_output_fmt,
-                        handle->m_gainmap_img_buffer.get(), nullptr);
+                        handle->m_gainmap_img_buffer.get(), nullptr, true);
 
   if (status.error_code == UHDR_CODEC_OK && dec->m_effects.size() != 0) {
     status = ultrahdr::apply_effects(handle);
