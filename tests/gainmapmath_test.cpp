@@ -788,6 +788,55 @@ TEST_F(GainMapMathTest, CopyRawImageRgba8888ToYCbCr400CopiesRedChannel) {
   }
 }
 
+TEST_F(GainMapMathTest, CopyRawImageDropsAlphaWithPixelStrides) {
+  constexpr unsigned width = 3, height = 2, srcStride = 5, dstStride = 4;
+  std::vector<uint8_t> source(srcStride * height * 4, 0xaa);
+  std::vector<uint8_t> destination(dstStride * height * 3, 0x55);
+  for (unsigned y = 0; y < height; ++y) {
+    for (unsigned x = 0; x < width; ++x) {
+      for (unsigned c = 0; c < 4; ++c) {
+        source[(y * srcStride + x) * 4 + c] = static_cast<uint8_t>(y * 40 + x * 4 + c);
+      }
+    }
+  }
+  uhdr_raw_image_t src{};
+  src.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+  src.w = width;
+  src.h = height;
+  src.planes[UHDR_PLANE_PACKED] = source.data();
+  src.stride[UHDR_PLANE_PACKED] = srcStride;
+  uhdr_raw_image_t dst{};
+  dst.fmt = UHDR_IMG_FMT_24bppRGB888;
+  dst.w = width;
+  dst.h = height;
+  dst.planes[UHDR_PLANE_PACKED] = destination.data();
+  dst.stride[UHDR_PLANE_PACKED] = dstStride;
+  ASSERT_EQ(UHDR_CODEC_OK, copy_raw_image(&src, &dst).error_code);
+  for (unsigned y = 0; y < height; ++y) {
+    for (unsigned x = 0; x < width; ++x) {
+      for (unsigned c = 0; c < 3; ++c) {
+        EXPECT_EQ(source[(y * srcStride + x) * 4 + c], destination[(y * dstStride + x) * 3 + c]);
+      }
+    }
+    for (unsigned c = 0; c < 3; ++c) EXPECT_EQ(destination[(y * dstStride + width) * 3 + c], 0x55);
+  }
+  src.stride[UHDR_PLANE_PACKED] = width - 1;
+  EXPECT_EQ(UHDR_CODEC_INVALID_PARAM, copy_raw_image(&src, &dst).error_code);
+  src.stride[UHDR_PLANE_PACKED] = srcStride;
+  dst.stride[UHDR_PLANE_PACKED] = width - 1;
+  EXPECT_EQ(UHDR_CODEC_INVALID_PARAM, copy_raw_image(&src, &dst).error_code);
+  dst.stride[UHDR_PLANE_PACKED] = dstStride;
+  dst.planes[UHDR_PLANE_PACKED] = nullptr;
+  EXPECT_EQ(UHDR_CODEC_INVALID_PARAM, copy_raw_image(&src, &dst).error_code);
+  dst.planes[UHDR_PLANE_PACKED] = destination.data();
+  src.h = dst.h = (std::numeric_limits<unsigned>::max)();
+  src.stride[UHDR_PLANE_PACKED] = (std::numeric_limits<unsigned>::max)();
+  EXPECT_EQ(UHDR_CODEC_INVALID_PARAM, copy_raw_image(&src, &dst).error_code);
+  src.stride[UHDR_PLANE_PACKED] = srcStride;
+  dst.stride[UHDR_PLANE_PACKED] = (std::numeric_limits<unsigned>::max)();
+  EXPECT_EQ(UHDR_CODEC_INVALID_PARAM, copy_raw_image(&src, &dst).error_code);
+}
+
 TEST_F(GainMapMathTest, CopyRawImagePreservesOddP010ChromaGeometry) {
   constexpr unsigned width = 3;
   constexpr unsigned height = 3;
