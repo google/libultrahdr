@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "ultrahdr/gainmapmath.h"
 
@@ -1703,7 +1704,34 @@ uhdr_error_info_t copy_raw_image(uhdr_raw_image_t* src, uhdr_raw_image_t* dst) {
       return g_no_error;
     }
   } else {
-    if (src->fmt == UHDR_IMG_FMT_24bppRGB888 && dst->fmt == UHDR_IMG_FMT_32bppRGBA8888) {
+    if (src->fmt == UHDR_IMG_FMT_32bppRGBA8888 && dst->fmt == UHDR_IMG_FMT_24bppRGB888) {
+      const size_t max_size = (std::numeric_limits<size_t>::max)();
+      if (src->planes[UHDR_PLANE_PACKED] == nullptr || dst->planes[UHDR_PLANE_PACKED] == nullptr ||
+          src->stride[UHDR_PLANE_PACKED] < src->w || dst->stride[UHDR_PLANE_PACKED] < dst->w ||
+          (src->h != 0 && (src->stride[UHDR_PLANE_PACKED] > max_size / 4 / src->h ||
+                           dst->stride[UHDR_PLANE_PACKED] > max_size / 3 / dst->h))) {
+        uhdr_error_info_t status;
+        status.error_code = UHDR_CODEC_INVALID_PARAM;
+        status.has_detail = 1;
+        snprintf(status.detail, sizeof status.detail,
+                 "invalid packed plane, stride or size in copy_raw_image");
+        return status;
+      }
+      const auto* plane_src = static_cast<const uint8_t*>(src->planes[UHDR_PLANE_PACKED]);
+      auto* plane_dst = static_cast<uint8_t*>(dst->planes[UHDR_PLANE_PACKED]);
+      for (size_t y = 0; y < src->h; ++y) {
+        const uint8_t* pixel_src = plane_src + y * src->stride[UHDR_PLANE_PACKED] * 4;
+        uint8_t* pixel_dst = plane_dst + y * dst->stride[UHDR_PLANE_PACKED] * 3;
+        for (size_t x = 0; x < src->w; ++x) {
+          pixel_dst[0] = pixel_src[0];
+          pixel_dst[1] = pixel_src[1];
+          pixel_dst[2] = pixel_src[2];
+          pixel_src += 4;
+          pixel_dst += 3;
+        }
+      }
+      return g_no_error;
+    } else if (src->fmt == UHDR_IMG_FMT_24bppRGB888 && dst->fmt == UHDR_IMG_FMT_32bppRGBA8888) {
       uint32_t* plane_dst = static_cast<uint32_t*>(dst->planes[UHDR_PLANE_PACKED]);
       uint8_t* plane_src = static_cast<uint8_t*>(src->planes[UHDR_PLANE_PACKED]);
       for (size_t i = 0; i < src->h; i++) {

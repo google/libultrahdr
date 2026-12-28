@@ -1582,6 +1582,68 @@ TEST(JpegRTest, DecodeLegacyApiWithGainMapOutputKeepsPrimaryDescriptor) {
   EXPECT_GT(metadata.hdrCapacityMax, 1.0f);
 }
 
+TEST(JpegRTest, DecodeLegacySdrWithRgbGainMap) {
+  UhdrUnCompressedStructWrapper rawImg(kImageWidth, kImageHeight, YCbCr_p010);
+  ASSERT_TRUE(rawImg.setImageColorGamut(ULTRAHDR_COLORGAMUT_BT2100));
+  ASSERT_TRUE(rawImg.allocateMemory());
+  ASSERT_TRUE(rawImg.loadRawResource(kYCbCrP010FileName));
+  UhdrCompressedStructWrapper jpgImg(kImageWidth, kImageHeight);
+  ASSERT_TRUE(jpgImg.allocateMemory());
+
+  JpegR codec(nullptr, 4, kQuality, true);
+  ASSERT_EQ(JPEGR_NO_ERROR, codec.encodeJPEGR(rawImg.getImageHandle(), ULTRAHDR_TF_HLG,
+                                              jpgImg.getImageHandle(), kQuality, nullptr));
+  jpeg_info_struct primaryInfo{};
+  jpeg_info_struct mapInfo{};
+  jpegr_info_struct info{};
+  info.primaryImgInfo = &primaryInfo;
+  info.gainmapImgInfo = &mapInfo;
+  ASSERT_EQ(JPEGR_NO_ERROR, codec.getJPEGRInfo(jpgImg.getImageHandle(), &info));
+  ASSERT_EQ(3u, mapInfo.numComponents);
+  const size_t mapPixels = static_cast<size_t>(mapInfo.width) * mapInfo.height;
+  std::vector<uint8_t> primary(static_cast<size_t>(info.width) * info.height * 4);
+  std::vector<uint8_t> map(mapPixels * 3 + 16, 0x55);
+  jpegr_uncompressed_struct primaryImage{};
+  primaryImage.data = primary.data();
+  jpegr_uncompressed_struct mapImage{};
+  mapImage.data = map.data();
+  ASSERT_EQ(JPEGR_NO_ERROR, codec.decodeJPEGR(jpgImg.getImageHandle(), &primaryImage, FLT_MAX,
+                                              nullptr, ULTRAHDR_OUTPUT_SDR, &mapImage));
+  EXPECT_EQ(UHDR_IMG_FMT_32bppRGBA8888, primaryImage.pixelFormat);
+  EXPECT_EQ(UHDR_IMG_FMT_24bppRGB888, mapImage.pixelFormat);
+  EXPECT_EQ(mapInfo.width, mapImage.width);
+  EXPECT_EQ(mapInfo.height, mapImage.height);
+
+  auto* compressed = jpgImg.getImageHandle();
+  uhdr_compressed_image_t input{};
+  input.data = compressed->data;
+  input.data_sz = compressed->length;
+  input.capacity = compressed->maxLength;
+  input.cg = UHDR_CG_BT_2100;
+  std::vector<uint8_t> referencePrimary(primary.size());
+  std::vector<uint8_t> referenceMap(mapPixels * 4);
+  uhdr_raw_image_t primaryOut{};
+  primaryOut.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+  primaryOut.w = info.width;
+  primaryOut.h = info.height;
+  primaryOut.planes[UHDR_PLANE_PACKED] = referencePrimary.data();
+  primaryOut.stride[UHDR_PLANE_PACKED] = info.width;
+  uhdr_raw_image_t mapOut{};
+  mapOut.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+  mapOut.w = mapInfo.width;
+  mapOut.h = mapInfo.height;
+  mapOut.planes[UHDR_PLANE_PACKED] = referenceMap.data();
+  mapOut.stride[UHDR_PLANE_PACKED] = mapInfo.width;
+  const auto result = codec.decodeJPEGR(&input, &primaryOut, FLT_MAX, UHDR_CT_SRGB,
+                                       UHDR_IMG_FMT_32bppRGBA8888, &mapOut);
+  ASSERT_EQ(UHDR_CODEC_OK, result.error_code);
+  EXPECT_EQ(primary, referencePrimary);
+  for (size_t i = 0; i < mapPixels; ++i) {
+    for (size_t c = 0; c < 3; ++c) EXPECT_EQ(map[i * 3 + c], referenceMap[i * 4 + c]);
+  }
+  for (size_t i = mapPixels * 3; i < map.size(); ++i) EXPECT_EQ(map[i], 0x55);
+}
+
 class TestJpegR : public JpegR {
  public:
   using JpegR::applyGainMap;
