@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include "ultrahdr_api.h"
 
 #include "ultrahdr/gainmapmath.h"
@@ -2366,6 +2367,19 @@ TEST(JpegRTest, rejectAppleExifOffsetsPastEnd) {
           << "field " << field << " offset " << bad;
     }
   }
+}
+
+TEST(JpegRTest, MalformedXmpDoesNotWriteToStdout) {
+  // The JPEG XMP namespace includes a null separator before the XML.
+  uint8_t xmp[] = "http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><invalid>";
+  uhdr_gainmap_metadata_ext_t metadata{};
+  std::ostringstream output;
+  std::streambuf* previous = std::cout.rdbuf(output.rdbuf());
+  uhdr_error_info_t status = getMetadataFromXMP(xmp, sizeof(xmp) - 1, nullptr, 0, &metadata);
+  std::cout.rdbuf(previous);
+
+  EXPECT_EQ(status.error_code, UHDR_CODEC_UNKNOWN_ERROR);
+  EXPECT_TRUE(output.str().empty()) << output.str();
 }
 
 TEST(JpegRTest, decodeApple) {
