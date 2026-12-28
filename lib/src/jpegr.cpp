@@ -1883,6 +1883,15 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
     gainmap_weight = 1.0f;
   }
   GainLUT gainLUT(gainmap_metadata, gainmap_weight);
+  // Only unfiltered byte samples have exactly 256 possible inputs per channel.
+  float factors[3][256];
+  const bool direct_factors = USE_APPLY_GAIN_LUT && gainmap_is_same_size &&
+                              size_t{sdr_intent->w} * sdr_intent->h >= 256u * 256u;
+  if (direct_factors) {
+    for (int c = 0; c < (gainmap_is_monochrome ? 1 : 3); ++c) {
+      for (int i = 0; i < 256; ++i) factors[c][i] = gainLUT.getGainFactor(i / 255.0f, c);
+    }
+  }
 
   GetPixelFn get_pixel_fn = getPixelFn(sdr_intent->fmt);
   if (get_pixel_fn == nullptr) {
@@ -1901,7 +1910,8 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
 #if !USE_APPLY_GAIN_LUT
        gainmap_weight,
 #endif
-       gainmap_is_same_size, gainmap_is_monochrome, get_pixel_fn]() -> void {
+       gainmap_is_same_size, gainmap_is_monochrome, get_pixel_fn, direct_factors, &factors,
+       gainmap_img]() -> void {
     unsigned int width = sdr_intent->w;
     unsigned int rowStart, rowEnd;
     const bool isSdrIntentRgb = isPixelFormatRgb(sdr_intent->fmt);
@@ -1926,7 +1936,22 @@ uhdr_error_info_t UltraHdr::applyGainMap(uhdr_raw_image_t* sdr_intent, uhdr_raw_
 #endif
           rgb_sdr = sdrGamutConversionFn(rgb_sdr);
           Color rgb_hdr;
-          if (gainmap_is_monochrome) {
+          if (direct_factors) {
+            const size_t channels = gainmap_is_monochrome ? 1 :
+                (gainmap_img->fmt == UHDR_IMG_FMT_32bppRGBA8888 ? 4 : 3);
+            const auto* p = static_cast<const uint8_t*>(gainmap_img->planes[0]) +
+                            (x + y * gainmap_img->stride[0]) * channels;
+            if (gainmap_is_monochrome) {
+              rgb_hdr = ((rgb_sdr + gainmap_metadata->offset_sdr[0]) * factors[0][p[0]]) -
+                        gainmap_metadata->offset_hdr[0];
+            } else {
+              auto apply = [&](float value, int c) {
+                return (value + gainmap_metadata->offset_sdr[c]) * factors[c][p[c]] -
+                       gainmap_metadata->offset_hdr[c];
+              };
+              rgb_hdr = {{{apply(rgb_sdr.r, 0), apply(rgb_sdr.g, 1), apply(rgb_sdr.b, 2)}}};
+            }
+          } else if (gainmap_is_monochrome) {
             float gain;
             gain = gainmap_is_same_size ? gainmapSampler.direct(x, y).r : gainmap_row.sample(x).r;
 

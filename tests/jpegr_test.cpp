@@ -1587,6 +1587,50 @@ class TestJpegR : public JpegR {
   using JpegR::applyGainMap;
 };
 
+TEST(JpegRTest, DirectGainFactorsMatchSmallImageForAllCodes) {
+  TestJpegR codec;
+  uhdr_gainmap_metadata_ext_t metadata("1.0");
+  metadata.hdr_capacity_min = 1.0f;
+  metadata.hdr_capacity_max = 4.0f;
+  metadata.use_base_cg = true;
+  for (int c = 0; c < 3; ++c) {
+    metadata.min_content_boost[c] = 0.5f;
+    metadata.max_content_boost[c] = 2.0f + c;
+    metadata.gamma[c] = 0.5f + 0.25f * c;
+    metadata.offset_sdr[c] = 0.01f * c;
+    metadata.offset_hdr[c] = 0.02f * c;
+  }
+  constexpr unsigned stride = 259;
+  std::vector<uint8_t> base(stride * 256 * 4, 128), codes(stride * 256 * 4);
+  std::vector<uint64_t> output(stride * 256);
+  uhdr_raw_image_t sdr{}, map{}, dst{};
+  sdr.w = map.w = dst.w = 256;
+  sdr.stride[0] = map.stride[0] = dst.stride[0] = stride;
+  sdr.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+  sdr.cg = map.cg = UHDR_CG_BT_709;
+  dst.fmt = UHDR_IMG_FMT_64bppRGBAHalfFloat;
+  sdr.planes[0] = base.data();
+  map.planes[0] = codes.data();
+  dst.planes[0] = output.data();
+  for (int channels : {1, 3, 4}) {
+    map.fmt = channels == 1 ? UHDR_IMG_FMT_8bppYCbCr400 :
+              channels == 3 ? UHDR_IMG_FMT_24bppRGB888 : UHDR_IMG_FMT_32bppRGBA8888;
+    for (unsigned y = 0; y < 256; ++y)
+      for (unsigned x = 0; x < 256; ++x)
+        for (int c = 0; c < channels; ++c)
+          codes[(y * stride + x) * channels + c] = static_cast<uint8_t>(x + y + c * 37);
+    auto apply = [&](unsigned height) {
+      sdr.h = map.h = dst.h = height;
+      return codec.applyGainMap(&sdr, &map, &metadata, UHDR_CT_LINEAR, dst.fmt, 2.0f, &dst);
+    };
+    ASSERT_EQ(apply(255).error_code, UHDR_CODEC_OK);
+    auto expected = output;
+    std::fill(output.begin(), output.end(), 0);
+    ASSERT_EQ(apply(256).error_code, UHDR_CODEC_OK);
+    EXPECT_EQ(memcmp(expected.data(), output.data(), 255 * stride * sizeof(uint64_t)), 0);
+  }
+}
+
 TEST(JpegRTest, ApplyGainMapInvalidArgs) {
   TestJpegR uHdrLib;
   uhdr_raw_image_t sdr_intent{};
