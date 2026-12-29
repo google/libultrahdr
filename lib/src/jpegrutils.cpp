@@ -1406,6 +1406,7 @@ bool ParseXmpPacket(std::string_view clean_xmp, ParsedXmpPacket* packet) {
   packet->parse_xml.append(kSyntheticClose, kSyntheticCloseLen);
   packet->handler = std::make_unique<XmpMergeXmlHandler>(packet->parse_xml);
   MessageHandler message_handler;
+  message_handler.SetMessageWriter(nullptr);
   unique_ptr<XmlRule> rule(new XmlElementRule);
   XmlReader reader(packet->handler.get(), &message_handler);
   if (!reader.StartParse(std::move(rule)) || !reader.Parse(packet->parse_xml) ||
