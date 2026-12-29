@@ -1933,11 +1933,17 @@ TEST_F(UltraHdrApiTest, StripGainMapDropsGeneratedOnlyXmpSegment) {
 
 static bool makeUhdrJpegWithRawLinkedExtendedXmp(const uhdr_compressed_image_t* sdr_compressed,
                                                  const std::string& raw_ext_xmp,
-                                                 std::vector<uint8_t>* out_jpeg) {
+                                                 std::vector<uint8_t>* out_jpeg,
+                                                 const std::string& attributes = "") {
   const std::string ext_guid = computeMd5Guid(
       reinterpret_cast<const uint8_t*>(raw_ext_xmp.data()), raw_ext_xmp.size());
-  const std::string std_xmp = generateStandardXmpWithExtendedGuid(ext_guid);
-  uhdr_mem_block_t std_xmp_block{const_cast<char*>(std_xmp.data()), std_xmp.size(), std_xmp.size()};
+  std::string std_xmp = generateStandardXmpWithExtendedGuid(ext_guid);
+  if (!attributes.empty()) {
+    const size_t link = std_xmp.find("xmpNote:HasExtendedXMP");
+    if (link == std::string::npos) return false;
+    std_xmp.insert(link, attributes + " ");
+  }
+  uhdr_mem_block_t std_xmp_block{std_xmp.data(), std_xmp.size(), std_xmp.size()};
   EncoderPtr enc = makeEncoder();
   if (!enc) return false;
   uhdr_gainmap_metadata_t metadata = makeTestGainmapMetadata();
@@ -1993,6 +1999,40 @@ static bool makeUhdrJpegWithRawLinkedExtendedXmp(const uhdr_compressed_image_t* 
               ext_segs.end());
   *out_jpeg = std::move(jpeg);
   return true;
+}
+
+TEST_F(UltraHdrApiTest, EmptyExtendedXmpPreservesStandardRightsOnProbeAndReencode) {
+  const std::string rdf = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"";
+  const std::string rights = "dc:rights=\"Example rights\"";
+  const std::string attributes = "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" " + rights;
+  for (const auto& ext : {rdf + "></rdf:RDF>", rdf + "/>"}) {
+    SCOPED_TRACE(ext);
+    std::vector<uint8_t> jpeg;
+    ASSERT_TRUE(makeUhdrJpegWithRawLinkedExtendedXmp(&mSdrCompressed, ext, &jpeg, attributes));
+    uhdr_compressed_image_t input{jpeg.data(),         jpeg.size(),         jpeg.size(),
+                                  UHDR_CG_UNSPECIFIED, UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
+    DecoderPtr dec = makeDecoder();
+    ASSERT_NE(dec, nullptr);
+    ASSERT_EQ(uhdr_dec_set_image(dec.get(), &input).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_probe(dec.get()).error_code, UHDR_CODEC_OK);
+    const std::string packet = getXmpPacket(uhdr_dec_get_xmp(dec.get()));
+    EXPECT_NE(packet.find(rights), std::string::npos) << packet;
+    std::string guid;
+    EXPECT_TRUE(getExtendedXmpGuidFromXmp(packet, &guid));
+    EXPECT_TRUE(guid.empty());
+
+    uhdr_mem_block_t* base = uhdr_dec_get_base_image(dec.get());
+    ASSERT_NE(base, nullptr);
+    uhdr_compressed_image_t image{base->data,     base->data_sz, base->capacity,
+                                  UHDR_CG_BT_709, UHDR_CT_SRGB,  UHDR_CR_FULL_RANGE};
+    auto metadata = makeTestGainmapMetadata();
+    JpegXmpRoundTrip output;
+    ASSERT_TRUE(encodeAndProbeJpegXmp(&image, &mSdrCompressed, &metadata, nullptr, output));
+    const std::string result = getXmpPacket(uhdr_dec_get_xmp(output.decoder.get()));
+    EXPECT_NE(result.find(rights), std::string::npos);
+    EXPECT_TRUE(getExtendedXmpGuidFromXmp(result, &guid));
+    EXPECT_TRUE(guid.empty());
+  }
 }
 
 TEST_F(UltraHdrApiTest, StripGainMapPreservesSharedDescriptionAndExtendedXmp) {
