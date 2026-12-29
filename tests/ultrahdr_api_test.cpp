@@ -2215,6 +2215,147 @@ TEST_F(UltraHdrApiTest, ExtendedXmpElementLinkIsUpdatedAndRemovedByNamespace) {
   EXPECT_NE(removed.find("dc:title=\"Keep this title\""), std::string::npos);
 }
 
+TEST(PrimaryXmpTest, LimitsExpansionOfInheritedNamespaces) {
+  const std::string rdf = R"(<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#")";
+  const std::string end = "</rdf:RDF>";
+  const std::string descriptive = rdf +
+      R"(><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/" dc:title="Keep"/>)" + end;
+  const std::string properties =
+      R"(<rdf:Description gm:Version="1.0"/><rdf:Description gm:BaseRenditionIsHDR="False"/>)";
+
+  // Moving two descriptions duplicates the inherited declarations once. At the limit,
+  // that extra copy is exactly the size of the discarded RDF wrapper plus the other packet.
+  std::string declarations =
+      R"( xmlns:gm="http://ns.adobe.com/hdr-gain-map/1.0/" xmlns:custom="https://example.org/)";
+  const size_t limit = rdf.size() + 1 + end.size() + descriptive.size();
+  ASSERT_LT(declarations.size(), limit - 1);
+  for (size_t size : {limit - 1, limit, limit + 1}) {
+    SCOPED_TRACE(size);
+    declarations.resize(size - 1, 'a');
+    const auto structural = rdf + declarations + "\">" + properties + end;
+    std::string merged;
+    EXPECT_EQ(mergePrimaryXmpPair(structural, descriptive, &merged), size <= limit);
+    if (size <= limit) EXPECT_EQ(merged.size(), descriptive.size() + properties.size() + 2 * size);
+    EXPECT_EQ(mergePrimaryXmpPair(descriptive, structural, &merged), size <= limit);
+  }
+}
+
+TEST_F(UltraHdrApiTest, PrimaryXmpPairsOnProbeAndApi4Reencode) {
+  const std::string open =
+      R"(<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" )";
+  const std::string close = "/></rdf:RDF></x:xmpmeta>";
+  const std::string rights = R"(dc:rights="Synthetic rights")";
+  const std::string version = R"(gm:Version="1.0")";
+  auto description = [&](const std::string& property) {
+    return open + R"(xmlns:dc="http://purl.org/dc/elements/1.1/" )" + property + close;
+  };
+  const auto descriptive = description(rights);
+  const std::string structural =
+      open + R"(xmlns:gm="http://ns.adobe.com/hdr-gain-map/1.0/" )" + version + close;
+  const std::string signature = "http://ns.adobe.com/xap/1.0/";
+  // Reserve enough space to replace the primary XMP without moving either MPF image.
+  std::string seed_xml = descriptive;
+  seed_xml.insert(seed_xml.find("Synthetic rights"), 2048, 'x');
+  uhdr_mem_block_t seed_block{seed_xml.data(), seed_xml.size(), seed_xml.size()};
+  auto metadata = makeTestGainmapMetadata();
+  JpegXmpRoundTrip seed;
+  ASSERT_TRUE(
+      encodeAndProbeJpegXmp(&mSdrCompressed, &mSdrCompressed, &metadata, &seed_block, seed));
+  auto* stream = uhdr_get_encoded_stream(seed.encoder.get());
+  const auto* bytes = static_cast<const uint8_t*>(stream->data);
+  const std::vector<uint8_t> original(bytes, bytes + stream->data_sz);
+  const auto segments = findApp1Segments(original, signature);
+  ASSERT_EQ(segments.size(), 1u);
+  const auto& segment = segments.front();
+  const size_t overhead = 4 + signature.size() + 1;
+
+  auto app1 = [](const std::string& ns, const std::string& body, size_t padding = 0) {
+    const size_t size = 4 + ns.size() + 1 + body.size() + padding;
+    std::string marker{char(0xff), char(0xe1), char((size - 2) >> 8), char(size - 2)};
+    marker.append(ns.c_str(), ns.size() + 1);
+    marker.append(body);
+    marker.resize(size, ' ');
+    return marker;
+  };
+  const std::string title = R"(dc:title="Extended title")";
+  auto checkPair = [&](const std::string& first, const std::string& second, bool ambiguous,
+                       const std::string& extension = "") {
+    SCOPED_TRACE(first + second);
+    const size_t available = segment.end - segment.begin;
+    const size_t needed = 2 * overhead + first.size() + second.size() + extension.size();
+    ASSERT_GE(available, needed);
+    const auto pair =
+        app1(signature, first) + app1(signature, second, available - needed) + extension;
+    auto jpeg = original;
+    std::copy(pair.begin(), pair.end(), jpeg.begin() + segment.begin);
+
+    uhdr_compressed_image_t input = *stream;
+    input.data = jpeg.data();
+    auto decoder = makeDecoder();
+    ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
+    ASSERT_EQ(uhdr_dec_probe(decoder.get()).error_code, UHDR_CODEC_OK);
+    const auto packet = getXmpPacket(uhdr_dec_get_xmp(decoder.get()));
+    if (ambiguous) {
+      EXPECT_EQ(packet, first);
+    } else {
+      EXPECT_NE(packet.find(rights), std::string::npos);
+      EXPECT_NE(packet.find(version), std::string::npos);
+      if (!extension.empty()) {
+        EXPECT_NE(packet.find(title), std::string::npos);
+        EXPECT_EQ(packet.find("HasExtendedXMP"), std::string::npos);
+      }
+    }
+    ASSERT_EQ(uhdr_decode(decoder.get()).error_code, UHDR_CODEC_OK);
+
+    const auto* base = uhdr_dec_get_base_image(decoder.get());
+    const auto* map = uhdr_dec_get_gainmap_image(decoder.get());
+    ASSERT_NE(base, nullptr);
+    ASSERT_NE(map, nullptr);
+    uhdr_compressed_image_t base_image{base->data, base->data_sz, base->capacity,
+                                       UHDR_CG_BT_709, UHDR_CT_SRGB, UHDR_CR_FULL_RANGE};
+    uhdr_compressed_image_t map_image{map->data, map->data_sz, map->capacity, UHDR_CG_UNSPECIFIED,
+                                      UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
+    JpegXmpRoundTrip output;
+    if (ambiguous) {
+      auto encoder = makeEncoder();
+      ASSERT_NE(encoder, nullptr);
+      const auto setup =
+          configureJpegGainmapEncoder(encoder.get(), &base_image, &map_image, &metadata, nullptr);
+      ASSERT_EQ(setup.error_code, UHDR_CODEC_OK);
+      EXPECT_EQ(uhdr_encode(encoder.get()).error_code, UHDR_CODEC_INVALID_PARAM);
+
+      auto replacement = description(R"(dc:rights="Replacement rights")");
+      uhdr_mem_block_t block{replacement.data(), replacement.size(), replacement.size()};
+      ASSERT_TRUE(encodeAndProbeJpegXmp(&base_image, &map_image, &metadata, &block, output));
+      const auto result = getXmpPacket(uhdr_dec_get_xmp(output.decoder.get()));
+      EXPECT_NE(result.find("Replacement rights"), std::string::npos);
+      EXPECT_EQ(result.find(rights), std::string::npos);
+      EXPECT_EQ(result.find("Other rights"), std::string::npos);
+      return;
+    }
+    ASSERT_TRUE(encodeAndProbeJpegXmp(&base_image, &map_image, &metadata, nullptr, output));
+    const auto result = getXmpPacket(uhdr_dec_get_xmp(output.decoder.get()));
+    EXPECT_NE(result.find(rights), std::string::npos);
+    if (!extension.empty()) EXPECT_NE(result.find(title), std::string::npos);
+  };
+  checkPair(structural, descriptive, false);
+  checkPair(descriptive, structural, false);
+  checkPair(descriptive, description(R"(dc:rights="Other rights")"), true);
+
+  // Keep rights in the standard packet and put the title in a linked extension.
+  const auto xml = description(title);
+  const auto guid = computeMd5Guid(reinterpret_cast<const uint8_t*>(xml.data()), xml.size());
+  const auto linked = description(
+      rights + " xmlns:n='http://ns.adobe.com/xmp/note/' n:HasExtendedXMP='" + guid + "'");
+  std::vector<uint8_t> header(8, 0);  // Total length and offset of the only chunk.
+  writeBigEndian32(&header, 0, static_cast<uint32_t>(xml.size()));
+  const auto extension = app1("http://ns.adobe.com/xmp/extension/",
+                              guid + std::string(header.begin(), header.end()) + xml);
+  checkPair(structural, linked, false, extension);
+  checkPair(linked, structural, false, extension);
+  checkPair(linked, structural, true);  // Missing extension: decode but refuse inheritance.
+}
+
 TEST_F(UltraHdrApiTest, SplitStandardAndExtendedXmpPreservesBothOnProbeAndApi4Reencode) {
   const std::string std_title = "Standard title payload " + std::string(40000, 'S');
   const std::string ext_desc = "Extended description payload " + std::string(40000, 'E');

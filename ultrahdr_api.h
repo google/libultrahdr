@@ -407,6 +407,8 @@ UHDR_EXTERN uhdr_error_info_t uhdr_enc_set_exif_data(uhdr_codec_private_t* enc,
 /*!\brief Set XMP data that needs to be inserted in the output compressed stream. This function
  * does not generate or validate xmp data on its own. It merely copies the supplied information
  * into the bitstream (or merges with gain map metadata in xmp mode for JPEG output).
+ * Supplied XMP takes precedence over XMP in a compressed JPEG base. Without a
+ * replacement, encoding fails if distinct primary packets cannot be combined.
  *
  * \param[in]  enc  encoder instance
  * \param[in]  xmp  xmp data memory block.
@@ -797,6 +799,10 @@ UHDR_EXTERN uhdr_mem_block_t* uhdr_dec_get_exif(uhdr_codec_private_t* dec);
 UHDR_EXTERN uhdr_mem_block_t* uhdr_dec_get_icc(uhdr_codec_private_t* dec);
 
 /*!\brief Get xmp information
+ *
+ * For JPEG, complementary primary XMP packets are combined when possible. Otherwise
+ * the first standard packet is used, including normal Extended XMP processing.
+ * The compressed base image retains the original packets.
  *
  * \param[in]  dec  decoder instance.
  *

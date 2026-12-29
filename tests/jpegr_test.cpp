@@ -20,6 +20,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 
 #include "ultrahdr_api.h"
 
@@ -1672,6 +1673,24 @@ TEST(JpegRTest, ApplyGainMapInvalidArgs) {
   // Test format mismatch (LINEAR ct with non-64bpp format)
   dest.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
   EXPECT_EQ(uHdrLib.applyGainMap(&sdr_intent, &gainmap_img, &metadata, UHDR_CT_LINEAR, dest.fmt, 2.0f, &dest).error_code, UHDR_CODEC_INVALID_PARAM);
+}
+
+TEST(JpegRTest, MalformedPrimaryXmpDoesNotWriteToStdout) {
+  const std::string packet =
+      "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+      "<rdf:Description broken/></rdf:RDF>";
+  std::string cleaned;
+  std::ostringstream output;
+  bool success;
+  {
+    struct RestoreCout {
+      std::streambuf* previous;
+      ~RestoreCout() { std::cout.rdbuf(previous); }
+    } restore{std::cout.rdbuf(output.rdbuf())};
+    success = stripGainMapFromXmp(packet, &cleaned);
+  }
+  EXPECT_FALSE(success);
+  EXPECT_TRUE(output.str().empty()) << output.str();
 }
 
 TEST(JpegRTest, writeXmpThenRead) {
