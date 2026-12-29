@@ -1879,8 +1879,12 @@ bool mergeStandardAndExtendedXmp(const std::string& standard_xmp, const std::str
   ParsedXmpPacket ext_pkt;
   if (!ParseXmpPacket(clean_ext, &ext_pkt)) return false;
   const vector<XmpElementSpan>& ext_elements = ext_pkt.elements();
-  if (ext_elements[ext_pkt.rdf_root].self_closing ||
-      ext_elements[ext_pkt.rdf_root].end_begin <= ext_elements[ext_pkt.rdf_root].start_begin) {
+  if (ext_elements[ext_pkt.rdf_root].self_closing) {
+    // An empty RDF graph contributes no properties and has no closing tag to insert before.
+    *merged_xmp = std::move(std_user_only);
+    return true;
+  }
+  if (ext_elements[ext_pkt.rdf_root].end_begin <= ext_elements[ext_pkt.rdf_root].start_begin) {
     return false;
   }
   size_t ext_rdf_open_end = 0;
