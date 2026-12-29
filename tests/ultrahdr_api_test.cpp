@@ -2215,14 +2215,16 @@ TEST_F(UltraHdrApiTest, ExtendedXmpElementLinkIsUpdatedAndRemovedByNamespace) {
   EXPECT_NE(removed.find("dc:title=\"Keep this title\""), std::string::npos);
 }
 
-TEST_F(UltraHdrApiTest, PhotoshopPrimaryXmpSurvivesProbeAndApi4InBothOrders) {
+TEST_F(UltraHdrApiTest, PrimaryXmpPairsOnProbeAndApi4Reencode) {
   const std::string open =
       R"(<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" )";
   const std::string close = "/></rdf:RDF></x:xmpmeta>";
   const std::string rights = R"(dc:rights="Synthetic rights")";
   const std::string version = R"(gm:Version="1.0")";
-  const std::string descriptive =
-      open + R"(xmlns:dc="http://purl.org/dc/elements/1.1/" )" + rights + close;
+  auto description = [&](const std::string& property) {
+    return open + R"(xmlns:dc="http://purl.org/dc/elements/1.1/" )" + property + close;
+  };
+  const auto descriptive = description(rights);
   const std::string structural =
       open + R"(xmlns:gm="http://ns.adobe.com/hdr-gain-map/1.0/" )" + version + close;
   const std::string signature = "http://ns.adobe.com/xap/1.0/";
@@ -2241,21 +2243,25 @@ TEST_F(UltraHdrApiTest, PhotoshopPrimaryXmpSurvivesProbeAndApi4InBothOrders) {
   ASSERT_EQ(segments.size(), 1u);
   const auto& segment = segments.front();
   const size_t overhead = 4 + signature.size() + 1;
-  ASSERT_GE(segment.end - segment.begin, 2 * overhead + descriptive.size() + structural.size());
 
-  auto app1 = [&](const std::string& xml, size_t size) {
+  auto app1 = [](const std::string& ns, const std::string& body, size_t padding = 0) {
+    const size_t size = 4 + ns.size() + 1 + body.size() + padding;
     std::string marker{char(0xff), char(0xe1), char((size - 2) >> 8), char(size - 2)};
-    marker.append(signature.c_str(), signature.size() + 1);
-    marker.append(xml);
+    marker.append(ns.c_str(), ns.size() + 1);
+    marker.append(body);
     marker.resize(size, ' ');
     return marker;
   };
-  const auto structure = app1(structural, overhead + structural.size());
-  const auto description = app1(descriptive, segment.end - segment.begin - structure.size());
-  for (bool structural_first : {true, false}) {
-    SCOPED_TRACE(structural_first);
+  const std::string title = R"(dc:title="Extended title")";
+  auto checkPair = [&](const std::string& first, const std::string& second, bool ambiguous,
+                       const std::string& extension = "") {
+    SCOPED_TRACE(first + second);
+    const size_t available = segment.end - segment.begin;
+    const size_t needed = 2 * overhead + first.size() + second.size() + extension.size();
+    ASSERT_GE(available, needed);
+    const auto pair =
+        app1(signature, first) + app1(signature, second, available - needed) + extension;
     auto jpeg = original;
-    const auto pair = structural_first ? structure + description : description + structure;
     std::copy(pair.begin(), pair.end(), jpeg.begin() + segment.begin);
 
     uhdr_compressed_image_t input = *stream;
@@ -2264,8 +2270,17 @@ TEST_F(UltraHdrApiTest, PhotoshopPrimaryXmpSurvivesProbeAndApi4InBothOrders) {
     ASSERT_EQ(uhdr_dec_set_image(decoder.get(), &input).error_code, UHDR_CODEC_OK);
     ASSERT_EQ(uhdr_dec_probe(decoder.get()).error_code, UHDR_CODEC_OK);
     const auto packet = getXmpPacket(uhdr_dec_get_xmp(decoder.get()));
-    EXPECT_NE(packet.find(rights), std::string::npos);
-    EXPECT_NE(packet.find(version), std::string::npos);
+    if (ambiguous) {
+      EXPECT_EQ(packet, first);
+    } else {
+      EXPECT_NE(packet.find(rights), std::string::npos);
+      EXPECT_NE(packet.find(version), std::string::npos);
+      if (!extension.empty()) {
+        EXPECT_NE(packet.find(title), std::string::npos);
+        EXPECT_EQ(packet.find("HasExtendedXMP"), std::string::npos);
+      }
+    }
+    ASSERT_EQ(uhdr_decode(decoder.get()).error_code, UHDR_CODEC_OK);
 
     const auto* base = uhdr_dec_get_base_image(decoder.get());
     const auto* map = uhdr_dec_get_gainmap_image(decoder.get());
@@ -2276,9 +2291,44 @@ TEST_F(UltraHdrApiTest, PhotoshopPrimaryXmpSurvivesProbeAndApi4InBothOrders) {
     uhdr_compressed_image_t map_image{map->data, map->data_sz, map->capacity, UHDR_CG_UNSPECIFIED,
                                       UHDR_CT_UNSPECIFIED, UHDR_CR_UNSPECIFIED};
     JpegXmpRoundTrip output;
+    if (ambiguous) {
+      auto encoder = makeEncoder();
+      ASSERT_NE(encoder, nullptr);
+      const auto setup =
+          configureJpegGainmapEncoder(encoder.get(), &base_image, &map_image, &metadata, nullptr);
+      ASSERT_EQ(setup.error_code, UHDR_CODEC_OK);
+      EXPECT_EQ(uhdr_encode(encoder.get()).error_code, UHDR_CODEC_INVALID_PARAM);
+
+      auto replacement = description(R"(dc:rights="Replacement rights")");
+      uhdr_mem_block_t block{replacement.data(), replacement.size(), replacement.size()};
+      ASSERT_TRUE(encodeAndProbeJpegXmp(&base_image, &map_image, &metadata, &block, output));
+      const auto result = getXmpPacket(uhdr_dec_get_xmp(output.decoder.get()));
+      EXPECT_NE(result.find("Replacement rights"), std::string::npos);
+      EXPECT_EQ(result.find(rights), std::string::npos);
+      EXPECT_EQ(result.find("Other rights"), std::string::npos);
+      return;
+    }
     ASSERT_TRUE(encodeAndProbeJpegXmp(&base_image, &map_image, &metadata, nullptr, output));
-    EXPECT_NE(getXmpPacket(uhdr_dec_get_xmp(output.decoder.get())).find(rights), std::string::npos);
-  }
+    const auto result = getXmpPacket(uhdr_dec_get_xmp(output.decoder.get()));
+    EXPECT_NE(result.find(rights), std::string::npos);
+    if (!extension.empty()) EXPECT_NE(result.find(title), std::string::npos);
+  };
+  checkPair(structural, descriptive, false);
+  checkPair(descriptive, structural, false);
+  checkPair(descriptive, description(R"(dc:rights="Other rights")"), true);
+
+  // Keep rights in the standard packet and put the title in a linked extension.
+  const auto xml = description(title);
+  const auto guid = computeMd5Guid(reinterpret_cast<const uint8_t*>(xml.data()), xml.size());
+  const auto linked = description(
+      rights + " xmlns:n='http://ns.adobe.com/xmp/note/' n:HasExtendedXMP='" + guid + "'");
+  std::vector<uint8_t> header(8, 0);  // Total length and offset of the only chunk.
+  writeBigEndian32(&header, 0, static_cast<uint32_t>(xml.size()));
+  const auto extension = app1("http://ns.adobe.com/xmp/extension/",
+                              guid + std::string(header.begin(), header.end()) + xml);
+  checkPair(structural, linked, false, extension);
+  checkPair(linked, structural, false, extension);
+  checkPair(linked, structural, true);  // Missing extension: decode but refuse inheritance.
 }
 
 TEST_F(UltraHdrApiTest, SplitStandardAndExtendedXmpPreservesBothOnProbeAndApi4Reencode) {

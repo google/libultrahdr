@@ -1200,8 +1200,8 @@ uhdr_error_info_t JpegR::appendGainMap(uhdr_compressed_image_t* sdr_intent_compr
   // Check if EXIF package presents in the JPEG input.
   // If so, extract and remove the EXIF package.
   JpegDecoderHelper decoder;
-  UHDR_ERR_CHECK(decoder.parseImage(sdr_intent_compressed->data, sdr_intent_compressed->data_sz,
-                                    /*primary_xmp=*/pXmp == nullptr));
+  UHDR_ERR_CHECK(decoder.decompressImage(sdr_intent_compressed->data, sdr_intent_compressed->data_sz,
+                                         pXmp == nullptr ? PARSE_FOR_INHERITANCE : PARSE_STREAM));
 
   uhdr_mem_block_t exif_from_jpg;
   exif_from_jpg.data = nullptr;

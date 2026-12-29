@@ -424,14 +424,19 @@ uhdr_error_info_t JpegDecoderHelper::decode(const void* image, size_t length, de
                                 sizeof kIsoMetadataNameSpace / sizeof kIsoMetadataNameSpace[0],
                                 mIsoMetadataBuffer, payloadOffset);
 
-    if (mode == PARSE_PRIMARY && !mXMPBuffer.empty() &&
-        !collectPrimaryXmpPair(&cinfo, mXMPBuffer)) {
-      jpeg_destroy_decompress(&cinfo);
-      status.error_code = UHDR_CODEC_INVALID_PARAM;
-      status.has_detail = 1;
-      snprintf(status.detail, sizeof status.detail,
-               "unable to combine distinct primary XMP packets");
-      return status;
+    // A failed merge leaves the first packet intact for readers. An encoder must
+    // not silently inherit only part of the input metadata.
+    const bool primary = mode == PARSE_PRIMARY || mode == PARSE_FOR_INHERITANCE;
+    if (primary && !mXMPBuffer.empty()) {
+      const bool resolved = collectPrimaryXmpPair(&cinfo, mXMPBuffer);
+      if (!resolved && mode == PARSE_FOR_INHERITANCE) {
+        jpeg_destroy_decompress(&cinfo);
+        status.error_code = UHDR_CODEC_INVALID_PARAM;
+        status.has_detail = 1;
+        snprintf(status.detail, sizeof status.detail,
+                 "unable to combine distinct primary XMP packets");
+        return status;
+      }
     }
 
     // Scope all temporary heap-owning XMP objects (std::string, std::vector) so their destructors
@@ -562,7 +567,7 @@ uhdr_error_info_t JpegDecoderHelper::decode(const void* image, size_t length, de
       }
     }
 
-    if (PARSE_STREAM == mode || PARSE_PRIMARY == mode) {
+    if (PARSE_STREAM == mode || primary) {
       jpeg_destroy_decompress(&cinfo);
       return status;
     }

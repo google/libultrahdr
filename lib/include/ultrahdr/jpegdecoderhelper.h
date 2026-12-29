@@ -37,6 +37,7 @@ namespace ultrahdr {
 typedef enum {
   PARSE_STREAM = (1 << 0),   /**< Parse jpeg header, APPn markers (Exif, Icc, Xmp, Iso) */
   PARSE_PRIMARY = (1 << 1),  /**< Parse a primary JPEG, combining complementary XMP packets */
+  PARSE_FOR_INHERITANCE = (1 << 2), /**< Require unambiguous primary XMP when re-encoding */
   DECODE_STREAM = (1 << 16), /**< Single channel images are decoded to Grayscale format and multi
                                 channel images are decoded to RGB format */
   DECODE_TO_YCBCR_CS = (1 << 17), /**< Decode image to YCbCr Color Space  */
