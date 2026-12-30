@@ -1842,6 +1842,71 @@ TEST(JpegRTest, ApplyGainMapInvalidArgs) {
       UHDR_CODEC_INVALID_PARAM);
 }
 
+TEST(JpegRTest, IntentResolutionMismatchIsRejected) {
+  constexpr unsigned kBigW = 32, kBigH = 32, kSmallW = 16, kSmallH = 16;
+
+  auto make_p010 = [](uhdr_raw_image_t* img, std::vector<uint16_t>* y, std::vector<uint16_t>* uv,
+                      unsigned w, unsigned h) {
+    y->assign(static_cast<size_t>(w) * h, 0x8000);
+    uv->assign(static_cast<size_t>(w) * (h / 2), 0x8000);
+    *img = uhdr_raw_image_t{};
+    img->fmt = UHDR_IMG_FMT_24bppYCbCrP010;
+    img->cg = UHDR_CG_BT_709;
+    img->ct = UHDR_CT_HLG;
+    img->range = UHDR_CR_FULL_RANGE;
+    img->w = w;
+    img->h = h;
+    img->planes[UHDR_PLANE_Y] = y->data();
+    img->planes[UHDR_PLANE_UV] = uv->data();
+    img->stride[UHDR_PLANE_Y] = w;
+    img->stride[UHDR_PLANE_UV] = w;
+  };
+  auto make_420 = [](uhdr_raw_image_t* img, std::vector<uint8_t>* y, std::vector<uint8_t>* u,
+                     std::vector<uint8_t>* v, unsigned w, unsigned h) {
+    y->assign(static_cast<size_t>(w) * h, 128);
+    u->assign(static_cast<size_t>(w / 2) * (h / 2), 128);
+    v->assign(static_cast<size_t>(w / 2) * (h / 2), 128);
+    *img = uhdr_raw_image_t{};
+    img->fmt = UHDR_IMG_FMT_12bppYCbCr420;
+    img->cg = UHDR_CG_BT_709;
+    img->ct = UHDR_CT_SRGB;
+    img->range = UHDR_CR_FULL_RANGE;
+    img->w = w;
+    img->h = h;
+    img->planes[UHDR_PLANE_Y] = y->data();
+    img->planes[UHDR_PLANE_U] = u->data();
+    img->planes[UHDR_PLANE_V] = v->data();
+    img->stride[UHDR_PLANE_Y] = w;
+    img->stride[UHDR_PLANE_U] = w / 2;
+    img->stride[UHDR_PLANE_V] = w / 2;
+  };
+
+  JpegR uHdrLib;
+  std::vector<uint16_t> hdr_y, hdr_uv;
+  std::vector<uint8_t> sdr_y, sdr_u, sdr_v;
+  uhdr_raw_image_t hdr_intent, sdr_intent;
+  uhdr_gainmap_metadata_ext_t metadata(kJpegrVersion);
+  std::unique_ptr<uhdr_raw_image_ext_t> gainmap;
+
+  // gainmap generation samples the hdr intent at coordinates derived from the sdr intent
+  make_p010(&hdr_intent, &hdr_y, &hdr_uv, kSmallW, kSmallH);
+  make_420(&sdr_intent, &sdr_y, &sdr_u, &sdr_v, kBigW, kBigH);
+  EXPECT_EQ(uHdrLib.generateGainMap(&sdr_intent, &hdr_intent, &metadata, gainmap).error_code,
+            UHDR_CODEC_INVALID_PARAM);
+
+  // tone mapping writes the sdr intent at coordinates derived from the hdr intent
+  make_p010(&hdr_intent, &hdr_y, &hdr_uv, kBigW, kBigH);
+  make_420(&sdr_intent, &sdr_y, &sdr_u, &sdr_v, kSmallW, kSmallH);
+  EXPECT_EQ(uHdrLib.toneMap(&hdr_intent, &sdr_intent).error_code, UHDR_CODEC_INVALID_PARAM);
+
+  // matching resolutions are accepted
+  make_p010(&hdr_intent, &hdr_y, &hdr_uv, kBigW, kBigH);
+  make_420(&sdr_intent, &sdr_y, &sdr_u, &sdr_v, kBigW, kBigH);
+  EXPECT_EQ(uHdrLib.toneMap(&hdr_intent, &sdr_intent).error_code, UHDR_CODEC_OK);
+  EXPECT_EQ(uHdrLib.generateGainMap(&sdr_intent, &hdr_intent, &metadata, gainmap).error_code,
+            UHDR_CODEC_OK);
+}
+
 TEST(JpegRTest, GainMapMetadataExtZeroInitialized) {
   auto expect_zeroed = [](const uhdr_gainmap_metadata_ext_t& metadata) {
     for (int i = 0; i < 3; ++i) {
