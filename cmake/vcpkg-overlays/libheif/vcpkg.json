@@ -1,0 +1,60 @@
+{
+  "name": "libheif",
+  "version": "1.19.8",
+  "port-version": 1,
+  "description": "libheif is an HEIF and AVIF file format decoder and encoder with ISO 21496-1 gain map support.",
+  "homepage": "http://www.libheif.org/",
+  "license": "LGPL-3.0-only",
+  "supports": "!xbox",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    },
+    {
+      "name": "vcpkg-cmake-config",
+      "host": true
+    }
+  ],
+  "default-features": [
+    "hevc",
+    "libde265"
+  ],
+  "features": {
+    "aom": {
+      "description": "AVIF decoding and encoding via aom",
+      "license": "BSD-2-Clause",
+      "dependencies": [
+        "aom"
+      ]
+    },
+    "dav1d": {
+      "description": "AVIF decoding via dav1d",
+      "license": "BSD-2-Clause AND ISC",
+      "dependencies": [
+        "dav1d"
+      ]
+    },
+    "hevc": {
+      "description": "HEVC encoding via x265",
+      "license": "GPL-2.0-or-later",
+      "dependencies": [
+        "x265"
+      ]
+    },
+    "jpeg": {
+      "description": "JPEG decoding and encoding via libjpeg-turbo",
+      "license": "BSD-3-Clause",
+      "dependencies": [
+        "libjpeg-turbo"
+      ]
+    },
+    "libde265": {
+      "description": "HEVC decoding via libde265",
+      "license": "LGPL-3.0-only",
+      "dependencies": [
+        "libde265"
+      ]
+    }
+  }
+}
