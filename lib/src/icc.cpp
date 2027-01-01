@@ -394,9 +394,13 @@ std::shared_ptr<DataStruct> IccHelper::write_mAB_or_mBA_tag(uint32_t type, bool 
     }
   }
   if (has_a_curves) {
-    dataStruct->write(clut->getData(), clut->getLength());
+    if (!dataStruct->write(clut->getData(), clut->getLength())) {
+      return dataStruct;
+    }
     for (size_t i = 0; i < kNumChannels; ++i) {
-      dataStruct->write(a_curves_data[i]->getData(), a_curves_data[i]->getLength());
+      if (!dataStruct->write(a_curves_data[i]->getData(), a_curves_data[i]->getLength())) {
+        return dataStruct;
+      }
     }
   }
   return dataStruct;
@@ -646,7 +650,9 @@ bool IccHelper::tagsEqualToMatrix(const Matrix3x3& matrix, const uint8_t* red_ta
 
 uhdr_color_gamut_t IccHelper::readIccColorGamut(void* icc_data, size_t icc_size) {
   // Each tag table entry consists of 3 fields of 4 bytes each.
-  static const size_t kTagTableEntrySize = 12;
+  static constexpr size_t kTagTableEntrySize = 12;
+  static_assert(kTagTableEntrySize == 3 * sizeof(uint32_t),
+                "Unexpected ICC tag table entry size");
 
   if (icc_data == nullptr || icc_size < sizeof(ICCHeader) + kICCIdentifierSize) {
     return UHDR_CG_UNSPECIFIED;
@@ -675,7 +681,7 @@ uhdr_color_gamut_t IccHelper::readIccColorGamut(void* icc_data, size_t icc_size)
   size_t red_primary_size = 0, green_primary_size = 0, blue_primary_size = 0;
   size_t cicp_size = 0, cicp_offset = 0;
   for (size_t tag_idx = 0; tag_idx < tag_count; ++tag_idx) {
-    uint32_t tag_entry[3];
+    uint32_t tag_entry[kTagTableEntrySize / sizeof(uint32_t)];
     std::memcpy(tag_entry, icc_bytes + sizeof(ICCHeader) + tag_idx * kTagTableEntrySize,
                 sizeof(tag_entry));
     // first 4 bytes are the tag signature, next 4 bytes are the tag offset,
