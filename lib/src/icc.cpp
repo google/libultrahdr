@@ -8,6 +8,7 @@
  * except according to those terms.
  */
 
+#include <cstddef>
 #include <cstring>
 #include <cmath>
 
@@ -388,14 +389,18 @@ std::shared_ptr<DataStruct> IccHelper::write_mAB_or_mBA_tag(uint32_t type, bool 
   dataStruct->write32(Endian_SwapBE32(clut_offset));      // CLUT offset
   dataStruct->write32(Endian_SwapBE32(a_curves_offset));  // A curve offset
   for (size_t i = 0; i < kNumChannels; ++i) {
-    if (dataStruct->write(b_curves_data[i]->getData(), b_curves_data[i]->getLength())) {
+    if (!dataStruct->write(b_curves_data[i]->getData(), b_curves_data[i]->getLength())) {
       return dataStruct;
     }
   }
   if (has_a_curves) {
-    dataStruct->write(clut->getData(), clut->getLength());
+    if (!dataStruct->write(clut->getData(), clut->getLength())) {
+      return dataStruct;
+    }
     for (size_t i = 0; i < kNumChannels; ++i) {
-      dataStruct->write(a_curves_data[i]->getData(), a_curves_data[i]->getLength());
+      if (!dataStruct->write(a_curves_data[i]->getData(), a_curves_data[i]->getLength())) {
+        return dataStruct;
+      }
     }
   }
   return dataStruct;
@@ -598,12 +603,18 @@ std::shared_ptr<DataStruct> IccHelper::writeIccProfile(uhdr_color_transfer_t tf,
   return dataStruct;
 }
 
+static inline int32_t readBE32Signed(const uint8_t* ptr, size_t index) {
+  uint32_t raw = 0;
+  std::memcpy(&raw, ptr + index * sizeof(uint32_t), sizeof(raw));
+  return static_cast<int32_t>(Endian_SwapBE32(raw));
+}
+
 bool IccHelper::tagsEqualToMatrix(const Matrix3x3& matrix, const uint8_t* red_tag,
                                   const uint8_t* green_tag, const uint8_t* blue_tag) {
   const float tolerance = 0.001f;
-  Fixed r_x_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(red_tag))[2]);
-  Fixed r_y_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(red_tag))[3]);
-  Fixed r_z_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(red_tag))[4]);
+  Fixed r_x_fixed = readBE32Signed(red_tag, 2);
+  Fixed r_y_fixed = readBE32Signed(red_tag, 3);
+  Fixed r_z_fixed = readBE32Signed(red_tag, 4);
   float r_x = FixedToFloat(r_x_fixed);
   float r_y = FixedToFloat(r_y_fixed);
   float r_z = FixedToFloat(r_z_fixed);
@@ -612,9 +623,9 @@ bool IccHelper::tagsEqualToMatrix(const Matrix3x3& matrix, const uint8_t* red_ta
     return false;
   }
 
-  Fixed g_x_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(green_tag))[2]);
-  Fixed g_y_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(green_tag))[3]);
-  Fixed g_z_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(green_tag))[4]);
+  Fixed g_x_fixed = readBE32Signed(green_tag, 2);
+  Fixed g_y_fixed = readBE32Signed(green_tag, 3);
+  Fixed g_z_fixed = readBE32Signed(green_tag, 4);
   float g_x = FixedToFloat(g_x_fixed);
   float g_y = FixedToFloat(g_y_fixed);
   float g_z = FixedToFloat(g_z_fixed);
@@ -623,9 +634,9 @@ bool IccHelper::tagsEqualToMatrix(const Matrix3x3& matrix, const uint8_t* red_ta
     return false;
   }
 
-  Fixed b_x_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(blue_tag))[2]);
-  Fixed b_y_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(blue_tag))[3]);
-  Fixed b_z_fixed = Endian_SwapBE32(reinterpret_cast<int32_t*>(const_cast<uint8_t*>(blue_tag))[4]);
+  Fixed b_x_fixed = readBE32Signed(blue_tag, 2);
+  Fixed b_y_fixed = readBE32Signed(blue_tag, 3);
+  Fixed b_z_fixed = readBE32Signed(blue_tag, 4);
   float b_x = FixedToFloat(b_x_fixed);
   float b_y = FixedToFloat(b_y_fixed);
   float b_z = FixedToFloat(b_z_fixed);
@@ -639,7 +650,9 @@ bool IccHelper::tagsEqualToMatrix(const Matrix3x3& matrix, const uint8_t* red_ta
 
 uhdr_color_gamut_t IccHelper::readIccColorGamut(void* icc_data, size_t icc_size) {
   // Each tag table entry consists of 3 fields of 4 bytes each.
-  static const size_t kTagTableEntrySize = 12;
+  static constexpr size_t kTagTableEntrySize = 12;
+  static_assert(kTagTableEntrySize == 3 * sizeof(uint32_t),
+                "Unexpected ICC tag table entry size");
 
   if (icc_data == nullptr || icc_size < sizeof(ICCHeader) + kICCIdentifierSize) {
     return UHDR_CG_UNSPECIFIED;
@@ -649,28 +662,16 @@ uhdr_color_gamut_t IccHelper::readIccColorGamut(void* icc_data, size_t icc_size)
     return UHDR_CG_UNSPECIFIED;
   }
 
-  uint8_t* icc_bytes = reinterpret_cast<uint8_t*>(icc_data) + kICCIdentifierSize;
-  auto alignment_needs = alignof(ICCHeader);
-  uint8_t* aligned_block = nullptr;
-  if (((uintptr_t)icc_bytes) % alignment_needs != 0) {
-    aligned_block = static_cast<uint8_t*>(
-        ::operator new[](icc_size - kICCIdentifierSize, std::align_val_t(alignment_needs)));
-    if (!aligned_block) {
-      ALOGE("unable allocate memory, icc parsing failed");
-      return UHDR_CG_UNSPECIFIED;
-    }
-    std::memcpy(aligned_block, icc_bytes, icc_size - kICCIdentifierSize);
-    icc_bytes = aligned_block;
-  }
-  ICCHeader* header = reinterpret_cast<ICCHeader*>(icc_bytes);
-
+  const uint8_t* icc_bytes = static_cast<const uint8_t*>(icc_data) + kICCIdentifierSize;
   const size_t profile_size = icc_size - kICCIdentifierSize;
   const size_t max_tags = (profile_size - sizeof(ICCHeader)) / kTagTableEntrySize;
-  size_t tag_count = Endian_SwapBE32(header->tag_count);
+
+  uint32_t tag_count_be = 0;
+  std::memcpy(&tag_count_be, icc_bytes + offsetof(ICCHeader, tag_count), sizeof(tag_count_be));
+  size_t tag_count = Endian_SwapBE32(tag_count_be);
   if (tag_count > max_tags) {
     ALOGE("Tag table size exceeds buffer size during icc parsing. tag count %zu, max tags %zu",
           tag_count, max_tags);
-    if (aligned_block) ::operator delete[](aligned_block, std::align_val_t(alignment_needs));
     return UHDR_CG_UNSPECIFIED;
   }
 
@@ -680,28 +681,29 @@ uhdr_color_gamut_t IccHelper::readIccColorGamut(void* icc_data, size_t icc_size)
   size_t red_primary_size = 0, green_primary_size = 0, blue_primary_size = 0;
   size_t cicp_size = 0, cicp_offset = 0;
   for (size_t tag_idx = 0; tag_idx < tag_count; ++tag_idx) {
-    uint32_t* tag_entry_start =
-        reinterpret_cast<uint32_t*>(icc_bytes + sizeof(ICCHeader) + tag_idx * kTagTableEntrySize);
+    uint32_t tag_entry[kTagTableEntrySize / sizeof(uint32_t)];
+    std::memcpy(tag_entry, icc_bytes + sizeof(ICCHeader) + tag_idx * kTagTableEntrySize,
+                sizeof(tag_entry));
     // first 4 bytes are the tag signature, next 4 bytes are the tag offset,
     // last 4 bytes are the tag length in bytes.
-    if (red_primary_offset == 0 && *tag_entry_start == Endian_SwapBE32(kTAG_rXYZ)) {
-      red_primary_offset = Endian_SwapBE32(*(tag_entry_start + 1));
-      red_primary_size = Endian_SwapBE32(*(tag_entry_start + 2));
-    } else if (green_primary_offset == 0 && *tag_entry_start == Endian_SwapBE32(kTAG_gXYZ)) {
-      green_primary_offset = Endian_SwapBE32(*(tag_entry_start + 1));
-      green_primary_size = Endian_SwapBE32(*(tag_entry_start + 2));
-    } else if (blue_primary_offset == 0 && *tag_entry_start == Endian_SwapBE32(kTAG_bXYZ)) {
-      blue_primary_offset = Endian_SwapBE32(*(tag_entry_start + 1));
-      blue_primary_size = Endian_SwapBE32(*(tag_entry_start + 2));
-    } else if (cicp_offset == 0 && *tag_entry_start == Endian_SwapBE32(kTAG_cicp)) {
-      cicp_offset = Endian_SwapBE32(*(tag_entry_start + 1));
-      cicp_size = Endian_SwapBE32(*(tag_entry_start + 2));
+    if (red_primary_offset == 0 && tag_entry[0] == Endian_SwapBE32(kTAG_rXYZ)) {
+      red_primary_offset = Endian_SwapBE32(tag_entry[1]);
+      red_primary_size = Endian_SwapBE32(tag_entry[2]);
+    } else if (green_primary_offset == 0 && tag_entry[0] == Endian_SwapBE32(kTAG_gXYZ)) {
+      green_primary_offset = Endian_SwapBE32(tag_entry[1]);
+      green_primary_size = Endian_SwapBE32(tag_entry[2]);
+    } else if (blue_primary_offset == 0 && tag_entry[0] == Endian_SwapBE32(kTAG_bXYZ)) {
+      blue_primary_offset = Endian_SwapBE32(tag_entry[1]);
+      blue_primary_size = Endian_SwapBE32(tag_entry[2]);
+    } else if (cicp_offset == 0 && tag_entry[0] == Endian_SwapBE32(kTAG_cicp)) {
+      cicp_offset = Endian_SwapBE32(tag_entry[1]);
+      cicp_size = Endian_SwapBE32(tag_entry[2]);
     }
   }
 
-  if (cicp_offset != 0 && cicp_size == kCicpTagSize &&
-      cicp_offset <= profile_size && cicp_size <= profile_size - cicp_offset) {
-    uint8_t* cicp = icc_bytes + cicp_offset;
+  if (cicp_offset != 0 && cicp_size == kCicpTagSize && cicp_offset <= profile_size &&
+      cicp_size <= profile_size - cicp_offset) {
+    const uint8_t* cicp = icc_bytes + cicp_offset;
     uint8_t primaries = cicp[8];
     uhdr_color_gamut_t gamut = UHDR_CG_UNSPECIFIED;
     if (primaries == kCICPPrimariesSRGB) {
@@ -712,7 +714,6 @@ uhdr_color_gamut_t IccHelper::readIccColorGamut(void* icc_data, size_t icc_size)
       gamut = UHDR_CG_BT_2100;
     }
     if (gamut != UHDR_CG_UNSPECIFIED) {
-      if (aligned_block) ::operator delete[](aligned_block, std::align_val_t(alignment_needs));
       return gamut;
     }
   }
@@ -720,16 +721,16 @@ uhdr_color_gamut_t IccHelper::readIccColorGamut(void* icc_data, size_t icc_size)
   if (red_primary_offset == 0 || red_primary_size != kColorantTagSize ||
       red_primary_offset > profile_size || red_primary_size > profile_size - red_primary_offset ||
       green_primary_offset == 0 || green_primary_size != kColorantTagSize ||
-      green_primary_offset > profile_size || green_primary_size > profile_size - green_primary_offset ||
-      blue_primary_offset == 0 || blue_primary_size != kColorantTagSize ||
-      blue_primary_offset > profile_size || blue_primary_size > profile_size - blue_primary_offset) {
-    if (aligned_block) ::operator delete[](aligned_block, std::align_val_t(alignment_needs));
+      green_primary_offset > profile_size ||
+      green_primary_size > profile_size - green_primary_offset || blue_primary_offset == 0 ||
+      blue_primary_size != kColorantTagSize || blue_primary_offset > profile_size ||
+      blue_primary_size > profile_size - blue_primary_offset) {
     return UHDR_CG_UNSPECIFIED;
   }
 
-  uint8_t* red_tag = icc_bytes + red_primary_offset;
-  uint8_t* green_tag = icc_bytes + green_primary_offset;
-  uint8_t* blue_tag = icc_bytes + blue_primary_offset;
+  const uint8_t* red_tag = icc_bytes + red_primary_offset;
+  const uint8_t* green_tag = icc_bytes + green_primary_offset;
+  const uint8_t* blue_tag = icc_bytes + blue_primary_offset;
 
   // Serialize tags as we do on encode and compare what we find to that to
   // determine the gamut (since we don't have a need yet for full deserialize).
@@ -742,7 +743,6 @@ uhdr_color_gamut_t IccHelper::readIccColorGamut(void* icc_data, size_t icc_size)
     gamut = UHDR_CG_BT_2100;
   }
 
-  if (aligned_block) ::operator delete[](aligned_block, std::align_val_t(alignment_needs));
   // Didn't find a match to one of the profiles we write; indicate the gamut
   // is unspecified since we don't understand it.
   return gamut;
